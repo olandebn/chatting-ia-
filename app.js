@@ -842,7 +842,7 @@ async function loadStats() {
     body.innerHTML = `<div class="kpis">
       ${kpi(st.received, "Messages reçus")}${kpi(st.ai_sent, "Réponses de l'assistant")}${kpi(st.owner, "Tes propres réponses")}
       ${kpi(v2.failed_replies||0, "Réponses en échec")}${kpi(v2.confirmed_payments||0, "Paiements confirmés")}${kpi(st.drafts, "Brouillons préparés")}${kpi(st.link_sent, "Réponses avec un lien")}${kpi(st.active_chats, "Discussions actives")}</div>
-      ${funnelPanel(funnel)}
+      ${funnelPanel(funnel, from)}
       <section class="panel"><p class="hint">Coût NoTrack estimé : $${Number(v2.estimated_ai_cost_usd||0).toFixed(4)} · Entrée : ${nf.format(Number(v2.tokens_in||0))} tokens · Sortie : ${nf.format(Number(v2.tokens_out||0))} tokens · CA confirmé : ${Number(v2.confirmed_revenue_eur||0).toFixed(2)} €.</p></section>
       <section class="panel"><div class="panel-head"><div><h2>Activité par jour</h2></div>
         <div class="legend"><span style="--c:#c7cfe6">Reçus</span><span style="--c:var(--auto)">Assistant</span><span style="--c:var(--signal)">Toi</span></div></div>
@@ -860,23 +860,29 @@ async function loadStats() {
 
 // ---------- V4 : tunnel de conversion ----------
 // Uniquement des données enregistrées par le serveur ; aucune valeur estimée n'est présentée comme réelle.
-function funnelPanel(f) {
+function funnelPanel(f, from) {
   if (!f) return `<section class="panel"><h2>Tunnel de conversion</h2><p class="hint">Le suivi V4 n'est pas encore activé sur la base (migration à appliquer).</p></section>`;
   const n = (k) => Number(f[k] || 0);
   const pct = (a, b) => (b ? Math.round((a / b) * 100) + " %" : "—");
   const offers = n("offers_presented") + n("offers_presented_legacy");
+  // Les intentions ne sont mesurées que depuis l'activation de la V4 : si la période choisie commence
+  // avant, comparer ces chiffres aux discussions de toute la période serait faux.
+  const sinceDate = f.v4_tracking_since ? new Date(f.v4_tracking_since) : null;
+  const partial = !sinceDate || sinceDate > from;
+  const trackedDays = sinceDate ? (Date.now() - sinceDate.getTime()) / 864e5 : 0;
   const steps = [
     ["Discussions actives", n("active_chats"), null],
-    ["Demandes de contenu", n("content_requests"), "active_chats"],
-    ["Offres présentées", offers, "content_requests"],
+    [partial ? "Demandes de contenu (depuis le suivi)" : "Demandes de contenu", n("content_requests"), partial ? null : "active_chats"],
+    ["Offres présentées", offers, partial ? null : "content_requests"],
     ["Liens ouverts", n("link_clicks"), null],
     ["Paiements confirmés", n("payments_confirmed"), null],
   ];
   const maxv = Math.max(1, ...steps.map((s) => s[1]));
   const alerts = [];
   const since = f.v4_tracking_since ? new Date(f.v4_tracking_since).toLocaleDateString("fr-FR") : null;
+  if (partial) alerts.push(["info", "Période plus longue que le suivi détaillé : les pourcentages par étape s'afficheront sur une période postérieure au " + (since || "démarrage du suivi") + ".", "Les demandes et offres ne sont classées que depuis l'activation de la V4."]);
   if (n("ai_failed_no_credit") > 0) alerts.push(["danger", `${nf.format(n("ai_failed_no_credit"))} réponses IA perdues faute de crédit chez le fournisseur IA.`, "Source : réponses en échec (code 402 / crédit épuisé)."]);
-  if (n("active_chats") >= 20 && n("content_requests") < n("active_chats") * 0.1 && since) alerts.push(["warn", "Beaucoup de conversations, peu de demandes de contenu.", "Source : intentions détectées depuis le " + since + "."]);
+  if (!partial && trackedDays >= 3 && n("active_chats") >= 20 && n("content_requests") < n("active_chats") * 0.1) alerts.push(["warn", "Beaucoup de conversations, peu de demandes de contenu.", "Source : intentions détectées depuis le " + since + "."]);
   if (n("commercial_requests") > 0 && n("offers_presented") < n("commercial_requests") * 0.5) alerts.push(["warn", `${n("commercial_requests")} contacts ont posé une question commerciale, ${n("offers_presented")} offres présentées.`, "Raisons des offres non présentées : " + Object.entries(f.offers_skipped || {}).map(([k, v]) => `${k} (${v})`).join(", ")]);
   if (offers >= 5 && n("link_clicks") === 0 && n("links_generated") > 0) alerts.push(["warn", "Des offres présentées mais aucun lien ouvert.", "Source : liens suivis. Revoir la présentation ou le prix."]);
   if (n("link_clicks") >= 5 && n("payments_confirmed") === 0) alerts.push(["warn", "Des liens ouverts mais aucun paiement confirmé.", "Friction probable sur Dropp.fans (compte, vérification d'âge, carte). Les paiements Dropp doivent être saisis manuellement tant qu'aucune confirmation automatique n'existe."]);

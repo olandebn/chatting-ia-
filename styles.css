@@ -357,3 +357,4 @@ th { font-weight: 600; color: var(--ink-2); font-size: 13px; border-top: 0; }
 .diag-danger{border-color:#d64545;background:rgba(214,69,69,.08)}
 .diag-warn{border-color:#d6a045;background:rgba(214,160,69,.08)}
 @media (max-width:560px){.funnel-row{grid-template-columns:1fr auto}.funnel-bar{grid-column:1/-1;order:3}}
+.diag-info{border-color:#6b8bd6;background:rgba(107,139,214,.08)}
