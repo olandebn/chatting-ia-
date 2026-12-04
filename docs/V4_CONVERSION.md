@@ -59,7 +59,9 @@ Qualité des messages IA sur les 10 derniers jours : 80 % contiennent un emoji, 
 - Moteur de relances (Phase 4), catalogue administrable avec historique, tests A/B, refonte de l'onglet Conversations, détection des consignes contradictoires.
 - Attribution Instagram → Telegram : impossible à mesurer avec un compte Telegram Business.
 
-## 5. Déploiement (à faire seulement avec ton accord)
+## 5. Déploiement
+
+État au 4 déc. 2026, 14:04 UTC : migration `v4_conversion_funnel` appliquée, `worker` v24 et `go` v1 déployés (vérifiés). Interface non publiée (branche non fusionnée).
 
 1. Recharger le crédit NoTrack. C'est indépendant du code et c'est la priorité absolue.
 2. Appliquer la migration `20261204120000_v4_conversion_funnel.sql`.

@@ -24,12 +24,12 @@ const RULES: { intent: Intent; re: RegExp; conf: number }[] = [
   { intent: "video_request", conf: 0.8, re: /\b(vid[ée]os?|video|vid[ée]o ?call|facetime|appel vid[ée]o)\b/i },
   { intent: "photo_request", conf: 0.8, re: /\b(photos?|selfies?|images?|pics?|picture|montre[- ]moi|envoie[- ]moi (?:une|des)|te voir)\b/i },
   { intent: "compliment", conf: 0.7, re: /\b(belle|magnifique|sublime|jolie|canon|sexy|mignonne|charmante|trop bonne|ravissante|gorgeous|beautiful|pretty|cute|hot)\b/i },
-  { intent: "light_flirt", conf: 0.6, re: /\b(bisous?|c[aâ]lin|je pense [àa] toi|tu me manques|mon c[oœ]ur|b[ée]b[ée]|ch[ée]rie|kiss|miss you)\b|😘|😍|🥰|❤️|💋/i },
+  { intent: "light_flirt", conf: 0.6, re: /\b(bisous?|c[aâ]lin|je pense [àa] toi|tu me manques|mon c[oœ]ur|b[ée]b[ée]|ch[ée]rie|kiss|miss you)\b|😘|😍|🥰|❤\uFE0F|💋/i },
   { intent: "humor", conf: 0.6, re: /\b(mdr|ptdr|lol|haha+|hihi|xd)\b|😂|🤣/i },
 ];
 
-//  de JavaScript ignore les lettres accentuées (« refusé » ne finit pas sur une frontière) :
-// on remplace chaque  par une frontière de mot Unicode.
+// \b de JavaScript ignore les lettres accentuées (« refusé » ne finit pas sur une frontière) :
+// on remplace chaque \b par une frontière de mot Unicode.
 const UB = String.raw`(?:(?<![\p{L}\p{N}])(?=[\p{L}\p{N}])|(?<=[\p{L}\p{N}])(?![\p{L}\p{N}]))`;
 const COMPILED = RULES.map((r) => ({ ...r, re: new RegExp(r.re.source.replaceAll(String.raw`\b`, UB), "iu") }));
 
@@ -115,7 +115,7 @@ const ROBOTIC = [
   /n['’]h[ée]site pas [àa]/i,
   /en tant qu['’](?:ia|assistante?)/i,
 ];
-const EMOJI = /\p{Extended_Pictographic}(?:️|‍\p{Extended_Pictographic})*/gu;
+const EMOJI = /\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*/gu;
 
 export function normalizeForCompare(s: string): string {
   return s.toLowerCase().replace(EMOJI, "").replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
@@ -148,7 +148,7 @@ export function qualityFix(input: string, recentAi: string[], opts: { maxEmojis?
   let parts = sentences(String(input || "").trim());
 
   // Retire la tournure robotique (et les emojis/ponctuation qui la suivent), pas toute la phrase.
-  const cleaned = parts.map((s) => ROBOTIC.reduce((acc, r) => acc.replace(new RegExp(r.source + String.raw`[\s\p{Extended_Pictographic}️!.,…]*`, "giu"), ""), s).trim());
+  const cleaned = parts.map((s) => ROBOTIC.reduce((acc, r) => acc.replace(new RegExp(r.source + String.raw`[\s\p{Extended_Pictographic}\uFE0F!.,…]*`, "giu"), ""), s).trim());
   if (cleaned.some((s, i) => s !== parts[i])) issues.push("robotic_phrase");
   parts = cleaned.filter(Boolean);
 
