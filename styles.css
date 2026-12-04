@@ -344,3 +344,16 @@ th { font-weight: 600; color: var(--ink-2); font-size: 13px; border-top: 0; }
 #crm-role-filter,#crm-sort {max-width:175px;font-size:12px}
 @media (max-width:720px){.crm-form{grid-template-columns:1fr}.crm-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.crm-wide{grid-column:1}.crm-wrap{padding:10px}}
 
+
+/* V4 — tunnel de conversion */
+.funnel{display:grid;gap:8px;margin:12px 0 16px}
+.funnel-row{display:grid;grid-template-columns:minmax(120px,180px) 1fr minmax(70px,auto);gap:12px;align-items:center}
+.funnel-label{font-size:.9rem}
+.funnel-bar{height:10px;border-radius:999px;background:rgba(127,127,127,.15);overflow:hidden}
+.funnel-bar i{display:block;height:100%;border-radius:999px;background:var(--auto,#4f7cff)}
+.funnel-val{text-align:right;font-variant-numeric:tabular-nums}
+.diag{list-style:none;padding:0;margin:12px 0 0;display:grid;gap:8px}
+.diag li{padding:10px 12px;border-radius:10px;border-left:3px solid}
+.diag-danger{border-color:#d64545;background:rgba(214,69,69,.08)}
+.diag-warn{border-color:#d6a045;background:rgba(214,160,69,.08)}
+@media (max-width:560px){.funnel-row{grid-template-columns:1fr auto}.funnel-bar{grid-column:1/-1;order:3}}
