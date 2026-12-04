@@ -556,12 +556,12 @@ async function viewConvos(main) {
   const chats = await q(sb.from("chats").select("*").order("pinned", { ascending: false }).order("last_message_at", { ascending: false, nullsFirst: false }).limit(200));
   await crmLoad(chats);
   main.innerHTML = `${head("Conversations", `${chats.length} discussion${chats.length > 1 ? "s" : ""}. Les épinglées s'affichent en premier.`,
-    `<input type="text" id="search" placeholder="Nom, pseudo, etiquette" style="width:205px"><select id="crm-role-filter" aria-label="Filtrer par role"><option value="all">Tous les roles</option><option value="buyers">Acheteurs suivis</option><option value="none">Sans achat suivi</option><option value="bronze">Bronze</option><option value="silver">Argent</option><option value="gold">Or</option><option value="vip">VIP</option></select><select id="crm-sort" aria-label="Trier les discussions"><option value="recent">Plus recents</option><option value="spend">Plus gros acheteurs</option><option value="name">Par nom</option></select><button class="btn-sm" id="refresh">Actualiser</button>`)}
+    `<input type="text" id="search" placeholder="Nom, pseudo, etiquette" style="width:205px"><select id="crm-role-filter" aria-label="Filtrer par role"><option value="all">Tous les roles</option><option value="buyers">Acheteurs suivis</option><option value="none">Sans achat suivi</option><option value="bronze">Bronze</option><option value="silver">Argent</option><option value="gold">Or</option><option value="vip">VIP</option></select><select id="crm-sort" aria-label="Trier les discussions"><option value="recent">Plus recents</option><option value="spend">Plus gros acheteurs</option><option value="name">Par nom</option></select><select id="status-filter" aria-label="Filtrer par statut client"><option value="all">Tous les statuts</option><option value="refused">Ont refusé les offres</option>${Object.entries(CONTACT_STATUSES).map(([k, [l]]) => `<option value="${k}">${esc(l)}</option>`).join("")}</select><button class="btn-sm" id="refresh">Actualiser</button>`)}
   <div class="convo-layout">
     <section class="panel" style="padding:10px">${chats.length ? `<ul class="convo-list" id="list" role="listbox" aria-label="Discussions">${chats.map((c) => `
-      <li class="convo" role="option" tabindex="0" data-id="${c.id}" data-q="${esc((c.title + " " + (c.username ?? "") + " " + (crmAccountFor(c.id).profile.nickname ?? "") + " " + (crmAccountFor(c.id).profile.tags ?? []).join(" ")).toLowerCase())}" aria-selected="${c.id === state.selectedChat}">
+      <li class="convo" role="option" tabindex="0" data-id="${c.id}" data-status="${esc(c.contact_status || "ACTIVE")}" data-q="${esc((c.title + " " + (c.username ?? "") + " " + (crmAccountFor(c.id).profile.nickname ?? "") + " " + (crmAccountFor(c.id).profile.tags ?? []).join(" ")).toLowerCase())}" aria-selected="${c.id === state.selectedChat}">
         <span class="avatar" style="background:${avColor(c.title)}">${esc(initials(c.title))}</span>
-        <div style="min-width:0"><div class="name">${c.pinned ? "📌 " : ""}${esc(c.title)}</div>${crmCardBadge(c)}
+        <div style="min-width:0"><div class="name">${c.pinned ? "📌 " : ""}${esc(c.title)} ${c.contact_status && c.contact_status !== "ACTIVE" ? statusTag(c.contact_status) : ""}</div>${crmCardBadge(c)}
           <div class="sub">${esc(chatStatus(c, s))}${c.last_message_preview ? " · " + esc(c.last_message_preview) : ""}</div></div>
         <div class="side"><span class="small muted">${fmtDate(c.last_message_at)}</span>${c.unread ? `<span class="unread">${c.unread}</span>` : ""}</div>
       </li>`).join("")}</ul>`
@@ -571,6 +571,7 @@ async function viewConvos(main) {
 
   $("#refresh").addEventListener("click", () => render());
   crmListFilters(chats);
+  bindStatusFilter();
   $$(".convo").forEach((li) => {
     const open = () => { state.selectedChat = Number(li.dataset.id); $$(".convo").forEach((x) => x.setAttribute("aria-selected", String(x === li))); showChat(chats.find((c) => c.id === state.selectedChat)); };
     li.addEventListener("click", open);
@@ -683,6 +684,7 @@ async function showChat(c) {
       <button class="btn-sm" id="v4-handoff-close" style="margin-left:8px">Rendre la main à l'IA</button></div>` : ""}
     ${actionSummaryHtml(actions)}
     <section class="panel" style="padding:12px;margin-top:10px" id="v4-media-box"><strong>Photos gratuites</strong> <span class="small muted">Chargement…</span></section>
+    <section class="panel" style="padding:12px;margin-top:10px" id="v5-commercial-box"><strong>Statut commercial</strong> <span class="small muted">Chargement…</span></section>
     <div class="thread" id="thread">${msgs.length || actions.length ? threadItems(msgs, actions).map((m) => m.sys ? sysLineHtml(m) : `<div class="bubble ${m.role === "contact" ? "in" : m.role}">${esc(m.text)}
         <div class="meta">${m.role === "ai" ? "Assistant" : m.role === "owner" ? "Toi" : esc(c.title)} · ${fmtDate(m.created_at)}</div></div>`).join("")
       : `<p class="muted small" style="margin:auto">Mémoire vide pour cette discussion.</p>`}</div>
@@ -691,6 +693,7 @@ async function showChat(c) {
   crmBindDetail(c);
   const th = $("#thread"); th.scrollTop = th.scrollHeight;
   loadContactMedia(c);
+  loadCommercialBox(c);
 
   const upd = async (patch, msg) => {
     try { await q(sb.from("chats").update(patch).eq("id", c.id)); toast(msg); Object.assign(c, patch); render(); } catch (e) { fail(e); }
@@ -919,6 +922,7 @@ async function loadStats() {
       ${kpi(st.received, "Messages reçus")}${kpi(st.ai_sent, "Réponses de l'assistant")}${kpi(st.owner, "Tes propres réponses")}
       ${kpi(v2.failed_replies||0, "Réponses en échec")}${kpi(v2.confirmed_payments||0, "Paiements confirmés")}${kpi(st.drafts, "Brouillons préparés")}${kpi(st.link_sent, "Réponses avec un lien")}${kpi(st.active_chats, "Discussions actives")}</div>
       ${funnelPanel(funnel, from)}
+      <div id="v5-commercial"></div>
       <section class="panel"><p class="hint">Coût NoTrack estimé : $${Number(v2.estimated_ai_cost_usd||0).toFixed(4)} · Entrée : ${nf.format(Number(v2.tokens_in||0))} tokens · Sortie : ${nf.format(Number(v2.tokens_out||0))} tokens · CA confirmé : ${Number(v2.confirmed_revenue_eur||0).toFixed(2)} €.</p></section>
       <section class="panel"><div class="panel-head"><div><h2>Activité par jour</h2></div>
         <div class="legend"><span style="--c:#c7cfe6">Reçus</span><span style="--c:var(--auto)">Assistant</span><span style="--c:var(--signal)">Toi</span></div></div>
@@ -931,6 +935,7 @@ async function loadStats() {
         : `<div class="empty">Pas encore de données sur cette période.</div>`}
         <p class="hint">Taux de prise en charge : ${st.received ? Math.round(((st.ai_sent + st.owner) / st.received) * 100) : 0}% des messages reçus ont eu une réponse.</p>
       </section>`;
+    loadCommercialDashboard(Math.max(1, Math.min(365, Math.round((to - from) / 864e5))));
   } catch (e) { fail(e); body.innerHTML = ""; }
 }
 
@@ -1566,6 +1571,7 @@ async function viewPreviewSales(main){
       </form>
       <div id="mc-list" class="row" style="gap:12px;flex-wrap:wrap;margin-top:12px"><p class="muted small">Chargement…</p></div>
     </section>
+    <section class="panel" style="margin-top:16px" id="stars-panel"><p class="muted small">Chargement des offres Stars…</p></section>
     <section class="panel" style="margin-top:16px">
       <div class="panel-head"><div><h2>Envoyer à un contact</h2><p>Les boutons ci-dessous restent manuels. Le parcours automatique utilise les réglages au-dessus.</p></div></div>
       <div class="field">
@@ -1612,6 +1618,7 @@ async function viewPreviewSales(main){
     }catch(err){box.innerHTML='<p class="muted small">Catalogue indisponible (fonction media-catalog non déployée ou migration non appliquée).</p>';}
   }
   loadCatalog();
+  loadStarsPanel();
   $('#mc-settings').addEventListener('submit',async e=>{
     e.preventDefault();
     const debounce_seconds=Math.min(30,Math.max(1,Number($('#mc-debounce').value)||4));
@@ -1691,3 +1698,161 @@ sb.auth.onAuthStateChange((event, session) => {
   if (location.search.includes("code=")) history.replaceState(null, "", location.pathname + (state.session ? "#/app/accueil" : location.hash));
   render();
 })();
+
+// ---------- V5 : Telegram Stars, statuts clients, refus commerciaux, économies IA ----------
+const CONTACT_STATUSES = {
+  ACTIVE: ["Discussion normale", "info"], INTERESTED: ["Intéressé", "ok"], OFFER_SENT: ["Offre présentée", "info"],
+  OFFER_DECLINED: ["Offre refusée", "warn"], COMMERCIAL_OPTOUT: ["Plus de sollicitations", "warn"], CUSTOMER: ["Client", "ok"],
+  DO_NOT_CONTACT: ["Ne plus contacter", "err"],
+};
+const statusTag = (st) => { const [l, t] = CONTACT_STATUSES[st] || CONTACT_STATUSES.ACTIVE; return `<span class="tag ${t}" style="font-size:11px">${esc(l)}</span>`; };
+const ORDER_STATUSES = { offered: "En attente de paiement", paid: "Payée", delivered: "Payée et livrée", delivery_failed: "Payée, livraison en échec", refunded: "Remboursée", cancelled: "Annulée" };
+
+// Filtre de la liste des conversations par statut client (indépendant des filtres CRM).
+function bindStatusFilter() {
+  const sel = $("#status-filter"); if (!sel) return;
+  const apply = () => {
+    const v = sel.value;
+    $$(".convo").forEach((li) => {
+      const st = li.dataset.status || "ACTIVE";
+      const show = v === "all" || (v === "refused" ? ["OFFER_DECLINED", "COMMERCIAL_OPTOUT", "DO_NOT_CONTACT"].includes(st) : st === v);
+      li.style.display = show ? "" : "none";
+    });
+  };
+  sel.addEventListener("change", apply);
+}
+
+// Fiche contact : statut, sollicitations commerciales (coupure manuelle), commandes Stars et remboursement.
+async function loadCommercialBox(c) {
+  const box = $("#v5-commercial-box"); if (!box) return;
+  try {
+    const [orders, events] = await Promise.all([
+      q(sb.from("star_orders").select("id,status,star_count,delivery,created_at,paid_at,telegram_payment_charge_id,star_offers(title)").eq("chat_id", c.id).order("created_at", { ascending: false }).limit(20)),
+      q(sb.from("contact_status_events").select("from_status,to_status,reason,source,created_at").eq("chat_id", c.id).order("created_at", { ascending: false }).limit(5)),
+    ]);
+    if (state.selectedChat !== c.id || !document.body.contains(box)) return;
+    const optout = !!c.commercial_optout;
+    box.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center"><strong>Statut commercial</strong>${statusTag(c.contact_status)}</div>
+      <div class="v4-summary small">
+        <span>Sollicitations commerciales : <strong>${optout ? "coupées" : "autorisées sur demande explicite"}</strong></span>
+        ${c.do_not_contact ? `<span><strong>A demandé à ne plus être contacté</strong> (${fmtDate(c.do_not_contact_at)}) : aucun message automatique, sauf s'il reprend lui-même la conversation.</span>` : ""}
+        ${c.commercial_optout_reason ? `<span>Raison : ${esc(c.commercial_optout_reason)}</span>` : ""}</div>
+      <div class="row" style="gap:8px;margin-top:8px"><button class="btn-sm" id="v5-optout" type="button">${optout ? "Rétablir les propositions (s'il le demande)" : "Couper les sollicitations commerciales"}</button></div>
+      ${orders.length ? `<table class="small" style="width:100%;margin-top:10px"><thead><tr><th align="left">Offre Stars</th><th>Prix</th><th>État</th><th>Date</th><th></th></tr></thead><tbody>${orders.map((o) => `<tr>
+        <td>${esc(o.star_offers?.title || "—")}</td><td align="center">${o.star_count} ⭐</td><td align="center">${esc(ORDER_STATUSES[o.status] || o.status)}</td><td align="center">${fmtDate(o.paid_at || o.created_at)}</td>
+        <td>${["paid", "delivered", "delivery_failed"].includes(o.status) && o.delivery === "invoice_link" ? `<button class="btn-sm btn-danger" data-refund="${o.id}" type="button">Rembourser</button>` : ""}</td></tr>`).join("")}</tbody></table>` : `<p class="small muted" style="margin:6px 0 0">Aucune offre Stars présentée à ce contact.</p>`}
+      ${events.length ? `<p class="small muted" style="margin:8px 0 0">Historique : ${events.map((e) => `${esc(CONTACT_STATUSES[e.to_status]?.[0] || e.to_status)} (${esc(e.reason || e.source)}, ${fmtDate(e.created_at)})`).join(" · ")}</p>` : ""}`;
+    $("#v5-optout").addEventListener("click", async () => {
+      const next = !optout;
+      if (!next && !confirm("Rétablir les propositions commerciales ? Fais-le uniquement si ce contact l'a demandé.")) return;
+      try { const st = await q(sb.rpc("set_commercial_optout", { p_chat: c.id, p_optout: next })); Object.assign(c, { commercial_optout: next, contact_status: st }); toast(next ? "Sollicitations coupées pour ce contact" : "Propositions rétablies"); loadCommercialBox(c); }
+      catch (e) { fail(e); }
+    });
+    box.querySelectorAll("[data-refund]").forEach((b) => b.addEventListener("click", async () => {
+      if (!confirm("Rembourser cet achat en Stars ? Telegram rend les Stars à l'acheteur ; l'opération est définitive.")) return;
+      b.disabled = true;
+      try { await api("stars_refund", { order_id: b.dataset.refund }); toast("Remboursement effectué par Telegram"); loadCommercialBox(c); } catch (e) { fail(e); b.disabled = false; }
+    }));
+  } catch (e) {
+    box.innerHTML = `<strong>Statut commercial</strong> <span class="small muted">indisponible (migration Stars non appliquée)</span>`;
+  }
+}
+
+// Statistiques : ventes en Stars, refus, économies et coûts IA (données serveur uniquement).
+async function loadCommercialDashboard(days) {
+  const box = $("#v5-commercial"); if (!box) return;
+  try {
+    const d = await q(sb.rpc("commercial_dashboard", { p_days: days }));
+    const kpi = (n, l) => `<div class="kpi"><div class="big-num">${n === null || n === undefined ? "—" : esc(String(n))}</div><div class="label">${l}</div></div>`;
+    const bs = d.by_status || {};
+    const usd = (v) => (v === null || v === undefined ? "tarif non configuré" : `$${Number(v).toFixed(4)}`);
+    box.innerHTML = `<section class="panel"><div class="panel-head"><div><h2>Ventes Telegram Stars et économies IA</h2><p>${d.days} derniers jours · statuts : situation actuelle.</p></div></div>
+      <div class="kpis">${kpi(nf.format(d.active_contacts_7d), "Contacts actifs (7 j)")}${kpi(nf.format(bs.INTERESTED || 0), "Clients intéressés")}
+        ${kpi(nf.format(d.offers_presented), "Offres présentées")}${kpi(nf.format(d.declines), "Refus")}
+        ${kpi(nf.format(d.stars_purchases), "Achats en Stars")}${kpi(nf.format(d.stars_revenue) + " ⭐", "Chiffre d'affaires en Stars")}
+        ${kpi(nf.format(d.followups_avoided), "Relances évitées")}${kpi(nf.format(d.ai_calls_avoided), "Appels IA économisés (estimés)")}</div>
+      <p class="hint">Appels IA réels : ${nf.format(d.ai_calls)} · tokens entrée ${nf.format(d.tokens_in)} / sortie ${nf.format(d.tokens_out)} · coût total ${usd(d.ai_cost_usd)} ·
+        coût par conversation ${usd(d.cost_per_conversation_usd)} · coût par achat ${d.stars_purchases ? usd(d.cost_per_purchase_usd) : "aucun achat"}${d.ai_unpriced_calls ? ` · ${nf.format(d.ai_unpriced_calls)} appel(s) sans tarif` : ""}.
+        Refus actuels : ${nf.format(bs.OFFER_DECLINED || 0)} offre refusée, ${nf.format(bs.COMMERCIAL_OPTOUT || 0)} sans sollicitation, ${nf.format(bs.DO_NOT_CONTACT || 0)} à ne plus contacter, ${nf.format(bs.CUSTOMER || 0)} client(s).
+        « Appels IA économisés » compte les réponses produites sans modèle (refus, offres, accusés ignorés, IA en pause) : chacune aurait sinon coûté un appel.</p></section>`;
+  } catch (e) {
+    box.innerHTML = `<section class="panel"><h2>Ventes Telegram Stars et économies IA</h2><p class="hint">Indisponible tant que la migration Stars n'est pas appliquée.</p></section>`;
+  }
+}
+
+// Aperçus & ventes : offres en Stars, conditions, budget IA.
+async function loadStarsPanel() {
+  const box = $("#stars-panel"); if (!box) return;
+  const s = state.settings || {};
+  let offers = [], media = [];
+  try {
+    [offers, media] = await Promise.all([
+      q(sb.from("star_offers").select("id,title,description,star_count,delivery,active,adult_only,star_offer_media(media_id,position)").order("star_count")),
+      q(sb.from("media_items").select("id,storage_path,tier,caption,active").eq("tier", "paid").order("id")),
+    ]);
+  } catch (e) { box.innerHTML = `<h2>Ventes en Telegram Stars</h2><p class="hint">Indisponible tant que la migration Stars n'est pas appliquée.</p>`; return; }
+  const mediaName = (m) => esc(m.caption || String(m.storage_path).split("/").pop());
+  box.innerHTML = `<div class="panel-head"><div><h2>Ventes en Telegram Stars</h2><p>Le contact paie sans quitter Telegram. Rien n'est livré avant la confirmation officielle de Telegram.</p></div>
+      <span class="tag ${s.stars_enabled ? "ok" : "warn"}">${s.stars_enabled ? "Activé" : "Désactivé"}</span></div>
+    <p class="hint">Une offre n'est présentée que si le contact demande explicitement un prix ou un achat, jamais après un refus (sauf nouvelle demande de sa part). « Média payant » : les photos restent floutées par Telegram jusqu'au paiement. « Pack après paiement » : bouton de paiement Telegram, livraison dès la confirmation. Les contenus marqués 18+ ne sont jamais vendus en Stars.</p>
+    <form id="stars-settings" class="field">
+      <label style="display:flex;gap:10px;align-items:center"><input type="checkbox" id="st-enabled" ${s.stars_enabled ? "checked" : ""}> Activer les offres en Stars (mode Automatique)</label>
+      <label for="st-terms">Conditions d'achat (affichées avant l'achat et via /terms)</label>
+      <textarea id="st-terms" rows="2" maxlength="600" placeholder="Contenus numériques livrés dans la discussion après paiement. Aide : /paysupport">${esc(s.stars_terms_text || "")}</textarea>
+      <label for="st-support">Réponse à /paysupport</label>
+      <textarea id="st-support" rows="2" maxlength="600">${esc(s.stars_support_text || "")}</textarea>
+      <div class="row" style="gap:12px">
+        <div><label for="st-maxcalls">Appels IA max / jour</label><input id="st-maxcalls" type="number" min="0" placeholder="illimité" value="${s.ai_daily_max_calls ?? ""}"></div>
+        <div><label for="st-maxusd">Budget IA / jour (USD)</label><input id="st-maxusd" type="number" min="0" step="0.01" placeholder="illimité" value="${s.ai_daily_budget_usd ?? ""}"></div>
+        <div><label for="st-price">Tarif IA (USD / million de tokens, entrée/sortie)</label><input id="st-price" placeholder="ex. 0.8/4" value="${esc(s.ai_price_per_mtok || "")}"></div>
+      </div>
+      <p class="hint">Sans tarif, les tokens sont mesurés mais aucun coût n'est inventé. Au-delà d'un plafond, aucune génération IA : les messages sont conservés et tu es prévenu.</p>
+      <button class="btn-primary" type="submit">Enregistrer</button>
+    </form>
+    <h3 style="margin-top:16px">Offres</h3>
+    <div id="st-offers">${offers.length ? offers.map((o) => `<div class="panel" style="padding:10px;margin:8px 0">
+      <div class="row" style="justify-content:space-between"><strong>${esc(o.title)} — ${o.star_count} ⭐</strong>
+        <span class="small">${o.delivery === "paid_media" ? "Média payant" : "Pack après paiement"} · ${(o.star_offer_media || []).length} média(s)${o.adult_only ? " · 18+ (non vendu en Stars)" : ""}</span></div>
+      <p class="small" style="margin:4px 0">${esc(o.description)}</p>
+      <label class="small" style="display:inline-flex;gap:6px;align-items:center"><input type="checkbox" data-st-active="${o.id}" ${o.active ? "checked" : ""}> Active</label>
+      <button class="btn-sm btn-danger" data-st-del="${o.id}" type="button" style="margin-left:8px">Supprimer</button></div>`).join("") : `<p class="small muted">Aucune offre.</p>`}</div>
+    <form id="st-new" class="field" style="margin-top:8px">
+      <div class="row" style="gap:12px">
+        <div class="grow"><label for="st-title">Titre (32 caractères max)</label><input id="st-title" maxlength="32" required></div>
+        <div><label for="st-stars">Prix en Stars</label><input id="st-stars" type="number" min="1" max="10000" required></div>
+        <div><label for="st-delivery">Livraison</label><select id="st-delivery"><option value="paid_media">Média payant (débloqué par Telegram)</option><option value="invoice_link">Pack après paiement</option></select></div>
+      </div>
+      <label for="st-desc">Description affichée avant l'achat (255 caractères max)</label><input id="st-desc" maxlength="255" required>
+      <label class="small" style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="st-adult"> Contenu réservé aux adultes (ne sera pas vendu en Stars)</label>
+      <fieldset style="border:1px solid var(--line);border-radius:10px;padding:8px"><legend class="small">Médias payants inclus (10 max)</legend>
+        ${media.length ? media.map((m) => `<label class="small" style="display:inline-flex;gap:6px;align-items:center;margin-right:12px"><input type="checkbox" name="st-media" value="${m.id}"> ${mediaName(m)}${m.active ? "" : " (inactif)"}</label>`).join("") : `<span class="small muted">Ajoute d'abord des photos « Payante » au catalogue ci-dessus.</span>`}</fieldset>
+      <button class="btn-sm" type="submit">Créer l'offre</button>
+    </form>`;
+  $("#stars-settings").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const num = (v) => (v === "" ? null : Number(v));
+    const patch = { stars_enabled: $("#st-enabled").checked, stars_terms_text: $("#st-terms").value.trim() || null, stars_support_text: $("#st-support").value.trim() || null,
+      ai_daily_max_calls: num($("#st-maxcalls").value), ai_daily_budget_usd: num($("#st-maxusd").value), ai_price_per_mtok: $("#st-price").value.trim() || null };
+    if (patch.ai_price_per_mtok && !/^\s*\d+(\.\d+)?\s*\/\s*\d+(\.\d+)?\s*$/.test(patch.ai_price_per_mtok)) return toast("Tarif attendu sous la forme entrée/sortie, ex. 0.8/4", true);
+    try { await q(sb.from("bot_settings").update(patch).eq("user_id", state.session.user.id)); Object.assign(state.settings ?? {}, patch); toast("Réglages Stars et budget enregistrés"); loadStarsPanel(); } catch (err) { fail(err); }
+  });
+  $("#st-new").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const ids = $$('input[name="st-media"]:checked').map((x) => Number(x.value));
+    if (!ids.length) return toast("Choisis au moins un média payant", true);
+    if (ids.length > 10) return toast("10 médias maximum par offre", true);
+    try {
+      const o = await q(sb.from("star_offers").insert({ user_id: state.session.user.id, title: $("#st-title").value.trim(), description: $("#st-desc").value.trim(),
+        star_count: Number($("#st-stars").value), delivery: $("#st-delivery").value, adult_only: $("#st-adult").checked }).select("id").single());
+      await q(sb.from("star_offer_media").insert(ids.map((media_id, position) => ({ offer_id: o.id, media_id, position }))));
+      toast("Offre créée"); loadStarsPanel();
+    } catch (err) { fail(err); }
+  });
+  box.querySelectorAll("[data-st-active]").forEach((cb) => cb.addEventListener("change", async () => {
+    try { await q(sb.from("star_offers").update({ active: cb.checked, updated_at: new Date().toISOString() }).eq("id", Number(cb.dataset.stActive))); toast(cb.checked ? "Offre activée" : "Offre désactivée"); } catch (err) { fail(err); cb.checked = !cb.checked; }
+  }));
+  box.querySelectorAll("[data-st-del]").forEach((b) => b.addEventListener("click", async () => {
+    if (!confirm("Supprimer cette offre ? Les commandes passées restent enregistrées.")) return;
+    try { await q(sb.from("star_offers").delete().eq("id", Number(b.dataset.stDel))); toast("Offre supprimée"); loadStarsPanel(); } catch (err) { fail(err); }
+  }));
+}

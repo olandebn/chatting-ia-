@@ -5,6 +5,7 @@
 export const ACTION_TYPES = [
   "SEND_FREE_PHOTO", "SEND_FREE_VIDEO", "SEND_PAID_MEDIA", "PRESENT_OFFER",
   "CREATE_PAYMENT_LINK", "CHECK_PAYMENT_STATUS", "SEND_TEXT", "HANDOFF_TO_HUMAN",
+  "PRESENT_STARS_OFFER", "RECORD_REFUSAL",
 ] as const;
 export type ActionType = typeof ACTION_TYPES[number];
 
@@ -19,7 +20,9 @@ export type Action =
   | { type: "CREATE_PAYMENT_LINK"; link_id: number }
   | { type: "CHECK_PAYMENT_STATUS"; link_id: number | null }
   | { type: "SEND_TEXT"; text: string }
-  | { type: "HANDOFF_TO_HUMAN"; reason: string };
+  | { type: "HANDOFF_TO_HUMAN"; reason: string }
+  | { type: "PRESENT_STARS_OFFER"; offer_id: number }
+  | { type: "RECORD_REFUSAL"; scope: "offer" | "commercial" | "all"; kind: string; offer_id: number | null };
 
 export type ValidationContext = { paymentConfirmed: boolean; confirmedPaymentIds: string[]; safetyHigh: boolean; underage: boolean };
 
@@ -28,8 +31,8 @@ export function validateAction(a: Action, c: ValidationContext): string | null {
   if (!ACTION_TYPES.includes(a?.type as ActionType)) return "type d'action inconnu";
   const mediaOk = (m: MediaItem | undefined, kind: "photo" | "video", tier: "free" | "paid") =>
     !!m && typeof m.ref === "string" && /^[\w./-]{3,300}$/.test(m.ref) && !m.ref.includes("..") && m.kind === kind && m.tier === tier;
-  const commercial = ["SEND_PAID_MEDIA", "PRESENT_OFFER", "CREATE_PAYMENT_LINK"].includes(a.type);
-  if (c.underage && a.type !== "SEND_TEXT" && a.type !== "HANDOFF_TO_HUMAN") return "indice de minorité : seules les réponses neutres sont permises";
+  const commercial = ["SEND_PAID_MEDIA", "PRESENT_OFFER", "CREATE_PAYMENT_LINK", "PRESENT_STARS_OFFER"].includes(a.type);
+  if (c.underage && !["SEND_TEXT", "HANDOFF_TO_HUMAN", "RECORD_REFUSAL"].includes(a.type)) return "indice de minorité : seules les réponses neutres sont permises";
   if (c.safetyHigh && (commercial || a.type.startsWith("SEND_FREE"))) return "situation sensible : médias et offres suspendus";
   switch (a.type) {
     case "SEND_FREE_PHOTO": return mediaOk(a.media, "photo", "free") ? capOk(a.caption) : "photo gratuite invalide";
@@ -45,6 +48,8 @@ export function validateAction(a: Action, c: ValidationContext): string | null {
     }
     case "SEND_TEXT": return typeof a.text === "string" && a.text.trim().length > 0 && a.text.length <= 4000 ? null : "texte vide ou trop long";
     case "HANDOFF_TO_HUMAN": return typeof a.reason === "string" && a.reason.length > 0 ? null : "raison manquante";
+    case "PRESENT_STARS_OFFER": return Number.isInteger(a.offer_id) && a.offer_id > 0 ? null : "offre Stars invalide";
+    case "RECORD_REFUSAL": return ["offer", "commercial", "all"].includes(a.scope) ? null : "portée de refus invalide";
   }
 }
 const capOk = (c: string | null) => (c === null || (typeof c === "string" && c.length <= 1024) ? null : "légende trop longue");
@@ -52,7 +57,7 @@ const capOk = (c: string | null) => (c === null || (typeof c === "string" && c.l
 // Identifiant d'opération unique et déterministe : la même action pour la même réponse ne peut pas
 // être exécutée deux fois (contrainte unique en base), même si le worker est relancé.
 export function operationId(replyId: number | string, a: Action, attempt = 0): string {
-  const key = "media" in a ? (a as any).media.ref : a.type === "CREATE_PAYMENT_LINK" || a.type === "CHECK_PAYMENT_STATUS" ? String(a.link_id) : a.type === "HANDOFF_TO_HUMAN" ? a.reason : "";
+  const key = "media" in a ? (a as any).media.ref : a.type === "CREATE_PAYMENT_LINK" || a.type === "CHECK_PAYMENT_STATUS" ? String(a.link_id) : a.type === "HANDOFF_TO_HUMAN" ? a.reason : a.type === "PRESENT_STARS_OFFER" ? String(a.offer_id) : a.type === "RECORD_REFUSAL" ? a.scope : "";
   return `${replyId}:${a.type}:${key}${attempt ? `:r${attempt}` : ""}`.slice(0, 200);
 }
 
@@ -149,6 +154,7 @@ export const FALLBACKS: Record<string, string[]> = {
   no_free_photo: ["Je n'ai pas d'autre photo à t'envoyer gratuitement pour l'instant.", "Là je n'ai plus de photo gratuite à partager, désolée.", "Je t'ai déjà montré ce que je pouvais envoyer gratuitement."],
   no_video: ["Je n'envoie pas de vidéo ici.", "Pas de vidéo de mon côté sur Telegram.", "Les vidéos, je n'en partage pas ici."],
   generic: ["Dis-m'en un peu plus.", "Je t'écoute.", "Ah oui ? Raconte."],
+  stars_open: ["Je te l'ai mise juste au-dessus 🙂", "Elle est juste au-dessus si tu veux 🙂"],
   all_seen: ["Je t'ai déjà montré mes petits aperçus disponibles pour l'instant 🤭", "Tu as déjà vu tous mes petits aperçus du moment 🤭", "Là tu as déjà tout vu de ce que je peux montrer gratuitement 🤭"],
   daily_used: ["Je t'en ai déjà envoyé une aujourd'hui 🤭", "Une petite photo par jour, et tu as déjà eu la tienne aujourd'hui 😉", "Tu as déjà eu ton petit aperçu du jour 🤭"],
   photo_failed: ["Oups, ma photo n'est pas passée, je réessaie 🤍"],

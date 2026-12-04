@@ -5,6 +5,9 @@ import { type ActionLog, type Deps, runTurn, TelegramSendError, type TurnState }
 import { generateWithFallback, ProviderUnavailable } from "./providers.ts";
 import type { Delivery, MediaItem } from "./actions.ts";
 import type { Msg } from "./understand.ts";
+import { budgetAllows, circuitAfter, circuitAllows, costUsd, MAX_QUEUE_HOURS, parsePrice, type ProviderState } from "./budget.ts";
+import { nextStatus, type ContactStatus } from "./commercial.ts";
+import { presentStarsOffer, type StarOffer } from "./stars.ts";
 
 export const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -342,11 +345,13 @@ async function track(user_id: string, chat_id: number | null, kind: string, extr
 }
 
 async function logUsage(a: Account, chat: any, provider: string, model: string, tin: unknown, tout: unknown) {
+  const tokens_in = tin !== null && tin !== undefined && Number.isFinite(Number(tin)) ? Number(tin) : null;
+  const tokens_out = tout !== null && tout !== undefined && Number.isFinite(Number(tout)) ? Number(tout) : null;
+  // Coût calculé uniquement avec un tarif configuré (« entrée/sortie » USD par million de tokens) : aucun tarif inventé.
+  const price = parsePrice(a.settings?.ai_price_per_mtok ?? (await cfg(`ai_price_${provider}`)));
   const { error } = await db.from("ai_usage").insert({
-    user_id: a.user_id, chat_id: chat.id, provider, model,
-    tokens_in: Number.isFinite(Number(tin)) ? Number(tin) : null,
-    tokens_out: Number.isFinite(Number(tout)) ? Number(tout) : null,
-    estimated_usd: null, // aucun tarif inventé : le coût est calculé quand un tarif est configuré
+    user_id: a.user_id, chat_id: chat.id, provider, model, tokens_in, tokens_out,
+    estimated_usd: costUsd(tokens_in, tokens_out, price), outcome: "ok",
   });
   if (error) console.error("ai_usage", error.message);
 }
@@ -445,20 +450,20 @@ export async function processReply(reply: any): Promise<string> {
 
   // V4 : un seul lot de messages entrants → une intention typée, enregistrée.
   const batch = await pendingBatch(chat);
-  const intent = classifyIntent(batch.text, { isFirstMessage: batch.first });
-  if (batch.count) await track(a.user_id, chat.id, "intent", { intent: intent.intent, confidence: intent.confidence, detail: { messages: batch.count, signals: intent.signals } });
-  if (intent.intent === "stop_request") {
-    await db.from("chats").update({ ai_stopped: true }).eq("id", chat.id);
-    await db.from("preview_automation_state").upsert({ chat_id: chat.id, user_id: a.user_id, stage: "declined", last_reason: "Demande d'arrêt", updated_at: new Date().toISOString() }, { onConflict: "chat_id" });
-    await track(a.user_id, chat.id, "stop_request", { intent: intent.intent, confidence: intent.confidence });
-    if (mode === "auto") { try { await sendBusiness(a, chat, "Pas de souci, je ne t'écris plus. Bonne continuation.", reply.id); return "sent"; } catch (_) { /* suite ci-dessous */ } }
-    await finish("skipped", "Demande d'arrêt des messages : IA arrêtée pour ce contact");
+  // Aucun message reçu = aucune génération IA (jamais de relance « parce qu'un délai est écoulé »).
+  if (!batch.count) {
+    await track(a.user_id, chat.id, "ai_call_avoided", { detail: { reason: "no_inbound_message" } });
+    await finish("skipped", "Aucun nouveau message du contact : aucune génération");
     return "skipped";
   }
-  if (intent.intent === "offer_declined") {
-    await track(a.user_id, chat.id, "declined", { intent: intent.intent, confidence: intent.confidence });
-    await db.from("preview_automation_state").upsert({ chat_id: chat.id, user_id: a.user_id, stage: "declined", last_reason: "Refus explicite", updated_at: new Date().toISOString() }, { onConflict: "chat_id" });
+  // Réponse restée trop longtemps en file (panne IA prolongée) : abandonnée plutôt que de répondre hors contexte.
+  if (Date.now() - new Date(reply.created_at).getTime() > MAX_QUEUE_HOURS * 3600_000) {
+    await finish("failed", `Réponse en attente depuis plus de ${MAX_QUEUE_HOURS} h : abandonnée (message conservé)`);
+    return "failed";
   }
+  const intent = classifyIntent(batch.text, { isFirstMessage: batch.first });
+  await track(a.user_id, chat.id, "intent", { intent: intent.intent, confidence: intent.confidence, detail: { messages: batch.count, signals: intent.signals } });
+  // Refus et demandes d'arrêt : enregistrés par le moteur (RECORD_REFUSAL), plus ici.
   if (["payment_problem", "purchase_claimed", "complaint"].includes(intent.intent)) {
     await track(a.user_id, chat.id, intent.intent, { intent: intent.intent, confidence: intent.confidence });
     if (intent.intent === "complaint") await notifyOwner(a, `⚠️ ${chat.title ?? "Un contact"} : réclamation.\n\n« ${batch.text.slice(0, 300)} »`);
@@ -522,6 +527,11 @@ export async function processReply(reply: any): Promise<string> {
   if (result.plan.wantsOffer && result.plan.actions.some((x) => x.type === "PRESENT_OFFER") && result.text && /\/functions\/v1\/go\?c=|dropp\.fans/.test(result.text)) {
     await track(a.user_id, chat.id, "offer_presented", { intent: result.plan.analysis.intent.intent, confidence: result.plan.analysis.intent.confidence });
     await db.from("preview_automation_state").upsert({ chat_id: chat.id, user_id: a.user_id, stage: "offer_sent", last_reason: "Offre V4 sur demande explicite", updated_at: now }, { onConflict: "chat_id" });
+    await setContactStatus(a, chat, "offer_sent", "Offre présentée sur demande explicite", "ai");
+  }
+  if (result.plan.starsOffer) {
+    await track(a.user_id, chat.id, "stars_offer_presented", { detail: { offer_id: result.plan.starsOffer.id, star_count: result.plan.starsOffer.star_count } });
+    await setContactStatus(a, chat, "offer_sent", "Offre Stars présentée sur demande explicite", "ai");
   }
   // Un message arrivé juste pendant l'envoi ne doit jamais rester sans réponse.
   const lastAt = state.batch[state.batch.length - 1]?.at;
@@ -568,7 +578,57 @@ async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation")
     ],
     handoffOpen: !!chat.handoff_open,
     maxEmojis: Number(a.settings?.quality_max_emojis ?? 1),
+    ...(await loadCommercial(a, chat)),
   };
+}
+
+// Statut commercial, refus et offres Stars : relus en base à chaque tour (persistants après redémarrage du worker).
+async function loadCommercial(a: Account, chat: any): Promise<Pick<TurnState, "commercial" | "offerPending" | "lastOfferId" | "starsEnabled" | "starOffers" | "termsLine">> {
+  const since24 = new Date(Date.now() - 864e5).toISOString();
+  const [{ data: declines }, { data: offers }, { data: lastOrder }, { data: lastLinkOffer }] = await Promise.all([
+    db.from("offer_declines").select("offer_id,scope").eq("chat_id", chat.id).eq("scope", "offer").not("offer_id", "is", null),
+    db.from("star_offers").select("id,title,description,star_count,delivery,active,adult_only,star_offer_media(position,media_items(id,storage_path,kind,active))")
+      .eq("user_id", a.user_id).eq("active", true).order("star_count").order("id"),
+    db.from("star_orders").select("offer_id,status,created_at").eq("chat_id", chat.id).order("created_at", { ascending: false }).limit(1).maybeSingle(),
+    db.from("funnel_events").select("created_at").eq("chat_id", chat.id).in("kind", ["offer_presented", "stars_offer_presented"]).gte("created_at", since24).limit(1).maybeSingle(),
+  ]);
+  const starOffers: StarOffer[] = (offers ?? []).map((o: any) => ({
+    id: o.id, title: o.title, description: o.description, star_count: o.star_count, delivery: o.delivery, active: o.active, adult_only: o.adult_only,
+    media: (o.star_offer_media ?? []).filter((x: any) => x.media_items?.active).sort((x: any, y: any) => x.position - y.position)
+      .map((x: any) => ({ id: x.media_items.id, ref: x.media_items.storage_path, kind: x.media_items.kind })),
+  }));
+  const pendingOrder = lastOrder && lastOrder.status === "offered" && lastOrder.created_at >= since24;
+  return {
+    commercial: {
+      status: (chat.contact_status ?? "ACTIVE") as ContactStatus,
+      optout: !!chat.commercial_optout || !!chat.do_not_contact,
+      doNotContact: !!chat.do_not_contact,
+      declinedOfferIds: (declines ?? []).map((d: any) => Number(d.offer_id)),
+    },
+    offerPending: !!pendingOrder || !!lastLinkOffer || chat.contact_status === "OFFER_SENT",
+    lastOfferId: lastOrder?.offer_id ?? null,
+    starsEnabled: !!a.settings?.stars_enabled,
+    starOffers,
+    termsLine: a.settings?.stars_terms_text ? String(a.settings.stars_terms_text).slice(0, 200) : null,
+  };
+}
+
+// Changement de statut client, historisé. Un refus commercial n'est jamais un blocage total.
+async function setContactStatus(a: Account, chat: any, ev: Parameters<typeof nextStatus>[1], reason: string, source: "ai" | "owner" | "system" | "payment") {
+  const { data: cur } = await db.from("chats").select("contact_status,commercial_optout,do_not_contact").eq("id", chat.id).maybeSingle();
+  const from = (cur?.contact_status ?? "ACTIVE") as ContactStatus;
+  const to = nextStatus(from, ev);
+  const now = new Date().toISOString();
+  const patch: Record<string, unknown> = {};
+  if (to) { patch.contact_status = to; patch.status_updated_at = now; }
+  if (ev === "commercial_optout" || ev === "do_not_contact") Object.assign(patch, { commercial_optout: true, commercial_optout_at: now, commercial_optout_reason: reason.slice(0, 200) });
+  if (ev === "do_not_contact") Object.assign(patch, { do_not_contact: true, do_not_contact_at: now });
+  if (ev === "optin" && cur?.commercial_optout) Object.assign(patch, { commercial_optout: false, commercial_optout_at: null, commercial_optout_reason: null });
+  if (!Object.keys(patch).length) return;
+  await db.from("chats").update(patch).eq("id", chat.id);
+  await db.from("contact_status_events").insert({ user_id: a.user_id, chat_id: chat.id, from_status: from, to_status: to ?? from, reason: reason.slice(0, 300), source });
+  if (ev === "commercial_optout") await track(a.user_id, chat.id, "commercial_optout", { detail: { reason } });
+  if (ev === "do_not_contact") await track(a.user_id, chat.id, "do_not_contact", { detail: { reason } });
 }
 
 // ---------- Moteur V4 : dépendances réelles (Telegram, base, IA) ----------
@@ -612,6 +672,22 @@ function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
     replyId,
     async llm(guidance) {
       const primaryName = (await cfg("ai_provider")) || "anthropic";
+      // Disjoncteur : après une erreur de crédit ou de clé, aucun appel tant qu'il est ouvert (pas de boucle coûteuse).
+      const { data: pst } = await db.from("ai_provider_state").select("open_until,consecutive_failures,last_category").eq("provider", primaryName).maybeSingle();
+      const gate = circuitAllows(pst as ProviderState | null, Date.now());
+      if (!gate.ok) throw new ProviderUnavailable((pst?.last_category ?? "no_credit") as any, `Fournisseur ${primaryName} en pause jusqu'à ${gate.until}`, [], "circuit", gate.until);
+      // Plafonds quotidiens configurables (appels, coût estimé).
+      const maxCalls = a.settings?.ai_daily_max_calls ?? null, maxUsd = a.settings?.ai_daily_budget_usd ?? null;
+      if (maxCalls !== null || maxUsd !== null) {
+        const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
+        const { data: used } = await db.from("ai_usage").select("estimated_usd").eq("user_id", a.user_id).eq("outcome", "ok").gte("created_at", dayStart.toISOString()).limit(10000);
+        const usd = (used ?? []).reduce((t: number, u: any) => t + Number(u.estimated_usd ?? 0), 0);
+        const b = budgetAllows({ calls: (used ?? []).length, usd: (used ?? []).some((u: any) => u.estimated_usd !== null) ? usd : null }, { maxCalls: maxCalls === null ? null : Number(maxCalls), maxUsd: maxUsd === null ? null : Number(maxUsd) });
+        if (!b.ok) {
+          const tomorrow = new Date(dayStart.getTime() + 864e5).toISOString();
+          throw new ProviderUnavailable("provider_error", b.reason!, [], "budget", tomorrow);
+        }
+      }
       const backupName = (await cfg("ai_fallback_provider")) || "";
       const dailyMax = Number((await cfg("ai_fallback_daily_max")) || 100);
       const { data: lastContact } = await db.from("messages").select("text").eq("chat_id", chat.id).eq("role", "contact").order("created_at", { ascending: false }).limit(1).maybeSingle();
@@ -625,9 +701,16 @@ function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
               .gte("created_at", new Date(Date.now() - 864e5).toISOString());
             return (count ?? 0) < dailyMax;
           },
-          onFailure: (p, category, message) => track(a.user_id, chat.id, "ai_failure", { detail: { provider: p, category, message: message.slice(0, 160) } }),
+          onFailure: async (p, category, message) => {
+            await track(a.user_id, chat.id, "ai_failure", { detail: { provider: p, category, message: message.slice(0, 160) } });
+            await db.from("ai_usage").insert({ user_id: a.user_id, chat_id: chat.id, provider: p, model: "", reply_id: replyId, outcome: "error", error_category: category });
+            const { data: cur } = await db.from("ai_provider_state").select("open_until,consecutive_failures,last_category").eq("provider", p).maybeSingle();
+            const next = circuitAfter(cur as ProviderState | null, category, Date.now());
+            await db.from("ai_provider_state").upsert({ provider: p, ...next, updated_at: new Date().toISOString() });
+          },
         },
       );
+      if (pst?.consecutive_failures) await db.from("ai_provider_state").upsert({ provider: r.provider, ...circuitAfter(null, "ok", Date.now()), updated_at: new Date().toISOString() });
       if (r.usedFallback) await track(a.user_id, chat.id, "ai_fallback_used", { detail: { provider: r.provider } });
       return stripPressure(r.text, String(lastContact?.text ?? ""));
     },
@@ -697,6 +780,47 @@ function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
       await track(a.user_id, chat.id, "handoff", { detail: { reason } });
       await notifyOwner(a, `🙋 Intervention humaine nécessaire — ${chat.title ?? "un contact"}\n${reason}\n\nL'IA ne répond plus à cette discussion tant que tu ne l'as pas réactivée dans Conversations.`);
     },
+    async recordRefusal(r) {
+      await db.from("offer_declines").insert({ user_id: a.user_id, chat_id: chat.id, offer_id: r.offer_id, scope: r.scope, kind: r.kind.slice(0, 40) });
+      await track(a.user_id, chat.id, "declined", { intent: "offer_declined", detail: { scope: r.scope, kind: r.kind, offer_id: r.offer_id } });
+      await db.from("preview_automation_state").upsert({ chat_id: chat.id, user_id: a.user_id, stage: "declined", last_reason: `Refus (${r.kind})`, updated_at: new Date().toISOString() }, { onConflict: "chat_id" });
+      // Annuler ce qui devenait une sollicitation : factures Stars encore ouvertes (le média payant déjà affiché reste
+      // achetable s'il le souhaite, mais rien n'est renvoyé) et toute autre réponse programmée pour ce contact.
+      let q = db.from("star_orders").update({ status: "cancelled", error: "Refus du contact" }).eq("chat_id", chat.id).eq("status", "offered").eq("delivery", "invoice_link");
+      if (r.scope === "offer" && r.offer_id) q = q.eq("offer_id", r.offer_id);
+      const { data: cancelledOrders } = await q.select("id");
+      const { data: cancelledReplies } = await db.from("replies").update({ status: "cancelled", error: "Refus du contact : sollicitation annulée" })
+        .eq("chat_id", chat.id).eq("status", "scheduled").neq("id", replyId).select("id");
+      const cancelled = (cancelledOrders ?? []).length + (cancelledReplies ?? []).length;
+      for (let i = 0; i < cancelled; i++) await track(a.user_id, chat.id, "followup_avoided", { detail: { reason: "refusal", scope: r.scope } });
+      if (r.scope !== "offer") await notifyOwner(a, `🛑 ${chat.title ?? "Un contact"} a refusé les propositions commerciales (${r.kind}). Plus aucune offre ne lui sera faite sans nouvelle demande explicite.`);
+      return { cancelled };
+    },
+    async setStatus(ev, reason) { await setContactStatus(a, chat, ev, reason, "ai"); },
+    async presentStars(offer) {
+      if (!a.connection) return { ok: false, reason: "Pas de connexion Business" };
+      return await presentStarsOffer({
+        connectionId: a.connection.id, tgChatId: chat.tg_chat_id,
+        tg: (m, b) => tgStrict(m, b),
+        async mediaUrl(ref) {
+          const { data, error } = await db.storage.from("relais-preview-media").createSignedUrl(ref, 300);
+          if (error || !data?.signedUrl) throw new Error("Média indisponible dans le stockage");
+          return data.signedUrl;
+        },
+        async openOrder(o, payload) {
+          const { data, error } = await db.from("star_orders").insert({ user_id: a.user_id, chat_id: chat.id, offer_id: o.id, payload, delivery: o.delivery, star_count: o.star_count })
+            .select("id,chat_id,offer_id,payload,delivery,star_count,status").single();
+          if (error?.code === "23505") return "already_open";
+          if (error || !data) throw new Error("Commande impossible : " + (error?.message ?? ""));
+          return data as any;
+        },
+        async setOrderMessage(id, mid, link) {
+          await db.from("star_orders").update({ tg_message_id: mid, invoice_link: link }).eq("id", id);
+          await recordOut(mid ?? 0, `[Offre Stars présentée] ${offer.title} — ${offer.star_count} ⭐`, `⭐ ${offer.title}`);
+        },
+        async cancelOrder(id, err) { await db.from("star_orders").update({ status: "cancelled", error: err.slice(0, 300) }).eq("id", id).eq("status", "offered"); },
+      }, offer, a.settings?.stars_terms_text ? String(a.settings.stars_terms_text).slice(0, 200) : null);
+    },
     async markDeclined(reason) {
       await db.from("preview_automation_state").upsert({ chat_id: chat.id, user_id: a.user_id, stage: "declined", last_reason: reason, updated_at: new Date().toISOString() }, { onConflict: "chat_id" });
     },
@@ -708,6 +832,18 @@ function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
 // Panne du fournisseur IA : alerte (au plus une fois par 3 h), nouvelle tentative différée, aucun message perdu.
 async function handleProviderFailure(a: Account, chat: any, reply: any, err: ProviderUnavailable, finish: (s: string, e?: string) => any): Promise<string> {
   const retries = Number(reply.retry_count ?? 0);
+  if (err.skipped) {
+    // Aucun appel n'a été fait (disjoncteur ouvert / budget atteint) : la réponse attend, sans consommer de nouvelle tentative.
+    await track(a.user_id, chat.id, err.skipped === "budget" ? "ai_budget_reached" : "ai_call_avoided", { detail: { reason: err.skipped === "budget" ? err.detail : "circuit_open", until: err.until } });
+    if (err.skipped === "budget") {
+      const { data: recent } = await db.from("funnel_events").select("id").eq("user_id", a.user_id).eq("kind", "ai_budget_reached").gte("created_at", new Date(Date.now() - 6 * 3600_000).toISOString()).limit(2);
+      if ((recent ?? []).length <= 1) await notifyOwner(a, `💸 Relais IA : ${err.detail}. Les réponses IA reprendront demain (messages conservés). Tu peux relever la limite dans Aperçus & ventes.`);
+    }
+    const due = err.until ? new Date(Math.max(new Date(err.until).getTime(), Date.now() + 60_000)) : new Date(Date.now() + 30 * 60_000);
+    const { error } = await db.from("replies").update({ status: "scheduled", due_at: due.toISOString(), claimed_at: null, error: `IA en pause (${err.skipped === "budget" ? "budget" : "crédit/clé"}) : réponse différée, aucun appel facturé.` })
+      .eq("id", reply.id).eq("status", "generating");
+    return error ? "failed" : "deferred";
+  }
   if (OUTAGE_FAILURES.includes(err.category)) {
     const { data: recentAlert } = await db.from("funnel_events").select("id").eq("user_id", a.user_id).eq("kind", "ai_outage_alert")
       .gte("created_at", new Date(Date.now() - 3 * 3600_000).toISOString()).limit(1).maybeSingle();
@@ -721,6 +857,14 @@ async function handleProviderFailure(a: Account, chat: any, reply: any, err: Pro
     await db.from("chats").update({ handoff_open: true, handoff_reason: "Contenu refusé par le fournisseur IA", handoff_at: new Date().toISOString() }).eq("id", chat.id);
     await finish("skipped", "Contenu refusé par le fournisseur IA : intervention humaine nécessaire");
     return "skipped";
+  }
+  if (OUTAGE_FAILURES.includes(err.category)) {
+    // Crédit épuisé / clé refusée : le disjoncteur est ouvert, la réponse attend sa réouverture (une seule requête d'essai).
+    const { data: st } = await db.from("ai_provider_state").select("open_until").eq("provider", err.tried[0] ?? "").maybeSingle();
+    const due = st?.open_until ? new Date(st.open_until) : new Date(Date.now() + 30 * 60_000);
+    const { error } = await db.from("replies").update({ status: "scheduled", due_at: due.toISOString(), claimed_at: null, retry_count: retries + 1,
+      error: `IA indisponible (${err.category}) : en pause jusqu'à ${due.toISOString().slice(11, 16)} UTC, messages conservés.` }).eq("id", reply.id).eq("status", "generating");
+    if (!error) return "retry-scheduled";
   }
   const backoffMin = err.category === "rate_limited" ? [1.5, 3, 6] : [5, 15, 30];
   if (retries < backoffMin.length) {

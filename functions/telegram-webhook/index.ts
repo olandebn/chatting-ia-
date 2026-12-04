@@ -1,5 +1,6 @@
 // Relais IA — webhook Telegram (Business + messages privés au bot)
 import { cfg, db, effectiveMode, loadAccount, sendBusiness, tg } from "./core.ts";
+import { handleStarsUpdate } from "../worker/stars_db.ts";
 
 const HELP =
   "Bonjour 👋 Je suis l'assistant Relais IA.\n\n" +
@@ -53,6 +54,12 @@ async function handlePrivate(m: any) {
     );
   }
 
+  // Exigences Telegram pour les paiements en Stars : conditions, support, assistance paiement.
+  if (/^\/(terms|paysupport|support)\b/.test(text)) {
+    const { data: s } = await db.from("bot_settings").select("stars_terms_text,stars_support_text").eq("stars_enabled", true).limit(1).maybeSingle();
+    if (text.startsWith("/terms")) return reply(s?.stars_terms_text || "Conditions d'achat : contenus numériques payés en Telegram Stars, livrés dans la discussion après confirmation du paiement par Telegram. Pour toute question : /paysupport");
+    return reply(s?.stars_support_text || "Pour un problème de paiement en Stars, écris ici ta question avec la date de l'achat : le propriétaire te répondra. Un remboursement est possible en cas de contenu non livré.");
+  }
   const uid = await userByTelegramId(from.id);
   if (text.startsWith("/learn")) {
     if (!uid) return reply("Lie d'abord ton compte depuis ton tableau de bord.");
@@ -260,7 +267,14 @@ Deno.serve(async (req) => {
   }
   const u = await req.json().catch(() => null);
   if (!u) return new Response("ok");
+  // Deux livraisons identiques d'une même mise à jour Telegram : traitée une seule fois.
+  if (typeof u.update_id === "number") {
+    const { error: dup } = await db.from("processed_updates").insert({ update_id: u.update_id });
+    if (dup?.code === "23505") return new Response("ok");
+  }
   try {
+    // Paiements Telegram Stars (pré-validation, paiement confirmé, média payant acheté, remboursement).
+    if (await handleStarsUpdate(u)) return new Response("ok");
     if (u.business_connection) await handleConnection(u.business_connection);
     else if (u.business_message) await handleBusinessMessage(u.business_message);
     else if (u.edited_business_message) await handleEdited(u.edited_business_message);

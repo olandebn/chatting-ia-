@@ -4,6 +4,7 @@ import { authUser, CORS, db, json, loadAccount, sendBusiness, tg, cfg, setCfg, S
 const ALLOWED_UPDATES = [
   "message", "callback_query", "business_connection", "business_message",
   "edited_business_message", "deleted_business_messages",
+  "pre_checkout_query", "purchased_paid_media",
 ];
 
 async function isAdmin(uid: string) {
@@ -54,6 +55,27 @@ Deno.serve(async (req) => {
         return json({ ok: true });
       }
 
+      // ----- Telegram Stars : remboursement à l'initiative du propriétaire -----
+      case "stars_refund": {
+        const { data: o } = await db.from("star_orders").select("id,status,delivery,telegram_payment_charge_id,payer_tg_id,star_count,chat_id")
+          .eq("id", String(body.order_id ?? "")).eq("user_id", uid).maybeSingle();
+        if (!o) return json({ error: "Commande introuvable" }, 404);
+        if (!["paid", "delivered", "delivery_failed"].includes(o.status)) return json({ error: "Seule une commande payée peut être remboursée" }, 400);
+        // Les achats de médias payants (sendPaidMedia) ne fournissent pas d'identifiant de paiement remboursable par le bot.
+        if (o.delivery !== "invoice_link" || !o.telegram_payment_charge_id || o.telegram_payment_charge_id.startsWith("paid_media:") || !o.payer_tg_id)
+          return json({ error: "Remboursement automatique impossible pour cet achat (média payant Telegram) : à traiter depuis Telegram." }, 400);
+        try {
+          await tg("refundStarPayment", { user_id: o.payer_tg_id, telegram_payment_charge_id: o.telegram_payment_charge_id });
+        } catch (e) {
+          await db.from("star_payment_events").insert({ user_id: uid, order_id: o.id, kind: "refund_failed", detail: { error: String((e as Error).message).slice(0, 200) } });
+          return json({ error: "Telegram a refusé le remboursement : " + String((e as Error).message).slice(0, 150) }, 400);
+        }
+        await db.from("star_orders").update({ status: "refunded", refunded_at: new Date().toISOString() }).eq("id", o.id);
+        await db.from("star_payment_events").insert({ user_id: uid, order_id: o.id, kind: "refund_requested", star_count: o.star_count });
+        await db.from("funnel_events").insert({ user_id: uid, chat_id: o.chat_id, kind: "stars_refunded", detail: { order_id: o.id, star_count: o.star_count } });
+        return json({ ok: true });
+      }
+
       // ----- Telegram -----
       case "refresh_rights": {
         const a = await loadAccount(uid);
@@ -96,6 +118,10 @@ Deno.serve(async (req) => {
           has_token: !!token,
           has_anthropic_key: !!(await cfg("anthropic_api_key")),
           model: await cfg("anthropic_model"),
+          ai_provider: (await cfg("ai_provider")) || "anthropic",
+          has_openai_key: !!Deno.env.get("OPENAI_API_KEY"),
+          openai_model: (await cfg("openai_model")) || "gpt-5.4-mini",
+          has_notrack_key: !!Deno.env.get("NOTRACK_API_KEY"),
           webhook,
         });
       }
@@ -118,6 +144,26 @@ Deno.serve(async (req) => {
           out.anthropic = "ok";
         }
         if (body.anthropic_model) { await setCfg("anthropic_model", String(body.anthropic_model).trim()); out.model = "ok"; }
+        if (body.openai_model) {
+          const model = String(body.openai_model).trim();
+          if (!["gpt-5.4-mini", "gpt-5.4"].includes(model))
+            return json({ error: "Modèle OpenAI non autorisé" }, 400);
+          await setCfg("openai_model", model);
+          out.openai_model = "ok";
+        }
+        if (body.ai_provider) {
+          const provider = String(body.ai_provider).trim();
+          if (!["anthropic", "openai", "notrack"].includes(provider))
+            return json({ error: "Fournisseur IA inconnu" }, 400);
+          if (provider === "openai" && !Deno.env.get("OPENAI_API_KEY"))
+            return json({ error: "Définis d'abord OPENAI_API_KEY dans les secrets Supabase Edge Functions" }, 400);
+          if (provider === "notrack" && !Deno.env.get("NOTRACK_API_KEY"))
+            return json({ error: "Ajoute NOTRACK_API_KEY dans Supabase Edge Functions → Secrets" }, 400);
+          if (provider === "anthropic" && !(await cfg("anthropic_api_key")))
+            return json({ error: "Aucune clé Anthropic configurée" }, 400);
+          await setCfg("ai_provider", provider);
+          out.ai_provider = provider;
+        }
         if (body.telegram_bot_token) {
           const token = String(body.telegram_bot_token).trim();
           const me = await tg("getMe", {}, token);
@@ -134,6 +180,8 @@ Deno.serve(async (req) => {
             commands: [
               { command: "learn", description: "Enseigner une consigne de style" },
               { command: "status", description: "État de ton assistant" },
+              { command: "terms", description: "Conditions d'achat (Telegram Stars)" },
+              { command: "paysupport", description: "Aide pour un paiement en Stars" },
             ],
           }, token).catch(() => {});
           await setCfg("telegram_bot_token", token);

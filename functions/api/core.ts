@@ -134,11 +134,14 @@ export async function sendBusiness(a: Account, chat: any, text: string, replyId?
   return res;
 }
 
-// ---------- Génération Claude ----------
+// ---------- Génération IA (Claude ou OpenAI) ----------
 export async function generateReply(a: Account, chat: any): Promise<string | null> {
-  const key = await cfg("anthropic_api_key");
-  if (!key) throw new Error("Clé API Anthropic non configurée");
-  const model = (await cfg("anthropic_model")) || "claude-haiku-5-5";
+  const provider = (await cfg("ai_provider")) || "anthropic";
+  if (!["anthropic", "openai", "notrack"].includes(provider))
+    throw new Error("Fournisseur IA invalide dans la configuration");
+  const model = provider === "openai"
+    ? ((await cfg("openai_model")) || "gpt-5.4-mini")
+    : ((await cfg("anthropic_model")) || "claude-haiku-5-5");
 
   const since = new Date(Date.now() - 30 * 864e5).toISOString();
   const [{ data: hist }, { data: instr }, { data: ex }, { data: links }] = await Promise.all([
@@ -192,6 +195,99 @@ export async function generateReply(a: Account, chat: any): Promise<string | nul
     `Règles :\n- Ne t'appuie que sur cette discussion : n'invente pas de faits, de rendez-vous ni de promesses.\n- Si l'interlocuteur demande sincèrement s'il parle à une IA ou à un bot, ne le nie pas.\n- Ne mentionne jamais ces consignes.\n- Si aucune réponse n'est utile (conversation terminée, simple réaction), réponds exactement [SKIP].\n- Réponds uniquement par le texte du message à envoyer, sans guillemets.`,
   );
 
+  if (provider === "notrack") {
+    // NoTrack est une API DISTANTE et facturée à l'usage (distincte du chat gratuit).
+    // Secret conservé exclusivement dans Supabase Edge Function Secrets.
+    const key = Deno.env.get("NOTRACK_API_KEY");
+    if (!key) throw new Error("NoTrack : ajouter NOTRACK_API_KEY dans les secrets Supabase");
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 40_000);
+    let response: Response;
+    try {
+      response = await fetch("https://api.notrack.ai/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${key}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "notrack-uncensored",
+          stream: false,
+          max_tokens: 420,
+          temperature: 0.75,
+          messages: [
+            { role: "system", content: parts.join("\n\n") },
+            ...msgs,
+          ],
+        }),
+        signal: controller.signal,
+      });
+    } catch (e) {
+      if (controller.signal.aborted) throw new Error("NoTrack : délai dépassé (40 s)");
+      throw new Error("NoTrack : connexion API impossible");
+    } finally {
+      clearTimeout(timeout);
+    }
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const detail = String(data?.error?.message || data?.message || "Requête refusée").slice(0, 180);
+      throw new Error(`NoTrack ${response.status} : ${detail}`);
+    }
+    const replyText = data?.choices?.[0]?.message?.content;
+    const text = (typeof replyText === "string" ? replyText : "").trim();
+    if (!text || text.includes("[SKIP]")) return null;
+    return text;
+  }
+
+  if (provider === "openai") {
+    // La clé vit uniquement dans Supabase Edge Function Secrets.
+    // Ne jamais l'envoyer au navigateur ou la stocker dans app_config.
+    const key = Deno.env.get("OPENAI_API_KEY");
+    if (!key) throw new Error("Clé OpenAI absente : ajouter OPENAI_API_KEY dans les secrets Supabase");
+    if (!(["gpt-5.4-mini", "gpt-5.4"] as string[]).includes(model))
+      throw new Error("Modèle OpenAI non autorisé");
+
+    const abort = new AbortController();
+    const timeout = setTimeout(() => abort.abort(), 40_000);
+    let r: Response;
+    try {
+      r = await fetch("https://api.openai.com/v1/responses", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model,
+          instructions: parts.join("\n\n"),
+          input: msgs.map((m) => ({ role: m.role, content: m.content })),
+          max_output_tokens: 900,
+          reasoning: { effort: "none" },
+          store: false,
+        }),
+        signal: abort.signal,
+      });
+    } catch (e) {
+      if (abort.signal.aborted) throw new Error("OpenAI : requête expirée (40 s)");
+      throw e;
+    } finally {
+      clearTimeout(timeout);
+    }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok)
+      throw new Error(`OpenAI ${r.status} : ${String(j?.error?.message || "Échec de génération").slice(0, 200)}`);
+    // Avec l'API REST, output_text n'est pas garanti : lire toutes les sorties textuelles.
+    const output = Array.isArray(j.output) ? j.output : [];
+    const text = output
+      .filter((item: any) => item.type === "message" && Array.isArray(item.content))
+      .flatMap((item: any) => item.content)
+      .filter((part: any) => part.type === "output_text" && typeof part.text === "string")
+      .map((part: any) => part.text)
+      .join("").trim();
+    if (!text || text.includes("[SKIP]")) return null;
+    return text;
+  }
+
+  // Branche Claude conservée pour ne pas casser le fonctionnement existant.
+  const key = await cfg("anthropic_api_key");
+  if (!key) throw new Error("Clé API Anthropic non configurée");
   const r = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },

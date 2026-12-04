@@ -4,6 +4,8 @@ import { type Action, type Delivery, freeMediaStatus, type MediaItem, operationI
 import { analyzeBatch, type Analysis, type Msg } from "./understand.ts";
 import { COMMERCIAL_INTENTS, type IntentResult, qualityFix } from "./v4.ts";
 import { ProviderUnavailable } from "./providers.ts";
+import { type CommercialState, detectRefusal, isAckOnly, nextStatus, offerAllowed, type Refusal, refusalAck } from "./commercial.ts";
+import { offerSellable, offerText, type PresentResult, type StarOffer } from "./stars.ts";
 
 export type Context = "normal" | "flirt" | "media_request" | "commercial_interest" | "refusal" | "payment" | "after_sale" | "distress" | "end";
 
@@ -21,7 +23,15 @@ export type TurnState = {
   confirmedPayments: { id: string; link_id: number | null; at: string }[]; // paiements réellement confirmés
   handoffOpen: boolean;         // un humain doit intervenir : l'IA se tait
   maxEmojis: number;
+  commercial?: CommercialState;  // statut client, refus commerciaux, demande d'arrêt (persistés en base)
+  offerPending?: boolean;        // une offre a été présentée récemment (24 h) et n'est pas réglée
+  lastOfferId?: number | null;   // dernière offre Stars présentée (pour « trop cher » / « non merci »)
+  starsEnabled?: boolean;        // ventes en Telegram Stars activées par le propriétaire
+  starOffers?: StarOffer[];      // offres Stars configurées (prix fixés dans le tableau de bord)
+  termsLine?: string | null;     // rappel des conditions affiché avant l'achat
 };
+
+export type StatusEvent = Parameters<typeof nextStatus>[1];
 
 export type Plan = {
   context: Context;
@@ -36,6 +46,10 @@ export type Plan = {
   freeMediaRule: "sent_new" | "daily_quota" | "all_seen" | null; // décision anti-répétition appliquée // intention transmise à la décision d'offre (pack après médias gratuits)
   markDeclined: string | null;
   skip: string | null;
+  refusal: Refusal;                 // refus commercial détecté dans ce lot
+  statusEvent: StatusEvent | null;  // changement de statut client à enregistrer
+  starsOffer: StarOffer | null;     // offre Stars à présenter (demande explicite uniquement)
+  avoidedReason: string | null;     // pourquoi aucun appel IA n'est nécessaire
 };
 
 const END = /^(?:bonne nuit|bonne soir[ée]e|à (?:plus|demain|bient[ôo]t|\+)|a\+|bye|ciao|tchao|je (?:te )?laisse|je vais dormir|je dois y aller)\b/iu;
@@ -51,7 +65,7 @@ const SAFE: Record<string, string> = {
 
 export function decideTurn(s: TurnState): Plan {
   const a = analyzeBatch(s.batch, s.recent);
-  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null };
+  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null, refusal: null, statusEvent: null, starsOffer: null, avoidedReason: null };
   const vctx = {
     paymentConfirmed: s.confirmedPayments.length > 0, confirmedPaymentIds: s.confirmedPayments.map((p) => p.id),
     safetyHigh: a.safety.level === "high", underage: s.underageHistory || a.safety.categories.includes("minor"),
@@ -75,10 +89,32 @@ export function decideTurn(s: TurnState): Plan {
   if (vctx.underage) plan.guidance.push("La personne a peut-être moins de 18 ans : reste strictement neutre et amicale, aucune séduction, aucun contenu suggestif, aucune offre.");
 
   const intent = a.intent.intent;
-  // 2. Refus et fin de conversation.
-  if (intent === "offer_declined") {
-    plan.context = "refusal";
-    plan.guidance.push("La personne vient de refuser une offre : accepte simplement, sans insister ni reparler d'achat.");
+  const cs: CommercialState = s.commercial ?? { status: "ACTIVE", optout: false, doNotContact: false, declinedOfferIds: [] };
+  const recentAiTexts0 = s.recent.filter((m) => m.role === "ai").map((m) => m.text.trim());
+
+  // 2. Demande d'arrêt déjà enregistrée : un simple « ok / merci » n'appelle aucune réponse (aucun appel IA).
+  if (cs.doNotContact && isAckOnly(a.raw)) {
+    plan.skip = "Le contact a demandé à ne plus être contacté : simple accusé de lecture, aucune réponse";
+    plan.avoidedReason = "do_not_contact_ack";
+    return plan;
+  }
+
+  // 3. Refus : enregistré, jamais discuté. Réponse courte déterministe si le message n'est qu'un refus.
+  const refusal: Refusal = detectRefusal(a.raw, !!s.offerPending)
+    ?? (intent === "stop_request" ? { scope: "all", kind: "do_not_contact" }
+      : intent === "offer_declined" && s.offerPending ? { scope: "offer", kind: "declined" } : null);
+  if (refusal) {
+    plan.context = refusal.scope === "all" ? "end" : "refusal";
+    plan.refusal = refusal;
+    plan.statusEvent = refusal.scope === "all" ? "do_not_contact" : refusal.scope === "commercial" ? "commercial_optout" : "offer_declined";
+    add({ type: "RECORD_REFUSAL", scope: refusal.scope, kind: refusal.kind, offer_id: refusal.scope === "offer" ? (s.lastOfferId ?? null) : null });
+    const onlyRefusal = refusal.scope === "all" || a.raw.replace(/\s+/g, " ").trim().length <= 90;
+    if (onlyRefusal) {
+      plan.fixedText = refusalAck(refusal.scope, recentAiTexts0);
+      plan.avoidedReason = "refusal_ack";
+    } else {
+      plan.guidance.push("La personne a refusé une offre : accepte-le simplement, sans insister, sans reparler d'achat, de prix ni de contenu payant. Réponds seulement au reste de son message.");
+    }
     return plan;
   }
   if (END.test(a.text)) { plan.context = "end"; plan.guidance.push("La personne termine la conversation : réponds brièvement, sans question."); }
@@ -116,16 +152,31 @@ export function decideTurn(s: TurnState): Plan {
   }
   if (s.confirmedPayments.length) plan.guidance.push("Cette personne a déjà acheté : sois chaleureuse, ne relance pas de vente.");
 
-  // 6. Demande commerciale explicite → offre exacte (prix, description, lien fonctionnel).
-  if (COMMERCIAL_INTENTS.includes(intent)) {
+  // 6. Demande commerciale explicite → offre exacte (prix, description). Jamais de proposition non sollicitée.
+  //    Après un refus général, seule une nouvelle demande explicite (prix, achat) rouvre les propositions.
+  const explicit = intent === "price_question" || intent === "purchase_intent" || (intent === "exclusive_question" && !cs.optout);
+  if (explicit) {
     plan.context = "commercial_interest";
-    plan.wantsOffer = true;
-    add({ type: "PRESENT_OFFER", intent });
+    plan.statusEvent = cs.optout ? "optin" : "explicit_interest";
+    const star = s.starsEnabled
+      ? (s.starOffers ?? []).find((o) => !offerSellable(o) && offerAllowed({ ...cs, optout: false }, true, o.id).ok) ?? null
+      : null;
+    if (star) {
+      const before = plan.actions.length;
+      add({ type: "PRESENT_STARS_OFFER", offer_id: star.id });
+      if (plan.actions.length > before) plan.starsOffer = star;
+    }
+    if (!plan.starsOffer) {
+      plan.wantsOffer = true;
+      add({ type: "PRESENT_OFFER", intent });
+    }
     plan.guidance.push("Si aucune offre n'est jointe, ne donne aucun prix ni lien et ne promets rien.");
+  } else if (COMMERCIAL_INTENTS.includes(intent) || cs.optout) {
+    plan.guidance.push("Ne parle ni de prix, ni d'offre, ni de contenu payant : la personne n'a rien demandé d'explicite ou a refusé les propositions.");
   }
 
   // 7. Médias gratuits : envoi direct quand la personne le demande explicitement (pas de « tu veux que je t'en envoie une ? »).
-  if (a.media && !plan.wantsOffer) {
+  if (a.media && !plan.wantsOffer && !plan.starsOffer) {
     plan.context = "media_request";
     const kind = a.media;
     const st = s.freeMediaEnabled ? freeMediaStatus(s.catalog, s.deliveries, kind, s.now ?? Date.now()) : null;
@@ -148,7 +199,7 @@ export function decideTurn(s: TurnState): Plan {
       plan.guidance.push(kind === "video" ? "Tu n'envoies pas de vidéo ici : dis-le simplement, sans promettre." : "Aucune photo ne peut être envoyée automatiquement ici : ne dis pas que tu en envoies une et ne promets rien.");
       plan.fallback ??= kind === "video" ? "no_video" : "no_free_photo";
     }
-  } else if (!plan.wantsOffer && plan.context === "normal") {
+  } else if (!plan.wantsOffer && !plan.starsOffer && plan.context === "normal") {
     if (["compliment", "light_flirt"].includes(intent)) plan.context = "flirt";
   }
   if (plan.context === "flirt") plan.guidance.push("Ton léger et taquin possible, sans compliment tout fait ni question systématique.");
@@ -179,6 +230,10 @@ export interface Deps {
   markDeclined(reason: string): Promise<void>;
   track(kind: string, detail: Record<string, unknown>): Promise<void>;
   sleep(ms: number): Promise<void>;
+  // Facultatifs (les anciens tests ne les fournissent pas).
+  recordRefusal?(r: { scope: "offer" | "commercial" | "all"; kind: string; offer_id: number | null }): Promise<{ cancelled: number }>;
+  setStatus?(ev: StatusEvent, reason: string): Promise<void>;
+  presentStars?(offer: StarOffer): Promise<PresentResult>;
 }
 
 export type TurnResult = {
@@ -191,8 +246,18 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
   const base = { context: plan.context, intent: plan.analysis.intent.intent };
   const recentAi = s.recent.filter((m) => m.role === "ai").map((m) => m.text).slice(-8).reverse();
   for (const r of plan.refused) await d.log({ ...base, operation_id: null, action: r.action.type, status: "refused", error: r.reason });
-  if (plan.skip) return { outcome: "skipped", text: null, plan, reason: plan.skip };
+  if (plan.skip) {
+    if (plan.avoidedReason) await d.track("ai_call_avoided", { reason: plan.avoidedReason });
+    return { outcome: "skipped", text: null, plan, reason: plan.skip };
+  }
   if (plan.markDeclined) await d.markDeclined(plan.markDeclined);
+  // Refus et statut : enregistrés immédiatement (persistants, avant tout envoi).
+  const refusalAct = plan.actions.find((x) => x.type === "RECORD_REFUSAL") as Extract<Action, { type: "RECORD_REFUSAL" }> | undefined;
+  if (refusalAct) {
+    const r = d.recordRefusal ? await d.recordRefusal({ scope: refusalAct.scope, kind: refusalAct.kind, offer_id: refusalAct.offer_id }) : { cancelled: 0 };
+    await d.log({ ...base, operation_id: operationId(d.replyId, refusalAct), action: "RECORD_REFUSAL", status: "executed", detail: { scope: refusalAct.scope, kind: refusalAct.kind, offer_id: refusalAct.offer_id, cancelled: r.cancelled } });
+  }
+  if (plan.statusEvent && d.setStatus) await d.setStatus(plan.statusEvent, plan.refusal ? `Refus : ${plan.refusal.kind}` : plan.context);
   if (plan.actions.some((x) => x.type === "CHECK_PAYMENT_STATUS")) {
     // Vérification réelle : seuls les paiements confirmés en base (payments, ventes saisies) comptent.
     const confirmed = s.confirmedPayments.length > 0;
@@ -208,6 +273,28 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
   // Texte : offre déterministe > texte fixe (sécurité, clarification) > modèle.
   let text: string | null = null;
   let isOffer = false;
+
+  // Offre Stars : présentée telle quelle (prix et description), sans appel IA.
+  if (plan.starsOffer) {
+    const o = plan.starsOffer;
+    const op = `${d.replyId}:PRESENT_STARS_OFFER:${o.id}`;
+    if (s.mode === "validation") {
+      await d.log({ ...base, operation_id: null, action: "PRESENT_STARS_OFFER", status: "proposed", detail: { offer_id: o.id } });
+      return { outcome: "draft", text: offerText(o, s.termsLine ?? null), plan };
+    }
+    if (await d.newContactMessagesSince(s.batch[s.batch.length - 1]?.at)) return { outcome: "requeue", text: null, plan, reason: "Nouveaux messages pendant la préparation" };
+    if (d.presentStars && (await d.reserve(op))) {
+      const r = await d.presentStars(o);
+      if (r.ok) {
+        await d.log({ ...base, operation_id: op, action: "PRESENT_STARS_OFFER", status: "executed", telegram_message_id: r.messageId, detail: { offer_id: o.id, order_id: r.orderId, star_count: o.star_count } });
+        await d.track("ai_call_avoided", { reason: "stars_offer" });
+        return { outcome: "sent", text: r.text, plan };
+      }
+      await d.log({ ...base, operation_id: op, action: "PRESENT_STARS_OFFER", status: r.alreadyOpen ? "skipped" : "failed", error: r.reason.slice(0, 300) });
+      if (r.alreadyOpen) text = pickFallback("stars_open", recentAi);
+      else plan.guidance.push("L'offre n'a pas pu être affichée : ne donne aucun prix et ne promets rien, dis simplement que tu regardes ça.");
+    }
+  }
   if (plan.wantsOffer) {
     const o = await d.offer(plan.offerIntent ?? plan.analysis.intent);
     if (o) {
@@ -216,6 +303,7 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
     } else await d.log({ ...base, operation_id: null, action: "PRESENT_OFFER", status: "skipped", error: "Aucune offre disponible (refus, délai de 24 h ou catalogue vide)" });
   }
   if (!text && plan.fixedText) text = plan.fixedText;
+  if (text) await d.track("ai_call_avoided", { reason: plan.avoidedReason ?? (isOffer ? "offer_text" : "fixed_text") });
   if (!text) {
     let generated: string | null = null;
     try {
