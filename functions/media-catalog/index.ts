@@ -53,10 +53,34 @@ Deno.serve(async (req) => {
       const { data } = await db.from("media_items").select("id,storage_path,kind,tier,caption,link_id,active,position,created_at").eq("user_id", uid).order("position").order("id");
       const items = await Promise.all((data ?? []).map(async (m: any) => {
         const { data: s } = await db.storage.from(BUCKET).createSignedUrl(m.storage_path, 300);
-        const { count } = await db.from("conversation_actions").select("id", { count: "exact", head: true }).eq("user_id", uid).eq("media_ref", m.storage_path).eq("status", "executed");
+        const { count } = await db.from("media_send_history").select("id", { count: "exact", head: true }).eq("user_id", uid).eq("media_ref", m.storage_path).eq("delivery_status", "sent");
         return { ...m, url: s?.signedUrl ?? null, sent_count: count ?? 0 };
       }));
       return json({ items });
+    }
+    if (body.action === "contact_media") {
+      // État de la règle anti-répétition pour un contact : disponibles, déjà vues, inédites, dernière, quota du jour.
+      const chatId = Number(body.chat_id);
+      const { data: chat } = await db.from("chats").select("id").eq("id", chatId).eq("user_id", uid).maybeSingle();
+      if (!chat) return json({ error: "Discussion introuvable" }, 404);
+      const [{ data: items }, { data: hist }] = await Promise.all([
+        db.from("media_items").select("id,storage_path,caption").eq("user_id", uid).eq("active", true).eq("tier", "free").eq("kind", "photo"),
+        db.from("media_send_history").select("media_ref,kind,delivery_status,telegram_message_id,sent_at,sent_day,error").eq("contact_id", chatId).eq("user_id", uid).order("sent_at", { ascending: false }).limit(100),
+      ]);
+      const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Paris" }).format(new Date());
+      const free = (hist ?? []).filter((h: any) => h.kind === "free_preview");
+      const seen = new Set(free.filter((h: any) => h.delivery_status !== "failed").map((h: any) => h.media_ref));
+      const sent = free.filter((h: any) => h.delivery_status === "sent");
+      const sign = async (ref: string) => (await db.storage.from(BUCKET).createSignedUrl(ref, 300)).data?.signedUrl ?? null;
+      const history = await Promise.all((hist ?? []).slice(0, 30).map(async (h: any) => ({ ...h, url: h.delivery_status === "sent" ? await sign(h.media_ref) : null })));
+      return json({
+        available: (items ?? []).length,
+        unseen: (items ?? []).filter((m: any) => !seen.has(m.storage_path)).length,
+        sent_count: sent.length,
+        last_sent: sent[0] ?? null,
+        quota_used_today: sent.some((h: any) => h.sent_day === today),
+        history,
+      });
     }
     if (body.action === "delete") {
       const id = Number(body.id);

@@ -1,6 +1,6 @@
 // Relais IA V4 — moteur de tour de conversation : décision (pure) + exécution (dépendances injectées).
 // Aucune dépendance réseau ici : core.ts fournit Telegram, la base et les fournisseurs IA ; les tests fournissent des mocks.
-import { type Action, type Delivery, freeSentCount, type MediaItem, operationId, pickFallback, pickFreeMedia, validateAction, validateClaims, FALLBACKS } from "./actions.ts";
+import { type Action, type Delivery, freeMediaStatus, type MediaItem, operationId, pickFallback, pickFreeMedia, validateAction, validateClaims, FALLBACKS } from "./actions.ts";
 import { analyzeBatch, type Analysis, type Msg } from "./understand.ts";
 import { COMMERCIAL_INTENTS, type IntentResult, qualityFix } from "./v4.ts";
 import { ProviderUnavailable } from "./providers.ts";
@@ -14,7 +14,8 @@ export type TurnState = {
   freeMediaEnabled: boolean;    // envoi automatique de médias gratuits autorisé par le propriétaire
   catalog: MediaItem[];         // médias gratuits et payants configurés
   deliveries: Delivery[];       // médias déjà envoyés / tentés pour CE contact
-  freeMax: number;              // nombre de médias gratuits avant de pouvoir proposer un pack
+  now?: number;                 // horloge injectable (tests) ; défaut Date.now()
+  random?: () => number;        // tirage injectable (tests) ; défaut Math.random
   declined: boolean;            // refus commercial enregistré
   underageHistory: boolean;     // indice de minorité dans l'historique
   confirmedPayments: { id: string; link_id: number | null; at: string }[]; // paiements réellement confirmés
@@ -31,7 +32,8 @@ export type Plan = {
   fixedText: string | null;
   fallback: keyof typeof FALLBACKS | null;
   wantsOffer: boolean;
-  offerIntent: IntentResult | null; // intention transmise à la décision d'offre (pack après médias gratuits)
+  offerIntent: IntentResult | null;
+  freeMediaRule: "sent_new" | "daily_quota" | "all_seen" | null; // décision anti-répétition appliquée // intention transmise à la décision d'offre (pack après médias gratuits)
   markDeclined: string | null;
   skip: string | null;
 };
@@ -49,7 +51,7 @@ const SAFE: Record<string, string> = {
 
 export function decideTurn(s: TurnState): Plan {
   const a = analyzeBatch(s.batch, s.recent);
-  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, markDeclined: null, skip: null };
+  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null };
   const vctx = {
     paymentConfirmed: s.confirmedPayments.length > 0, confirmedPaymentIds: s.confirmedPayments.map((p) => p.id),
     safetyHigh: a.safety.level === "high", underage: s.underageHistory || a.safety.categories.includes("minor"),
@@ -126,19 +128,22 @@ export function decideTurn(s: TurnState): Plan {
   if (a.media && !plan.wantsOffer) {
     plan.context = "media_request";
     const kind = a.media;
-    const sent = freeSentCount(s.deliveries);
-    const item = s.freeMediaEnabled ? pickFreeMedia(s.catalog, s.deliveries, kind, a.sameAgain) : null;
-    if (item && (sent < s.freeMax || a.sameAgain)) {
+    const st = s.freeMediaEnabled ? freeMediaStatus(s.catalog, s.deliveries, kind, s.now ?? Date.now()) : null;
+    const recentAiTexts = s.recent.filter((m) => m.role === "ai").map((m) => m.text.trim());
+    if (st && st.available > 0 && !st.unseen.length) {
+      // Toutes les photos gratuites ont déjà été vues par ce contact : aucune répétition, jamais.
+      plan.fixedText = pickFallback("all_seen", recentAiTexts);
+      plan.freeMediaRule = "all_seen";
+      if (recentAiTexts.some((t) => FALLBACKS.all_seen.includes(t))) add({ type: "HANDOFF_TO_HUMAN", reason: "Toutes les photos gratuites déjà envoyées : le contact en redemande" });
+    } else if (st && st.unseen.length && st.sentToday) {
+      // Quota du jour déjà utilisé : pas de nouvelle photo gratuite aujourd'hui.
+      plan.fixedText = pickFallback("daily_used", recentAiTexts);
+      plan.freeMediaRule = "daily_quota";
+    } else if (st && st.unseen.length) {
+      const item = pickFreeMedia(st.unseen, s.random ?? Math.random)!;
+      plan.freeMediaRule = "sent_new";
       add({ type: kind === "photo" ? "SEND_FREE_PHOTO" : "SEND_FREE_VIDEO", media: item, caption: item.caption ?? null } as Action);
       plan.guidance.push(`Une vraie ${kind === "photo" ? "photo" : "vidéo"} est jointe à ce message par le système : écris seulement une légende courte et naturelle (une phrase), sans la décrire en détail ni dire « je t'envoie ».`);
-    } else if (sent >= s.freeMax || (!item && sent > 0)) {
-      // Déjà N médias gratuits réels : une nouvelle demande = intérêt → le pack peut être proposé.
-      plan.context = "commercial_interest";
-      plan.wantsOffer = true;
-      add({ type: "PRESENT_OFFER", intent: "photo_request" });
-      plan.offerIntent = { intent: "exclusive_question", confidence: 0.8, signals: ["after_free_media"] };
-      plan.guidance.push("Tu n'as plus de photo gratuite à envoyer. Ne promets aucune autre photo et ne dis pas que tu en envoies.");
-      plan.fallback ??= "no_free_photo";
     } else {
       plan.guidance.push(kind === "video" ? "Tu n'envoies pas de vidéo ici : dis-le simplement, sans promettre." : "Aucune photo ne peut être envoyée automatiquement ici : ne dis pas que tu en envoies une et ne promets rien.");
       plan.fallback ??= kind === "video" ? "no_video" : "no_free_photo";

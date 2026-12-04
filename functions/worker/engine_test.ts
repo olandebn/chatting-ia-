@@ -2,7 +2,7 @@
 // deno test functions/worker/engine_test.ts
 import { assert, assertEquals } from "jsr:@std/assert@1";
 import { type ActionLog, type Deps, runTurn, TelegramSendError, type TurnState } from "./engine.ts";
-import { type MediaItem, validateClaims } from "./actions.ts";
+import { type MediaItem, pickFreeMedia, validateClaims } from "./actions.ts";
 import { analyzeBatch, detectSafety, normalizeFr, type Msg } from "./understand.ts";
 import { generateWithFallback, ProviderUnavailable } from "./providers.ts";
 import { classifyIntent } from "./v4.ts";
@@ -22,7 +22,7 @@ function state(over: Partial<TurnState> = {}): TurnState {
   const batch = over.batch ?? [contact("salut")];
   return {
     mode: "auto", batch, recent: over.recent ?? [ai("Coucou toi"), ...batch], freeMediaEnabled: true,
-    catalog: PHOTOS, deliveries: [], freeMax: 2, declined: false, underageHistory: false,
+    catalog: PHOTOS, deliveries: [], declined: false, now: T0, random: () => 0, underageHistory: false,
     confirmedPayments: [], handoffOpen: false, maxEmojis: 1, ...over,
   };
 }
@@ -104,30 +104,14 @@ Deno.test("2. échec Telegram → « Oups… je réessaie », un seul nouvel ess
   assert(m3.handoffs.length === 1);
 });
 
-Deno.test("3. photo déjà envoyée → une autre est choisie ; 2 gratuites réelles → offre si intérêt", async () => {
-  const sentA = [{ media_ref: "u1/preview-a.jpg", action: "SEND_FREE_PHOTO" as const, status: "sent" as const, at: at(-600) }];
+Deno.test("3. photo déjà envoyée → jamais renvoyée, même si on la redemande explicitement", async () => {
+  const sentA = [{ media_ref: "u1/preview-a.jpg", action: "SEND_FREE_PHOTO" as const, status: "sent" as const, at: at(-2 * 86400) }];
   const m = mock();
   await runTurn(m, state({ batch: [contact("t'as une autre photo ?")], deliveries: sentA }));
   assertEquals(m.sentMedia.map((x) => x.ref), ["u1/preview-b.jpg"]);
-
-  // Répétition seulement si explicitement demandée
   const mSame = mock();
   await runTurn(mSame, state({ batch: [contact("renvoie moi la même photo")], deliveries: sentA }));
-  assertEquals(mSame.sentMedia.map((x) => x.ref), ["u1/preview-a.jpg"]);
-
-  const both = [...sentA, { media_ref: "u1/preview-b.jpg", action: "SEND_FREE_PHOTO" as const, status: "sent" as const, at: at(-300) }];
-  const offer = { text: "Oui, j'ai un pack privé :\n\n• Pack 10 photos — 10€\nhttps://x.supabase.co/functions/v1/go?c=abcdefghij", linkIds: [2] };
-  const m2 = mock({ offer });
-  const r2 = await runTurn(m2, state({ batch: [contact("encore une photo stp")], deliveries: both }));
-  assertEquals(m2.sentMedia.length, 0);
-  assertEquals(m2.sentTexts, [offer.text]);
-  assertEquals(r2.plan.context, "commercial_interest");
-
-  // Sans offre disponible : aucune promesse, aucun média répété
-  const m3 = mock({ llm: () => "Je t'envoie une autre photo tout de suite !" });
-  await runTurn(m3, state({ batch: [contact("encore une photo stp")], deliveries: both }));
-  assertEquals(m3.sentMedia.length, 0);
-  assert(!/je t'envoie/i.test(m3.sentTexts[0]));
+  assertEquals(mSame.sentMedia.map((x) => x.ref), ["u1/preview-b.jpg"]); // jamais la même
 });
 
 Deno.test("4. 4 messages en 3 s → une seule réponse (anti-rebond + verrou par discussion)", async () => {
@@ -305,4 +289,81 @@ Deno.test("intervention humaine ouverte : l'IA se tait ; opération déjà exéc
 
 Deno.test("intentions : le classifieur V4 reste inchangé sur le texte normalisé", () => {
   assertEquals(classifyIntent(normalizeFr("cb tes photos")).intent, "price_question");
+});
+
+// ---------------- Règle anti-répétition stricte (5 cas demandés) ----------------
+const DAY = 86400;
+const sentFree = (ref: string, s: number, status: "sent" | "failed" | "unconfirmed" = "sent") => ({ media_ref: ref, action: "SEND_FREE_PHOTO" as const, status, at: at(s) });
+const ask = [contact("envoie moi une photo stp")];
+
+Deno.test("A1. contact neuf → reçoit une photo gratuite", async () => {
+  const m = mock();
+  const r = await runTurn(m, state({ batch: ask }));
+  assertEquals(m.sentMedia.length, 1);
+  assertEquals(r.plan.freeMediaRule, "sent_new");
+});
+
+Deno.test("A2. même contact, même jour → aucune nouvelle photo gratuite", async () => {
+  const m = mock({ llm: () => "Je t'envoie une autre photo !" });
+  const r = await runTurn(m, state({ batch: ask, deliveries: [sentFree("u1/preview-a.jpg", -3600)] }));
+  assertEquals(m.sentMedia.length, 0);
+  assertEquals(r.plan.freeMediaRule, "daily_quota");
+  assertEquals(m.llmCalls.length, 0); // réponse déterministe, aucune promesse inventée
+  assert(/aujourd'hui|du jour/.test(m.sentTexts[0]));
+  // Jour calendaire de Paris : envoi à 00:30 heure de Paris, demande à 23:00 le même jour → toujours bloqué
+  const day = Date.parse("2026-12-04T23:30:00Z"); // 00:30 le 5 déc. à Paris
+  const m2 = mock();
+  await runTurn(m2, state({ batch: ask, now: Date.parse("2026-12-05T22:00:00Z"), deliveries: [{ ...sentFree("u1/preview-a.jpg", 0), at: new Date(day).toISOString() }] }));
+  assertEquals(m2.sentMedia.length, 0);
+});
+
+Deno.test("A3. même contact, un autre jour → une autre photo, jamais vue", async () => {
+  const m = mock();
+  await runTurn(m, state({ batch: ask, deliveries: [sentFree("u1/preview-a.jpg", -DAY - 60)] }));
+  assertEquals(m.sentMedia.map((x) => x.ref), ["u1/preview-b.jpg"]);
+});
+
+Deno.test("A4. tout déjà reçu → aucune répétition, message de repli, humain si le contact insiste", async () => {
+  const all = [sentFree("u1/preview-a.jpg", -3 * DAY), sentFree("u1/preview-b.jpg", -2 * DAY)];
+  const m = mock();
+  const r = await runTurn(m, state({ batch: ask, deliveries: all }));
+  assertEquals(m.sentMedia.length, 0);
+  assertEquals(m.sentTexts, ["Je t'ai déjà montré mes petits aperçus disponibles pour l'instant 🤭"]);
+  assertEquals(r.plan.freeMediaRule, "all_seen");
+  assertEquals(m.handoffs.length, 0);
+  // Il redemande après ce message → autre formulation + intervention humaine
+  const m2 = mock();
+  await runTurn(m2, state({ batch: ask, deliveries: all, recent: [ai("Je t'ai déjà montré mes petits aperçus disponibles pour l'instant 🤭"), ...ask] }));
+  assertEquals(m2.sentMedia.length, 0);
+  assert(m2.sentTexts[0] !== "Je t'ai déjà montré mes petits aperçus disponibles pour l'instant 🤭");
+  assertEquals(m2.handoffs.length, 1);
+});
+
+Deno.test("A5. échec Telegram → la photo n'est pas comptée comme envoyée", async () => {
+  // L'échec certain d'hier ne bloque ni le quota du jour ni la photo : elle reste éligible.
+  const m = mock();
+  await runTurn(m, state({ batch: ask, deliveries: [sentFree("u1/preview-a.jpg", -3600, "failed")] }));
+  assertEquals(m.sentMedia.map((x) => x.ref), ["u1/preview-a.jpg"]);
+  // Les deux essais échouent : rien n'est envoyé, aucun envoi n'est journalisé comme exécuté.
+  const m2 = mock({ mediaFails: ["definite", "definite"] });
+  await runTurn(m2, state({ batch: ask }));
+  assertEquals(m2.sentMedia.length, 0);
+  assert(!m2.logs.some((l) => l.action === "SEND_FREE_PHOTO" && l.status === "executed"));
+  // Réponse Telegram incertaine : pas comptée comme envoyée (quota libre), mais la photo est exclue par prudence.
+  const m3 = mock();
+  await runTurn(m3, state({ batch: ask, deliveries: [sentFree("u1/preview-a.jpg", -60, "unconfirmed")] }));
+  assertEquals(m3.sentMedia.map((x) => x.ref), ["u1/preview-b.jpg"]);
+});
+
+Deno.test("sélection pondérée : les photos les moins envoyées globalement sortent plus souvent", () => {
+  const items: MediaItem[] = [
+    { ref: "a.jpg", kind: "photo", tier: "free", globalSent: 9 },
+    { ref: "b.jpg", kind: "photo", tier: "free", globalSent: 0 },
+  ];
+  let rnd = 0; const seq = () => (rnd = (rnd * 9301 + 49297) % 233280) / 233280;
+  const counts: Record<string, number> = { "a.jpg": 0, "b.jpg": 0 };
+  for (let i = 0; i < 2000; i++) counts[pickFreeMedia(items, seq)!.ref]++;
+  assert(counts["b.jpg"] > counts["a.jpg"] * 5, JSON.stringify(counts));
+  assert(counts["a.jpg"] > 0); // pas toujours le même ordre
+  assertEquals(pickFreeMedia([], seq), null);
 });

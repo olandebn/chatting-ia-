@@ -534,13 +534,15 @@ export async function processReply(reply: any): Promise<string> {
 // ---------- Moteur V4 : chargement de l'état d'un tour ----------
 async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation"): Promise<TurnState> {
   const since30 = new Date(Date.now() - 30 * 864e5).toISOString();
-  const [{ data: hist }, { data: lastOut }, { data: setup }, { data: items }, { data: acts }, { data: legacyPreview }, { data: stage }, { data: declinedEv }, { data: pays }, { data: manual }] = await Promise.all([
+  const [{ data: hist }, { data: lastOut }, { data: setup }, { data: items }, { data: hist2 }, { data: globalSent }, { data: stage }, { data: declinedEv }, { data: pays }, { data: manual }] = await Promise.all([
     db.from("messages").select("role,text,created_at").eq("chat_id", chat.id).gte("created_at", since30).order("created_at", { ascending: false }).limit(40),
     db.from("messages").select("created_at").eq("chat_id", chat.id).in("role", ["ai", "owner"]).order("created_at", { ascending: false }).limit(1).maybeSingle(),
     db.from("preview_campaign_settings").select("enabled,auto_enabled,preview_image_path").eq("user_id", a.user_id).maybeSingle(),
-    db.from("media_items").select("storage_path,kind,tier,caption,link_id,position").eq("user_id", a.user_id).eq("active", true).order("position").order("id"),
-    db.from("conversation_actions").select("action,status,media_ref,created_at").eq("chat_id", chat.id).in("action", ["SEND_FREE_PHOTO", "SEND_FREE_VIDEO", "SEND_PAID_MEDIA"]).in("status", ["reserved", "executed", "unconfirmed"]),
-    db.from("preview_campaign_actions").select("sent_at").eq("chat_id", chat.id).eq("action", "preview").eq("state", "sent").limit(1).maybeSingle(),
+    db.from("media_items").select("id,storage_path,kind,tier,caption,link_id,position").eq("user_id", a.user_id).eq("active", true).order("position").order("id"),
+    // Historique des envois (source de vérité de la règle anti-répétition) : tout l'historique de ce contact.
+    db.from("media_send_history").select("media_ref,kind,delivery_status,sent_at").eq("contact_id", chat.id).in("delivery_status", ["sent", "unconfirmed"]),
+    // Usage global de chaque média (envois confirmés, tous contacts) pour varier les choix.
+    db.from("media_send_history").select("media_ref").eq("user_id", a.user_id).eq("kind", "free_preview").eq("delivery_status", "sent").limit(5000),
     db.from("preview_automation_state").select("stage").eq("chat_id", chat.id).maybeSingle(),
     db.from("funnel_events").select("id").eq("chat_id", chat.id).eq("kind", "declined").gte("created_at", since30).limit(1).maybeSingle(),
     db.from("payments").select("id,link_id,confirmed_at").eq("chat_id", chat.id).eq("status", "confirmed").gte("confirmed_at", since30),
@@ -548,15 +550,16 @@ async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation")
   ]);
   const recent: Msg[] = (hist ?? []).reverse().map((m: any) => ({ role: m.role, text: String(m.text ?? ""), at: m.created_at }));
   const batch = recent.filter((m) => m.role === "contact" && (!lastOut || m.at! > lastOut.created_at));
-  const deliveries: Delivery[] = (acts ?? []).map((x: any) => ({ media_ref: x.media_ref, action: x.action, status: x.status === "executed" ? "sent" : x.status, at: x.created_at }));
-  // L'aperçu envoyé par l'ancien parcours compte comme déjà envoyé : il ne sera pas renvoyé.
-  if (legacyPreview?.sent_at && setup?.preview_image_path) deliveries.push({ media_ref: setup.preview_image_path, action: "SEND_FREE_PHOTO", status: "sent", at: legacyPreview.sent_at });
-  const catalog: MediaItem[] = (items ?? []).map((i: any) => ({ ref: i.storage_path, kind: i.kind, tier: i.tier, caption: i.caption, link_id: i.link_id }));
+  const deliveries: Delivery[] = (hist2 ?? []).map((x: any) => ({
+    media_ref: x.media_ref, action: x.kind === "free_preview" ? "SEND_FREE_PHOTO" : "SEND_PAID_MEDIA", status: x.delivery_status, at: x.sent_at,
+  }));
+  const usage = new Map<string, number>();
+  for (const g of globalSent ?? []) usage.set(g.media_ref, (usage.get(g.media_ref) ?? 0) + 1);
+  const catalog: MediaItem[] = (items ?? []).map((i: any) => ({ id: i.id, ref: i.storage_path, kind: i.kind, tier: i.tier, caption: i.caption, link_id: i.link_id, globalSent: usage.get(i.storage_path) ?? 0 }));
   return {
     mode, batch, recent,
     freeMediaEnabled: !!(setup?.enabled && setup?.auto_enabled),
     catalog, deliveries,
-    freeMax: Number(a.settings?.free_media_max ?? 2),
     declined: stage?.stage === "declined" || !!declinedEv,
     underageHistory: recent.some((m) => m.role === "contact" && autoUnderage.test(m.text)),
     confirmedPayments: [
@@ -646,9 +649,25 @@ function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
       const { data: signed, error } = await db.storage.from("relais-preview-media").createSignedUrl(item.ref, 120);
       if (error || !signed?.signedUrl) throw new TelegramSendError("Photo indisponible dans le stockage", true);
       const cap = caption ? withNotice(caption).slice(0, 1024) : undefined;
-      const res = await tgStrict(kind === "photo" ? "sendPhoto" : "sendVideo", {
-        business_connection_id: a.connection.id, chat_id: chat.tg_chat_id, [kind]: signed.signedUrl, ...(cap ? { caption: cap } : {}),
-      });
+      const history = (status: "sent" | "failed" | "unconfirmed", tgId: number | null, err: string | null) =>
+        db.from("media_send_history").insert({
+          user_id: a.user_id, contact_id: chat.id, media_id: item.id ?? null, media_ref: item.ref,
+          kind: item.tier === "paid" ? "paid_media" : "free_preview", delivery_status: status, telegram_message_id: tgId,
+          error: err?.slice(0, 300) ?? null, operation_id: `${replyId}:${item.ref}`.slice(0, 200),
+        }).then(({ error: e }) => { if (e) console.error("media_send_history", e.message); });
+      let res: any;
+      try {
+        res = await tgStrict(kind === "photo" ? "sendPhoto" : "sendVideo", {
+          business_connection_id: a.connection.id, chat_id: chat.tg_chat_id, [kind]: signed.signedUrl, ...(cap ? { caption: cap } : {}),
+        });
+      } catch (e) {
+        // Échec certain : journalisé « failed », la photo reste éligible. Réponse incertaine : « unconfirmed », exclue par prudence.
+        const definite = e instanceof TelegramSendError && e.definite;
+        await history(definite ? "failed" : "unconfirmed", null, String((e as Error).message));
+        throw e;
+      }
+      // Compté comme envoyé uniquement maintenant : Telegram a confirmé avec un message_id.
+      await history("sent", res.message_id, null);
       const label = item.tier === "paid" ? "[Média payant envoyé]" : kind === "photo" ? "[Photo envoyée]" : "[Vidéo envoyée]";
       await recordOut(res.message_id, `${label} ${cap ?? ""}`.trim(), kind === "photo" ? "[Photo]" : "[Vidéo]");
       await track(a.user_id, chat.id, "media_sent", { detail: { media_ref: item.ref, tier: item.tier, telegram_message_id: res.message_id } });

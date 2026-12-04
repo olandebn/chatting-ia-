@@ -623,6 +623,30 @@ function actionSummaryHtml(actions) {
     <span>Erreurs : <strong>${errs}</strong></span></div>`;
 }
 
+// Règle anti-répétition : état des photos gratuites pour ce contact (source : media_send_history).
+async function loadContactMedia(c) {
+  const box = $("#v4-media-box"); if (!box) return;
+  try {
+    const { data, error } = await sb.functions.invoke("media-catalog", { body: { action: "contact_media", chat_id: c.id } });
+    if (error || data?.error) throw Error(data?.error || error.message);
+    if (state.selectedChat !== c.id || !document.body.contains(box)) return;
+    const st = { sent: "envoyée", failed: "échec Telegram (non comptée)", unconfirmed: "non confirmée (exclue par prudence)" };
+    const last = data.last_sent;
+    box.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center"><strong>Photos gratuites</strong>
+        <span class="tag ${data.quota_used_today ? "warn" : "ok"}">${data.quota_used_today ? "Quota du jour utilisé" : "Quota du jour disponible"}</span></div>
+      <div class="v4-summary small"><span>Disponibles au catalogue : <strong>${data.available}</strong></span>
+        <span>Déjà envoyées à ce contact : <strong>${data.sent_count}</strong></span>
+        <span>Inédites restantes : <strong>${data.unseen}</strong></span>
+        <span>Dernière : <strong>${last ? esc(String(last.media_ref).split("/").pop()) + " · " + fmtDate(last.sent_at) : "aucune"}</strong></span></div>
+      ${data.history.length ? `<div class="row" style="gap:8px;flex-wrap:wrap;margin-top:8px">${data.history.map((h) => `<figure style="margin:0;width:92px" title="${esc(h.error || "")}">
+        ${h.url ? `<img src="${esc(h.url)}" alt="" style="width:92px;height:92px;object-fit:cover;border-radius:8px">` : `<div class="small muted" style="width:92px;height:92px;display:flex;align-items:center;justify-content:center;border:1px dashed var(--line);border-radius:8px">${esc(st[h.delivery_status] || h.delivery_status)}</div>`}
+        <figcaption class="small">${esc(st[h.delivery_status] || h.delivery_status)}<br>${fmtDate(h.sent_at)}</figcaption></figure>`).join("")}</div>` : `<p class="small muted" style="margin:6px 0 0">Aucune photo envoyée à ce contact.</p>`}
+      ${data.available && !data.unseen ? `<p class="small" style="margin:6px 0 0">Ce contact a déjà vu toutes les photos gratuites : l'IA n'en renverra aucune. Ajoute de nouvelles photos dans « Aperçus & ventes ».</p>` : ""}`;
+  } catch (e) {
+    box.innerHTML = `<strong>Photos gratuites</strong> <span class="small muted">indisponible (${esc(e.message)})</span>`;
+  }
+}
+
 async function showChat(c) {
   const d = $("#detail"), s = state.settings;
   d.innerHTML = `<div class="empty">Chargement…</div>`;
@@ -658,6 +682,7 @@ async function showChat(c) {
     ${c.handoff_open ? `<div class="mode-banner" style="background:#fdecd2"><strong>Intervention humaine nécessaire</strong> : ${esc(c.handoff_reason || "")}. L'IA ne répond plus à cette discussion.
       <button class="btn-sm" id="v4-handoff-close" style="margin-left:8px">Rendre la main à l'IA</button></div>` : ""}
     ${actionSummaryHtml(actions)}
+    <section class="panel" style="padding:12px;margin-top:10px" id="v4-media-box"><strong>Photos gratuites</strong> <span class="small muted">Chargement…</span></section>
     <div class="thread" id="thread">${msgs.length || actions.length ? threadItems(msgs, actions).map((m) => m.sys ? sysLineHtml(m) : `<div class="bubble ${m.role === "contact" ? "in" : m.role}">${esc(m.text)}
         <div class="meta">${m.role === "ai" ? "Assistant" : m.role === "owner" ? "Toi" : esc(c.title)} · ${fmtDate(m.created_at)}</div></div>`).join("")
       : `<p class="muted small" style="margin:auto">Mémoire vide pour cette discussion.</p>`}</div>
@@ -665,6 +690,7 @@ async function showChat(c) {
       <button class="btn-sm btn-danger" id="clear">Effacer la mémoire</button></div>`;
   crmBindDetail(c);
   const th = $("#thread"); th.scrollTop = th.scrollHeight;
+  loadContactMedia(c);
 
   const upd = async (patch, msg) => {
     try { await q(sb.from("chats").update(patch).eq("id", c.id)); toast(msg); Object.assign(c, patch); render(); } catch (e) { fail(e); }
@@ -1526,10 +1552,9 @@ async function viewPreviewSales(main){
       <div id="pc-photo"></div>
     </section>
     <section class="panel" style="margin-top:16px">
-      <div class="panel-head"><div><h2>Médias que l'IA peut envoyer</h2><p>Envoi direct quand un contact demande une photo, sans jamais renvoyer la même. Chaque envoi est prouvé par Telegram.</p></div></div>
-      <p class="hint">Nécessite le parcours automatique activé ci-dessus. Photos gratuites : envoyées une fois chacune par contact, au plus « Médias gratuits avant offre ». Photos payantes : livrées uniquement après un paiement réellement confirmé (table payments ou vente saisie dans le CRM), jamais sur simple déclaration.</p>
+      <div class="panel-head"><span class="tag ok" id="mc-free-count" style="order:2">…</span><div><h2>Médias que l'IA peut envoyer</h2><p>Envoi direct quand un contact demande une photo, sans jamais renvoyer la même. Chaque envoi est prouvé par Telegram.</p></div></div>
+      <p class="hint">Nécessite le parcours automatique activé ci-dessus. Photos gratuites : jamais deux fois la même au même contact, et une seule par contact et par jour. Seuls les envois confirmés par Telegram comptent. Quand un contact a tout vu, l'IA répond qu'il a déjà vu tes aperçus disponibles. Photos payantes : livrées uniquement après un paiement réellement confirmé (table payments ou vente saisie dans le CRM), jamais sur simple déclaration.</p>
       <form id="mc-settings" class="row" style="gap:12px;align-items:end">
-        <div><label for="mc-free-max">Médias gratuits avant offre</label><input id="mc-free-max" type="number" min="0" max="10" value="${esc(String(state.settings?.free_media_max ?? 2))}"></div>
         <div><label for="mc-debounce">Anti-rebond (secondes)</label><input id="mc-debounce" type="number" min="1" max="30" value="${esc(String(state.settings?.debounce_seconds ?? 4))}"></div>
         <button class="btn-sm" type="submit">Enregistrer</button>
       </form>
@@ -1569,6 +1594,8 @@ async function viewPreviewSales(main){
     const box=$('#mc-list');
     try{
       const {items}=await mediaCatalogCall({action:'list'});
+      const freeCount=(items??[]).filter(m=>m.tier==='free'&&m.active).length;
+      $('#mc-free-count').textContent=`${freeCount} photo${freeCount>1?'s':''} gratuite${freeCount>1?'s':''} disponible${freeCount>1?'s':''}`;
       box.innerHTML=(items??[]).length?(items??[]).map(m=>`<figure style="margin:0;width:150px">
         ${m.url?`<img src="${esc(m.url)}" alt="" style="width:150px;height:150px;object-fit:cover;border-radius:10px">`:'<div class="muted small">Aperçu indisponible</div>'}
         <figcaption class="small">${m.tier==='paid'?'Payante':'Gratuite'} · envoyée ${Number(m.sent_count)||0} fois${m.caption?`<br>${esc(m.caption)}`:''}
@@ -1587,10 +1614,9 @@ async function viewPreviewSales(main){
   loadCatalog();
   $('#mc-settings').addEventListener('submit',async e=>{
     e.preventDefault();
-    const free_media_max=Math.min(10,Math.max(0,Number($('#mc-free-max').value)||0));
     const debounce_seconds=Math.min(30,Math.max(1,Number($('#mc-debounce').value)||4));
-    try{await q(sb.from('bot_settings').update({free_media_max,debounce_seconds}).eq('user_id',state.session.user.id));
-      Object.assign(state.settings??{}, {free_media_max,debounce_seconds});toast('Réglages enregistrés');}catch(err){fail(err);}
+    try{await q(sb.from('bot_settings').update({debounce_seconds}).eq('user_id',state.session.user.id));
+      Object.assign(state.settings??{}, {debounce_seconds});toast('Réglages enregistrés');}catch(err){fail(err);}
   });
   $('#mc-upload').addEventListener('submit',async e=>{
     e.preventDefault();const file=$('#mc-file').files?.[0];if(!file)return;

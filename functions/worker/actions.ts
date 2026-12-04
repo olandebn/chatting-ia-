@@ -8,7 +8,7 @@ export const ACTION_TYPES = [
 ] as const;
 export type ActionType = typeof ACTION_TYPES[number];
 
-export type MediaItem = { ref: string; kind: "photo" | "video"; tier: "free" | "paid"; caption?: string | null; link_id?: number | null; label?: string | null };
+export type MediaItem = { ref: string; kind: "photo" | "video"; tier: "free" | "paid"; caption?: string | null; link_id?: number | null; label?: string | null; id?: number | null; globalSent?: number };
 export type Delivery = { media_ref: string; action: ActionType; status: "reserved" | "sent" | "failed" | "unconfirmed"; at: string };
 
 export type Action =
@@ -56,20 +56,36 @@ export function operationId(replyId: number | string, a: Action, attempt = 0): s
   return `${replyId}:${a.type}:${key}${attempt ? `:r${attempt}` : ""}`.slice(0, 200);
 }
 
-// ---------- Sélection des médias gratuits ----------
-// Jamais deux fois le même média à un même contact, sauf demande explicite de répétition.
-export function pickFreeMedia(catalog: MediaItem[], deliveries: Delivery[], kind: "photo" | "video", sameAgain = false): MediaItem | null {
-  const sent = deliveries.filter((d) => d.status === "sent" || d.status === "unconfirmed" || d.status === "reserved");
-  const used = new Set(sent.map((d) => d.media_ref));
+// ---------- Sélection des médias gratuits (règle anti-répétition stricte) ----------
+// • Une photo gratuite envoyée (confirmée par Telegram) à un contact est inéligible pour toujours pour ce contact.
+//   Un envoi « non confirmé » (Telegram n'a pas répondu) est aussi exclu par prudence : la photo est peut-être arrivée.
+//   Un échec certain ne compte pas : la photo reste éligible.
+// • Une seule photo gratuite par contact et par jour calendaire (Europe/Paris), comptée sur les envois confirmés.
+// • Parmi les photos jamais vues, tirage aléatoire pondéré : les moins envoyées globalement sortent plus souvent.
+const PARIS = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Paris", year: "numeric", month: "2-digit", day: "2-digit" });
+export function parisDay(at: string | number | Date): string { return PARIS.format(new Date(at)); }
+
+const isFree = (d: Delivery) => d.action === "SEND_FREE_PHOTO" || d.action === "SEND_FREE_VIDEO";
+export type FreeMediaStatus = { available: number; unseen: MediaItem[]; seenRefs: string[]; sentToday: boolean; lastSent: Delivery | null };
+export function freeMediaStatus(catalog: MediaItem[], deliveries: Delivery[], kind: "photo" | "video", now: number = Date.now()): FreeMediaStatus {
   const free = catalog.filter((m) => m.tier === "free" && m.kind === kind);
-  if (sameAgain) {
-    const last = [...sent].sort((a, b) => b.at.localeCompare(a.at)).find((d) => free.some((m) => m.ref === d.media_ref));
-    if (last) return free.find((m) => m.ref === last.media_ref) ?? null;
-  }
-  return free.find((m) => !used.has(m.ref)) ?? null;
+  const seen = new Set(deliveries.filter((d) => isFree(d) && (d.status === "sent" || d.status === "unconfirmed")).map((d) => d.media_ref));
+  const sent = deliveries.filter((d) => isFree(d) && d.status === "sent").sort((a, b) => b.at.localeCompare(a.at));
+  const today = parisDay(now);
+  return {
+    available: free.length,
+    unseen: free.filter((m) => !seen.has(m.ref)),
+    seenRefs: [...seen],
+    sentToday: sent.some((d) => parisDay(d.at) === today),
+    lastSent: sent[0] ?? null,
+  };
 }
-export function freeSentCount(deliveries: Delivery[]): number {
-  return new Set(deliveries.filter((d) => d.status === "sent" && (d.action === "SEND_FREE_PHOTO" || d.action === "SEND_FREE_VIDEO")).map((d) => d.media_ref)).size;
+export function pickFreeMedia(unseen: MediaItem[], random: () => number = Math.random): MediaItem | null {
+  if (!unseen.length) return null;
+  const w = unseen.map((m) => 1 / (1 + Math.max(0, m.globalSent ?? 0)));
+  let r = random() * w.reduce((a, b) => a + b, 0);
+  for (let i = 0; i < unseen.length; i++) { r -= w[i]; if (r < 0) return unseen[i]; }
+  return unseen[unseen.length - 1];
 }
 
 // ---------- Validateur d'affirmations avant envoi ----------
@@ -133,6 +149,8 @@ export const FALLBACKS: Record<string, string[]> = {
   no_free_photo: ["Je n'ai pas d'autre photo à t'envoyer gratuitement pour l'instant.", "Là je n'ai plus de photo gratuite à partager, désolée.", "Je t'ai déjà montré ce que je pouvais envoyer gratuitement."],
   no_video: ["Je n'envoie pas de vidéo ici.", "Pas de vidéo de mon côté sur Telegram.", "Les vidéos, je n'en partage pas ici."],
   generic: ["Dis-m'en un peu plus.", "Je t'écoute.", "Ah oui ? Raconte."],
+  all_seen: ["Je t'ai déjà montré mes petits aperçus disponibles pour l'instant 🤭", "Tu as déjà vu tous mes petits aperçus du moment 🤭", "Là tu as déjà tout vu de ce que je peux montrer gratuitement 🤭"],
+  daily_used: ["Je t'en ai déjà envoyé une aujourd'hui 🤭", "Une petite photo par jour, et tu as déjà eu la tienne aujourd'hui 😉", "Tu as déjà eu ton petit aperçu du jour 🤭"],
   photo_failed: ["Oups, ma photo n'est pas passée, je réessaie 🤍"],
   purchase_claimed: ["Je regarde ça et je reviens vers toi, rien n'apparaît encore de mon côté.", "Je vérifie de mon côté avant tout, je te redis."],
 };

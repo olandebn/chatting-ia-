@@ -61,3 +61,18 @@
 2. Déployer `worker` (avec `engine.ts`, `actions.ts`, `understand.ts`, `providers.ts`, `v4.ts`), puis `telegram-webhook`, puis `media-catalog` (avec vérification du JWT).
 3. Publier `app.js`, `styles.css` et `index.html`.
 4. Retour arrière : redéployer `worker` v24 et `telegram-webhook` v9. La migration peut rester en place.
+
+## 6. Règle anti-répétition stricte des photos gratuites (déployée le 4 déc. 2026)
+
+- Journal `media_send_history` (contact, média, type, date, statut de livraison, `message_id` Telegram). Il sert de seule base au choix des photos.
+- Jamais deux fois la même photo gratuite au même contact, même s'il la redemande. La base le garantit par un index unique.
+- Une seule photo gratuite par contact et par jour (jour calendaire de Paris). La base le garantit aussi par un index unique.
+- Seul un envoi confirmé par Telegram compte comme « envoyé » :
+  - un échec certain est journalisé `failed` et la photo reste éligible ;
+  - une réponse incertaine est journalisée `unconfirmed` : elle n'est pas comptée, mais la photo est exclue par prudence.
+- Choix de la photo : tirage aléatoire pondéré parmi les photos inédites pour ce contact, les moins envoyées globalement étant favorisées.
+- Si le contact a tout vu : « Je t'ai déjà montré mes petits aperçus disponibles pour l'instant 🤭 ». S'il redemande, une autre formulation est utilisée et la conversation passe en intervention humaine.
+- Reprise de l'existant : les 22 aperçus déjà envoyés par l'ancien parcours sont inscrits dans le journal et ne seront jamais renvoyés.
+- Interface :
+  - **Conversations** : disponibles, déjà envoyées, inédites restantes, dernière photo envoyée, quota du jour.
+  - **Aperçus & ventes** : nombre de photos gratuites disponibles.
