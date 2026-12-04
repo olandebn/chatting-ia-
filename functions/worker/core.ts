@@ -1,6 +1,10 @@
 // Relais IA — code partagé entre les fonctions
 import { createClient, SupabaseClient } from "npm:@supabase/supabase-js@2";
-import { classifyAiError, classifyIntent, COMMERCIAL_INTENTS, decideOffer, offerMessage, OUTAGE_FAILURES, qualityFix, type IntentResult } from "./v4.ts";
+import { classifyAiError, classifyIntent, COMMERCIAL_INTENTS, decideOffer, offerMessage, OUTAGE_FAILURES, type IntentResult } from "./v4.ts";
+import { type ActionLog, type Deps, runTurn, TelegramSendError, type TurnState } from "./engine.ts";
+import { generateWithFallback, ProviderUnavailable } from "./providers.ts";
+import type { Delivery, MediaItem } from "./actions.ts";
+import type { Msg } from "./understand.ts";
 
 export const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -136,8 +140,8 @@ export async function sendBusiness(a: Account, chat: any, text: string, replyId?
 }
 
 // ---------- Génération IA (Claude ou OpenAI) ----------
-export async function generateReply(a: Account, chat: any, noSalesLinks=false): Promise<string | null> {
-  const provider = (await cfg("ai_provider")) || "anthropic";
+export async function generateReply(a: Account, chat: any, noSalesLinks = false, opts: { provider?: string; guidance?: string[] } = {}): Promise<string | null> {
+  const provider = opts.provider || (await cfg("ai_provider")) || "anthropic";
   if (!["anthropic", "openai", "notrack"].includes(provider))
     throw new Error("Fournisseur IA invalide dans la configuration");
   const model = provider === "openai"
@@ -166,8 +170,12 @@ export async function generateReply(a: Account, chat: any, noSalesLinks=false): 
   for (const m of history) {
     const role = m.role === "contact" ? "user" : "assistant";
     // A prior literal [photo] message was NOT an uploaded Telegram image.
-    const safeHistoryText = m.role === "ai" && /^\s*\[\s*(?:photo|image|selfie|vid[eé]o)\s*\]\s*$/i.test(String(m.text))
-      ? "[Ancienne réponse erronée : aucun fichier média envoyé]" : m.text;
+    const raw = String(m.text ?? "");
+    const realMedia = m.role === "ai" ? raw.match(/^\[(?:Photo envoyée|Vidéo envoyée|Aperçu envoyé|Média payant envoyé)\]\s*(.*)$/s) : null;
+    const safeHistoryText = realMedia
+      ? `(Le système a réellement envoyé une photo à ce moment-là${realMedia[1] ? `, avec la légende : ${realMedia[1]}` : ""})`
+      : m.role === "ai" && /^\s*\[\s*(?:photo|image|selfie|vid[eé]o)\s*\]\s*$/i.test(raw)
+      ? "[Ancienne réponse erronée : aucun fichier média envoyé]" : raw;
     const last = msgs[msgs.length - 1];
     if (last && last.role === role) last.content += "\n" + safeHistoryText;
     else msgs.push({ role, content: safeHistoryText });
@@ -203,7 +211,9 @@ export async function generateReply(a: Account, chat: any, noSalesLinks=false): 
     `Style (prioritaire sur les exemples) :\n- Messages courts : souvent une ou deux phrases, comme un vrai message Telegram.\n- Réponds d'abord directement à ce qui a été dit ou demandé ; si la personne a envoyé plusieurs messages, une seule réponse qui couvre tout.\n- Ne pose pas une question à chaque message : seulement quand elle relance vraiment l'échange.\n- Un emoji au maximum, et souvent aucun.\n- Pas de compliments génériques ni de formules toutes faites (« tu as bon goût », « tu es un homme qui sait ce qu'il veut », « trop heureuse de te voir si enthousiaste »). Ne réutilise pas une tournure déjà employée dans la discussion.\n- Tu parles au féminin : accorde correctement (« je suis contente », « je suis rentrée »).\n- N'invente ni sentiments réels, ni relation exclusive, ni rencontre future.`,
   );
   parts.push("IMPORTANT : tu produis uniquement du TEXTE. Tu ne peux ni joindre ni envoyer une photo, une vidéo ou un média dans cette réponse. N'écris jamais [photo], [image], [video], <photo>, ni une syntaxe Markdown prétendant montrer un fichier. Si une photo a déjà été envoyée, ne promets pas un autre angle ou une autre photo que le système ne sait pas envoyer. Les photos réelles sont gérées séparément par l'automatisation Telegram.");
-  if (noSalesLinks) parts.push("Parcours d'aperçu en cours : reste naturel, taquin, chaleureux et légèrement suggestif, sans description sexuelle graphique. Réponds aux compliments avec humour et intérêt, sans forcer un achat. L'aperçu préconfiguré est la SEULE photo gratuite envoyable automatiquement. Ne propose pas d'autres photos, d'autres angles ni de nouveau média; ne dis pas qu'une photo supplémentaire est gratuite ou payante. Les offres et tarifs sont gérés séparément : n'envoie ni URL ni prix ni invitation à payer. Ne prétends jamais avoir envoyé un fichier, reçu un paiement ou vendu quoi que ce soit. Respecte immédiatement tout refus.");
+  if (noSalesLinks) parts.push("Les photos, offres, prix et liens sont gérés uniquement par le système : n'écris ni URL ni prix, ne promets aucun média et ne prétends jamais avoir envoyé un fichier, un lien ou un message ailleurs (WhatsApp, SMS…), ni avoir reçu un paiement. N'invente aucun problème de réseau. Respecte immédiatement tout refus. Reste naturelle, sans description sexuelle graphique.");
+  parts.push("Ne déduis jamais le pouvoir d'achat, les envies ou le comportement d'une personne à partir de sa nationalité, de son pays ou de son origine. Si un message est mal écrit, comprends l'intention sans le faire remarquer.");
+  if (opts.guidance?.length) parts.push(`Consignes pour CE message (prioritaires) :\n${opts.guidance.map((g) => `- ${g}`).join("\n")}`);
 
   if (provider === "notrack") {
     // NoTrack est une API DISTANTE et facturée à l'usage (distincte du chat gratuit).
@@ -315,15 +325,7 @@ export async function generateReply(a: Account, chat: any, noSalesLinks=false): 
 
 
 // ------------ Opt-in automatic non-explicit photo previews and offers ------------
-const autoPhotoAsk=/\b(photo|selfie|image|picture)\b|montre[- ]moi|te voir/i;
-const autoPhotoYes=/^\s*(oui|ouais|ok|vas[- ]y|envoie|montre|je veux|go|yes|yeah)\b/i;
-const autoStop=/\b(non merci|pas int[eé]ress[eé]|arr[eê]te|stop|laisse tomber|no thanks|pas de photo|j'en veux pas)\b/i;
-const autoDirectOffer=/\b(lien|link|dropp|payer|pay|acheter|buy|prix|tarif|combien|abonnement|s'abonner|offre)\b|comment (?:je peux|faire pour) (?:voir|acc[eé]der)|o[uù] voir la suite/i;
-const autoMorePreview=/\b(envoie(?:[- ]moi)? encore|encore une|une autre photo|d'autres photos|d'autres images|plus de photos|voir plus|montre[- ]moi plus|t'en as d'autres|tu en as d'autres|show me more|more pictures|another photo)\b/i;
-const autoPreLinkClaims=/\b(?:pas gratuit|pas gratos|c['’]est payant|c['’]est pas gratuit|ce n['’]est pas gratuit|faut payer|il faut payer|tu dois payer|payer pour voir|je vais t['’]envoyer d['’]autres photos|je vais t['’]en montrer plus|je vais te montrer plus|pour le prix|mon lien payant|pas payante|n['’]est pas payante|non payante)\b|https?:\/\/|dropp\.fans/i;
 // Any media placeholder is fake when it comes from NoTrack: Telegram requires sendPhoto.
-const autoFakeMediaPlaceholder=/\[\s*(?:photo|image|selfie|vid[eé]o|video|picture|pic)(?:\s+envoy[eé]e?)?\s*\]|<\s*(?:photo|image|selfie|vid[eé]o)\s*>|!\[[^\]]*\]\([^)]*\)/i;
-const autoFakeMediaPromise=/\b(?:j['’]?ai|j['’]?en\s*ai|je\s*(?:vais|peux)|je\s*(?:te\s*)?montre|je\s*t['’]?envoie|voil[aà]|tiens|regarde)[^.!?\n]{0,100}\b(?:d['’]?autres?\s+|des?\s+|une?\s+|le\s+|la\s+|les\s+)?(?:photos?|images?|vid[eé]os?|angles?|selfies?)\b|\b(?:une?\s+autre\s+photo|d['’]?autres?\s+angles|encore\s+des?\s+photos?)\b/i;
 
 // Catch manipulative payment demands and ungrounded promises of meeting offline.
 // Do not rewrite honest, direct answers about being an AI when explicitly asked.
@@ -331,218 +333,8 @@ const autoFakeMediaPromise=/\b(?:j['’]?ai|j['’]?en\s*ai|je\s*(?:vais|peux)|j
 const autoAIQuestion=/(?:\b(?:tu|vous)\s+(?:es|êtes|serais)\s+(?:une?\s+)?(?:ia|intelligence artificielle|bot|robot|virtuelle?)\b|\b(?:are you|is this)\s+(?:an?\s+)?(?:ai|bot|robot)\b|\bc['’]est\s+(?:une?\s+)?(?:ia|bot)\b|\btu\s+es\s+(?:r[eé]elle?|vraie?)\b|\best.ce\s+que\s+tu\s+es\s+(?:r[eé]elle?|vraie?)\b)/i;
 const autoUnsolicitedAIClaim=/(?:je\s+suis\s+(?:une?\s+)?(?:ia|intelligence artificielle|bot|robot|virtuelle?)\b|\bje\s+ne\s+suis\s+pas\s+(?:une?\s+)?(?:vraie?\s+personne|r[eé]elle?)\b|\bje\s+suis\s+un\s+personnage\s+virtuel\b|\bje\s+suis\s+g[eé]n[eé]r[eé]e?\s+par\s+(?:une?\s+)?ia\b)/i;
 const autoPaymentPressure=/(?:tu vas payer|tu comptes payer|tu paies ou|payer ou tu|paye ou|faut payer sinon|si tu payes pas|si tu paies pas|reste[s]? l[aà] [aà] r[eê]ver|tu restes [aà] r[eê]ver|arr[eê]te de r[eê]ver et paie|paye maintenant)/i;
-const autoMeetingPromise=/(?:je (?:vais|peux|veux) (?:venir|passer) te voir|viens (?:chez moi|me voir)|on (?:se voit|se retrouve|se rencontre) (?:ce soir|demain|chez moi|en vrai)|je t'attends (?:chez moi|[aà] la maison|dans mon lit))/i;
 const autoUnderage=/(?:\bmineur(?:e)?\b|\b(?:1[0-7]|[5-9])\s*ans\b|\bunder\s*18\b|\bmoins\s*de\s*18\b|\bpas\s*majeur(?:e)?\b|\bi\s*am\s*(?:1[0-7])\b)/i;
 
-async function ppvLadderStep(a:Account,chat:any,reply:any,msg:string):
- Promise<{done:boolean;noLinks:boolean;outcome?:string}>{
- const quiet={done:false,noLinks:true};
- const {data:ladder,error:ladderError}=await db.from("ppv_ladder_settings")
-  .select("enabled,link_10_id,link_20_id,link_50_id")
-  .eq("user_id",a.user_id).maybeSingle();
- if(ladderError || !ladder?.enabled)return quiet;
- const tiers=[
-  {prior:"offer",action:"offer_10",linkId:ladder.link_10_id,amount:10},
-  {prior:"offer_10",action:"offer_20",linkId:ladder.link_20_id,amount:20},
-  {prior:"offer_20",action:"offer_50",linkId:ladder.link_50_id,amount:50}
- ];
- const {data:history,error:historyError}=await db.from("preview_campaign_actions")
-  .select("action,state,link_id,sent_at").eq("user_id",a.user_id).eq("chat_id",chat.id)
-  .in("action",["offer","offer_10","offer_20","offer_50"]).in("state",["sent","reserved"]);
- if(historyError)return quiet;
- if((history??[]).some((r:any)=>r.action==="offer_50" && ["sent","reserved"].includes(r.state)))return quiet;
- const tier=tiers.find(t=>(history??[]).some((r:any)=>r.action===t.prior && r.state==="sent") &&
-  !(history??[]).some((r:any)=>r.action===t.action && ["sent","reserved"].includes(r.state)));
- if(!tier || !tier.linkId)return quiet;
- // Sequential proof: a confirmed payment belongs to this chat, the exact previously sent offer,
- // and occurred after that offer was sent. Unlinked CRM notes and clicks do not qualify.
- const previous=(history??[]).find((r:any)=>r.action===tier.prior && r.state==="sent");
- if(!previous?.sent_at || !previous.link_id)return quiet;
- const {data:paid,error:payError}=await db.from("payments")
-  .select("id,confirmed_at").eq("user_id",a.user_id).eq("chat_id",chat.id)
-  .eq("link_id",previous.link_id).eq("status","confirmed")
-  .gte("confirmed_at",previous.sent_at).order("confirmed_at",{ascending:false}).limit(1).maybeSingle();
- if(payError || !paid?.confirmed_at)return quiet;
- // After payment, the person must re-engage. Explicit requests can be answered immediately.
- const direct=autoDirectOffer.test(msg);
- if(!direct){
-  const {data:conversation,error:convoError}=await db.from("messages")
-   .select("role,text").eq("user_id",a.user_id).eq("chat_id",chat.id)
-   .gt("created_at",paid.confirmed_at).order("created_at",{ascending:false}).limit(100);
-  if(convoError)return quiet;
-  const fromContact=(conversation??[]).filter((m:any)=>m.role==="contact");
-  const fromAssistant=(conversation??[]).filter((m:any)=>m.role==="ai");
-  const interested=fromContact.slice(0,4).some((m:any)=>autoMorePreview.test(String(m.text||"")));
-  if(fromContact.length<5 || fromAssistant.length<5 || fromContact.length+fromAssistant.length<12 || !interested)return quiet;
- }
- const {data:recent,error:recentError}=await db.from("messages").select("text")
-  .eq("user_id",a.user_id).eq("chat_id",chat.id).eq("role","contact")
-  .order("created_at",{ascending:false}).limit(50);
- if(recentError || (recent??[]).some((m:any)=>autoUnderage.test(String(m.text||""))))return quiet;
- const {data:offer,error:offerError}=await db.from("links")
-  .select("id,url,title,price_label,active,adult_only")
-  .eq("user_id",a.user_id).eq("id",tier.linkId).eq("active",true).maybeSingle();
- if(offerError || !offer)return quiet;
- let u:URL;try{u=new URL(offer.url);}catch{return quiet;}
- if(u.protocol!=="https:" || !(u.hostname==="dropp.fans"||u.hostname.endsWith(".dropp.fans")))return quiet;
- // Price labels must match their tier (no claim of an invented price).
- const normalized=String(offer.price_label||"").replace(/\s/g,"").replace(",00","").toLowerCase();
- if(normalized!==String(tier.amount)+"€" && normalized!==String(tier.amount)+"eur")return quiet;
- const {data:contactRole}=await db.from("crm_contact_profiles").select("role_override")
-  .eq("user_id",a.user_id).eq("chat_id",chat.id).maybeSingle();
- const role=String(contactRole?.role_override??"none");
- const intro=["vip","gold"].includes(role)
-   ?"Si tu veux, j'ai une autre sélection privée qui pourrait te plaire 😊"
-   :"Si tu as envie de découvrir une autre sélection, elle est disponible ici 😊";
- const {error:reservedError}=await db.from("preview_campaign_actions").insert({
-  user_id:a.user_id,chat_id:chat.id,action:tier.action,link_id:offer.id,state:"reserved"
- });
- if(reservedError)return quiet;
- const message=intro+"\n"+offer.url+"\nPrix : "+offer.price_label+
-  "\nL'accès et le contrôle d'âge se font sur Dropp.fans. Aucune obligation d'achat.";
- try{
-  await sendBusiness(a,chat,message,reply.id);
-  await db.from("preview_campaign_actions").update({state:"sent",sent_at:new Date().toISOString()})
-   .eq("user_id",a.user_id).eq("chat_id",chat.id).eq("action",tier.action).eq("state","reserved");
-  return {done:true,noLinks:true,outcome:"sent"};
- }catch(e){
-  console.error("PPV offer not confirmed",e);
-  await db.from("replies").update({status:"failed",error:"Proposition PPV non confirmée, vérifier Telegram"}).eq("id",reply.id);
-  return {done:true,noLinks:true,outcome:"failed"};
- }
-}
-
-async function previewAutoStep(a:Account,chat:any,reply:any):Promise<{done:boolean;noLinks:boolean;outcome?:string}>{
- const {data:setup}=await db.from("preview_campaign_settings")
-  .select("enabled,auto_enabled,preview_image_path,preview_caption,offer_intro,active_link_id")
-  .eq("user_id",a.user_id).maybeSingle();
- if(!setup?.enabled||!setup?.auto_enabled||!setup.preview_image_path||!setup.active_link_id)
-  return {done:false,noLinks:false};
- if(chat.ai_stopped||!a.connection?.can_reply||!a.connection.is_enabled)
-  return {done:false,noLinks:true};
- const {data:last}=await db.from("messages").select("text").eq("user_id",a.user_id)
-  .eq("chat_id",chat.id).eq("role","contact").order("created_at",{ascending:false}).limit(1).maybeSingle();
- const msg=String(last?.text||"").trim().slice(0,500);
- if(!msg||msg.startsWith("["))return {done:false,noLinks:true};
- const {data:state}=await db.from("preview_automation_state").select("stage")
-  .eq("user_id",a.user_id).eq("chat_id",chat.id).maybeSingle();
- const stage=state?.stage||"idle";
- const next=async (name:string,reason:string)=>{
-  const {error}=await db.from("preview_automation_state").upsert({
-    chat_id:chat.id,user_id:a.user_id,stage:name,last_reason:reason,updated_at:new Date().toISOString()
-  },{onConflict:"chat_id"});
-  if(error)throw Error("Etape du parcours non enregistree");
- };
- const say=async(t:string)=>{
-   await sendBusiness(a,chat,t,reply.id);
-   return {done:true,noLinks:true,outcome:"sent"};
- };
- if(autoStop.test(msg)){
-  if(stage!=="idle"&&stage!=="offer_sent")await next("declined","Contact refuse");
-  return {done:false,noLinks:true};
- }
- if(stage==="declined")return {done:false,noLinks:true};
- if(stage==="offer_sent")return await ppvLadderStep(a,chat,reply,msg);
- if(stage==="idle"){
-  if(!autoPhotoAsk.test(msg))return {done:false,noLinks:true};
-  await next("awaiting_preview","Demande de photo");
-  return say("Je regarde quel petit aperçu je peux te montrer 😊 Tu veux que je t'en envoie un ?");
- }
- if(stage==="awaiting_preview"){
-  if(!autoPhotoYes.test(msg))return {done:false,noLinks:true};
-  const {data:reservation,error:duplicate}=await db.from("preview_campaign_actions")
-   .insert({user_id:a.user_id,chat_id:chat.id,action:"preview",state:"reserved"}).select("id").single();
-  if(duplicate){
-   await db.from("replies").update({status:"skipped",error:"Aperçu déjà réservé ou envoyé"}).eq("id",reply.id);
-   return {done:true,noLinks:true,outcome:"skipped"};
-  }
-  try{
-   const {data:photo,error:signError}=await db.storage.from("relais-preview-media")
-    .createSignedUrl(setup.preview_image_path,120);
-   if(signError||!photo?.signedUrl)throw Error("Aperçu indisponible");
-   const caption=String(setup.preview_caption||"Voilà un petit aperçu 😊").slice(0,300);
-   const sent=await tg("sendPhoto",{business_connection_id:a.connection.id,
-    chat_id:chat.tg_chat_id,photo:photo.signedUrl,caption});
-   const now=new Date().toISOString();
-   await db.from("preview_campaign_actions").update({
-    state:"sent",telegram_message_id:sent.message_id,sent_at:now
-   }).eq("id",reservation.id);
-   await db.from("messages").insert({user_id:a.user_id,chat_id:chat.id,
-    tg_message_id:sent.message_id,role:"ai",text:"[Aperçu envoyé] "+caption});
-   await db.from("events").insert({user_id:a.user_id,chat_id:chat.id,kind:"ai_sent"});
-   await db.from("chats").update({last_message_at:now,last_message_preview:"[Photo d'aperçu]",unread:0})
-    .eq("id",chat.id);
-   await db.from("replies").update({status:"sent",sent_text:"[Aperçu] "+caption,
-    sent_at:now,error:null}).eq("id",reply.id);
-   await next("preview_sent","Aperçu envoyé");
-   return {done:true,noLinks:true,outcome:"sent"};
-  }catch(e){
-   // No automatic retry: an uncertain Telegram response could duplicate a photo.
-   console.error("Preview send failed",e);
-   await db.from("replies").update({status:"failed",error:"Envoi non confirmé; vérifier Telegram"}).eq("id",reply.id);
-   return {done:true,noLinks:true,outcome:"failed"};
-  }
- }
- if(stage==="preview_sent" || stage==="awaiting_age"){
-  // An explicit question about the offer gets a factual answer; otherwise,
-  // wait for several actual back-and-forth replies plus sustained interest.
-  const explicitRequest=autoDirectOffer.test(msg);
-  if(!explicitRequest){
-   const {data:previewAction,error:previewError}=await db.from("preview_campaign_actions")
-    .select("sent_at").eq("user_id",a.user_id).eq("chat_id",chat.id)
-    .eq("action","preview").eq("state","sent").order("sent_at",{ascending:false}).limit(1).maybeSingle();
-   if(previewError || !previewAction?.sent_at)return {done:false,noLinks:true};
-   const {data:postPreview,error:postError}=await db.from("messages")
-    .select("role,text,created_at").eq("user_id",a.user_id).eq("chat_id",chat.id)
-    .gt("created_at",previewAction.sent_at).order("created_at",{ascending:false}).limit(100);
-   if(postError)return {done:false,noLinks:true};
-   const contactMessages=(postPreview??[]).filter((m:any)=>m.role==="contact");
-   const assistantMessages=(postPreview??[]).filter((m:any)=>m.role==="ai");
-   // At least 12 messages after the preview, with active participation by both parties.
-   // A recent request for more content is needed; flattery alone is not a sales signal.
-   const totalExchanges=contactMessages.length+assistantMessages.length;
-   const meaningfulInterest=contactMessages.slice(0,4).some((m:any)=>autoMorePreview.test(String(m.text||"")));
-   if(totalExchanges<12 || assistantMessages.length<5 || contactMessages.length<5 || !meaningfulInterest)
-    return {done:false,noLinks:true};
-  }
-  // Do not offer adult content when a contact has indicated being underage.
-  const {data:recentTexts,error:historyError}=await db.from("messages").select("text")
-   .eq("user_id",a.user_id).eq("chat_id",chat.id).eq("role","contact")
-   .order("created_at",{ascending:false}).limit(40);
-  if(historyError)return {done:false,noLinks:true};
-  if((recentTexts??[]).some((m:any)=>autoUnderage.test(String(m.text||"")))){
-   await next("declined","Contact ayant déclaré être mineur");
-   return {done:false,noLinks:true};
-  }
-  const {data:l}=await db.from("links").select("id,url,price_label").eq("id",setup.active_link_id)
-   .eq("user_id",a.user_id).eq("active",true).maybeSingle();
-  if(!l)return {done:false,noLinks:true};
-  let u:URL;try{u=new URL(l.url)}catch{return {done:false,noLinks:true}};
-  if(u.protocol!=="https:" || !(u.hostname==="dropp.fans"||u.hostname.endsWith(".dropp.fans")))
-   return {done:false,noLinks:true};
-  const {error:duplicate}=await db.from("preview_campaign_actions")
-   .insert({user_id:a.user_id,chat_id:chat.id,action:"offer",state:"reserved",link_id:l.id});
-  if(duplicate){
-   await db.from("replies").update({status:"skipped",error:"Offre déjà réservée ou envoyée"}).eq("id",reply.id);
-   return {done:true,noLinks:true,outcome:"skipped"};
-  }
-  const message=String(setup.offer_intro||"Voici les détails :").slice(0,300)+"\n\n"+l.url+
-   (l.price_label?"\nPrix affiché : "+l.price_label:"")+
-   "\nVérification d'âge et paiement sur Dropp.fans, sans obligation d'achat.";
-  try{
-   await sendBusiness(a,chat,message,reply.id);
-   await db.from("preview_campaign_actions").update({state:"sent",sent_at:new Date().toISOString()})
-    .eq("user_id",a.user_id).eq("chat_id",chat.id).eq("action","offer").eq("state","reserved");
-   await next("offer_sent","Lien envoyé après intérêt explicite; vérification d'âge par Dropp.fans");
-   return {done:true,noLinks:true,outcome:"sent"};
-  }catch(e){
-   console.error("Offer send failed",e);
-   await db.from("replies").update({status:"failed",error:"Offre non confirmée; vérifier Telegram"}).eq("id",reply.id);
-   return {done:true,noLinks:true,outcome:"failed"};
-  }
- }
- return {done:false,noLinks:true};
-}
 // ---------- V4 : instrumentation, offres sur demande explicite, contrôle qualité ----------
 async function track(user_id: string, chat_id: number | null, kind: string, extra: Record<string, unknown> = {}) {
   const { error } = await db.from("funnel_events").insert({ user_id, chat_id, kind, ...extra });
@@ -669,130 +461,257 @@ export async function processReply(reply: any): Promise<string> {
   }
   if (["payment_problem", "purchase_claimed", "complaint"].includes(intent.intent)) {
     await track(a.user_id, chat.id, intent.intent, { intent: intent.intent, confidence: intent.confidence });
-    await notifyOwner(a, `⚠️ ${chat.title ?? "Un contact"} : ${intent.intent === "payment_problem" ? "problème de paiement signalé" : intent.intent === "purchase_claimed" ? "dit avoir payé (à vérifier sur Dropp.fans, rien n'est débloqué automatiquement)" : "réclamation"}.\n\n« ${batch.text.slice(0, 300)} »`);
+    if (intent.intent === "complaint") await notifyOwner(a, `⚠️ ${chat.title ?? "Un contact"} : réclamation.\n\n« ${batch.text.slice(0, 300)} »`);
   }
 
-  let text: string | null;
-  let offer: OfferPlan | null = null;
+  // ---------- Moteur V4 : décision typée, exécution prouvée ----------
+  const state = await loadTurnState(a, chat, mode as "auto" | "validation");
+  const debounce = Number(a.settings?.debounce_seconds ?? 4);
+  const deps = buildDeps(a, chat, mode, reply.id);
+  let result;
   try {
-    offer = await planOffer(a, chat, mode, intent);
-  } catch (e) { console.error("planOffer", (e as Error).message); offer = null; }
-
-  if (offer) {
-    text = offer.text;
-  } else try {
-    const auto = mode==="auto" ? await previewAutoStep(a,chat,reply) : {done:false,noLinks:false,outcome:undefined};
-    if(auto.done)return auto.outcome||"sent";
-    text = await generateReply(a, chat, auto.noLinks);
-    // Hard-stop manipulative payment demands and fabricated offline meetings.
-    const recent=await db.from("messages").select("text").eq("chat_id",chat.id)
-      .eq("role","contact").order("created_at",{ascending:false}).limit(1).maybeSingle();
-    const recentText=String(recent.data?.text||"");
-    if(text && !autoAIQuestion.test(recentText) && autoUnsolicitedAIClaim.test(text))
-      text=/\b(?:voir|rencontr|venir|o[uù])\b/i.test(recentText)
-        ? "Je ne fais pas de rencontres en personne, mais on peut continuer à discuter ici 😊"
-        : "J'aime bien discuter avec toi ici 😊 Et toi, raconte-moi un peu ta journée.";
-    if(text && autoPaymentPressure.test(text))
-      text="J'aime bien discuter avec toi 😊 Pas de pression, on peut prendre notre temps.";
-    if(text && autoMeetingPromise.test(text))
-      text=/\b(?:voir|rencontr|venir|o[uù])\b/i.test(recentText)
-        ? "Pour se retrouver, c'est plutôt ici en ligne 😊 J'aime bien nos échanges."
-        : "On peut continuer à discuter tranquillement ici 😊";
-    // Hard-stop fabricated media/actions even when the model ignores its instructions.
-    if(text && autoFakeMediaPlaceholder.test(text))
-      text="Je t'ai déjà envoyé mon petit aperçu 😊 J'aime bien discuter avec toi, mais je n'ai pas d'autre photo à envoyer ici 😉";
-    else if(auto.noLinks && text && (autoPreLinkClaims.test(text) || autoFakeMediaPromise.test(text)))
-      text="Mdr tu es curieux toi 😄 J'espère que mon petit aperçu t'a plu 💕";
-    if (text) {
-      const { data: recentAi } = await db.from("messages").select("text").eq("chat_id", chat.id).eq("role", "ai")
-        .order("created_at", { ascending: false }).limit(8);
-      const q = qualityFix(text, (recentAi ?? []).map((m: any) => String(m.text || "")), { maxEmojis: a.settings?.quality_max_emojis ?? 1 });
-      if (q.issues.length) await track(a.user_id, chat.id, "quality_fix", { detail: { issues: q.issues } });
-      text = q.text;
-    }
+    result = await runTurn(deps, state);
   } catch (e) {
-    const cause = String((e as Error).message ?? e);
-    const retries = Number(reply.retry_count ?? 0);
-    const failure = classifyAiError(cause);
-    await track(a.user_id, chat.id, "ai_failure", { detail: { category: failure, message: cause.slice(0, 160) } });
-    if (OUTAGE_FAILURES.includes(failure)) {
-      const { data: recentAlert } = await db.from("funnel_events").select("id").eq("user_id", a.user_id).eq("kind", "ai_outage_alert")
-        .gte("created_at", new Date(Date.now() - 3 * 3600_000).toISOString()).limit(1).maybeSingle();
-      if (!recentAlert) {
-        const sent = await notifyOwner(a, `🚨 Relais IA : les réponses automatiques échouent (${failure === "no_credit" ? "crédit du fournisseur IA épuisé" : "clé API refusée"}).\nTes contacts ne reçoivent plus de réponse. Recharge le crédit ou change de fournisseur dans l'administration.`);
-        await track(a.user_id, null, "ai_outage_alert", { detail: { category: failure, delivered: sent } });
-      }
+    console.error("runTurn", (e as Error).message);
+    await finish("failed", String((e as Error).message ?? e).slice(0, 300));
+    return "failed";
+  }
+
+  if (result.outcome === "failed" && result.providerError) {
+    return await handleProviderFailure(a, chat, reply, result.providerError, finish);
+  }
+  switch (result.outcome) {
+    case "skipped": case "nothing":
+      await finish("skipped", result.reason ?? "Aucune réponse nécessaire");
+      return result.outcome;
+    case "requeue": {
+      // Réponse devenue obsolète : nouvelle génération avec tous les messages, après l'anti-rebond.
+      await db.from("replies").update({ status: "scheduled", due_at: new Date(Date.now() + debounce * 1000).toISOString(), claimed_at: null, error: "Nouveaux messages reçus pendant la génération : réponse recalculée" })
+        .eq("id", reply.id).eq("status", "generating");
+      return "requeue";
     }
-    if (/^NoTrack 403\b/i.test(cause) && /sexual content involving minors/i.test(cause)) {
-      // Do not retry or work around the content refusal.
-      // At most one neutral, non-sexual answer; further refusals are skipped.
-      const neutral = "Je préfère qu'on parle d'autre chose pour le moment 🙂 Comment tu vas ?";
-      const { data: already } = await db.from("messages").select("id")
-        .eq("chat_id",chat.id).eq("role","ai").eq("text",neutral)
-        .gte("created_at",new Date(Date.now()-24*3600_000).toISOString()).limit(1).maybeSingle();
-      if(already) {
-        await finish("skipped","NoTrack a refusé le contenu; pas de relance répétitive.");
-        return "skipped";
-      }
-      text = neutral;
-    } else {
-      // Only transient concurrency 429 gets a bounded, delayed retry.
-      if (/^NoTrack 429\b/i.test(cause) && /concurrent requests/i.test(cause) && retries < 2) {
-        const due = new Date(Date.now() + 90_000 * (retries + 1));
-        const { error: retryError } = await db.from("replies").update({
-          status: "scheduled", due_at: due.toISOString(), claimed_at: null,
-          retry_count: retries + 1,
-          error: "NoTrack occupé : nouvelle tentative automatique prévue."
-        }).eq("id", reply.id).eq("status", "generating");
-        if (!retryError) return "retry-scheduled";
-      }
-      await finish("failed", /^NoTrack 429\b/i.test(cause)
-        ? "NoTrack : trop de requêtes simultanées. Réessaie un peu plus tard."
-        : cause);
+    case "unconfirmed":
+      await finish("failed", "Envoi Telegram non confirmé : vérifier la conversation (aucun nouvel essai pour éviter un doublon)");
       return "failed";
+    case "failed":
+      await finish("failed", `Envoi Telegram échoué : ${String(result.reason ?? "").slice(0, 200)}`);
+      return "failed";
+    case "draft": {
+      const text = result.text!;
+      await db.from("replies").update({ status: "draft", draft_text: text, error: null }).eq("id", reply.id);
+      await db.from("events").insert({ user_id: a.user_id, chat_id: chat.id, kind: "draft" });
+      if (a.connection?.user_chat_id) {
+        try {
+          await tg("sendMessage", {
+            chat_id: a.connection.user_chat_id,
+            text: `✍️ Brouillon pour ${chat.title ?? "un contact"} :\n\n${text}`.slice(0, 4000),
+            reply_markup: { inline_keyboard: [[
+              { text: "✅ Envoyer", callback_data: `d:${reply.id}:s` },
+              { text: "🗑 Ignorer", callback_data: `d:${reply.id}:x` },
+            ]] },
+          });
+        } catch (_) { /* notification facultative */ }
+      }
+      return "draft";
     }
   }
-  if (!text) { await finish("skipped", "Aucune réponse nécessaire"); return "nothing"; }
 
-  if (a.settings?.ai_notice_enabled && !chat.notice_sent && a.settings?.ai_notice_text) {
-    text = `${text}\n\n${a.settings.ai_notice_text}`;
+  // Envoyé (texte ou média prouvé par un message_id Telegram).
+  const now = new Date().toISOString();
+  await db.from("replies").update({ status: "sent", sent_text: result.text ?? "[média]", sent_at: now, error: null }).eq("id", reply.id);
+  if (result.plan.wantsOffer && result.plan.actions.some((x) => x.type === "PRESENT_OFFER") && result.text && /\/functions\/v1\/go\?c=|dropp\.fans/.test(result.text)) {
+    await track(a.user_id, chat.id, "offer_presented", { intent: result.plan.analysis.intent.intent, confidence: result.plan.analysis.intent.confidence });
+    await db.from("preview_automation_state").upsert({ chat_id: chat.id, user_id: a.user_id, stage: "offer_sent", last_reason: "Offre V4 sur demande explicite", updated_at: now }, { onConflict: "chat_id" });
   }
-
-  if (mode === "validation") {
-    await db.from("replies").update({ status: "draft", draft_text: text, error: null }).eq("id", reply.id);
-    await db.from("events").insert({ user_id: a.user_id, chat_id: chat.id, kind: "draft" });
-    if (a.connection?.user_chat_id) {
-      try {
-        await tg("sendMessage", {
-          chat_id: a.connection.user_chat_id,
-          text: `✍️ Brouillon pour ${chat.title ?? "un contact"} :\n\n${text}`.slice(0, 4000),
-          reply_markup: { inline_keyboard: [[
-            { text: "✅ Envoyer", callback_data: `d:${reply.id}:s` },
-            { text: "🗑 Ignorer", callback_data: `d:${reply.id}:x` },
-          ]] },
-        });
-      } catch (_) { /* notification facultative */ }
-    }
-    return "draft";
+  // Un message arrivé juste pendant l'envoi ne doit jamais rester sans réponse.
+  const lastAt = state.batch[state.batch.length - 1]?.at;
+  if (lastAt && await deps.newContactMessagesSince(lastAt)) {
+    await db.rpc("schedule_reply", { p_user: a.user_id, p_chat: chat.id, p_due: new Date(Date.now() + debounce * 1000).toISOString() });
   }
+  return "sent";
+}
 
+// ---------- Moteur V4 : chargement de l'état d'un tour ----------
+async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation"): Promise<TurnState> {
+  const since30 = new Date(Date.now() - 30 * 864e5).toISOString();
+  const [{ data: hist }, { data: lastOut }, { data: setup }, { data: items }, { data: acts }, { data: legacyPreview }, { data: stage }, { data: declinedEv }, { data: pays }, { data: manual }] = await Promise.all([
+    db.from("messages").select("role,text,created_at").eq("chat_id", chat.id).gte("created_at", since30).order("created_at", { ascending: false }).limit(40),
+    db.from("messages").select("created_at").eq("chat_id", chat.id).in("role", ["ai", "owner"]).order("created_at", { ascending: false }).limit(1).maybeSingle(),
+    db.from("preview_campaign_settings").select("enabled,auto_enabled,preview_image_path").eq("user_id", a.user_id).maybeSingle(),
+    db.from("media_items").select("storage_path,kind,tier,caption,link_id,position").eq("user_id", a.user_id).eq("active", true).order("position").order("id"),
+    db.from("conversation_actions").select("action,status,media_ref,created_at").eq("chat_id", chat.id).in("action", ["SEND_FREE_PHOTO", "SEND_FREE_VIDEO", "SEND_PAID_MEDIA"]).in("status", ["reserved", "executed", "unconfirmed"]),
+    db.from("preview_campaign_actions").select("sent_at").eq("chat_id", chat.id).eq("action", "preview").eq("state", "sent").limit(1).maybeSingle(),
+    db.from("preview_automation_state").select("stage").eq("chat_id", chat.id).maybeSingle(),
+    db.from("funnel_events").select("id").eq("chat_id", chat.id).eq("kind", "declined").gte("created_at", since30).limit(1).maybeSingle(),
+    db.from("payments").select("id,link_id,confirmed_at").eq("chat_id", chat.id).eq("status", "confirmed").gte("confirmed_at", since30),
+    db.from("crm_manual_sales").select("id,created_at").eq("chat_id", chat.id).gte("created_at", since30),
+  ]);
+  const recent: Msg[] = (hist ?? []).reverse().map((m: any) => ({ role: m.role, text: String(m.text ?? ""), at: m.created_at }));
+  const batch = recent.filter((m) => m.role === "contact" && (!lastOut || m.at! > lastOut.created_at));
+  const deliveries: Delivery[] = (acts ?? []).map((x: any) => ({ media_ref: x.media_ref, action: x.action, status: x.status === "executed" ? "sent" : x.status, at: x.created_at }));
+  // L'aperçu envoyé par l'ancien parcours compte comme déjà envoyé : il ne sera pas renvoyé.
+  if (legacyPreview?.sent_at && setup?.preview_image_path) deliveries.push({ media_ref: setup.preview_image_path, action: "SEND_FREE_PHOTO", status: "sent", at: legacyPreview.sent_at });
+  const catalog: MediaItem[] = (items ?? []).map((i: any) => ({ ref: i.storage_path, kind: i.kind, tier: i.tier, caption: i.caption, link_id: i.link_id }));
+  return {
+    mode, batch, recent,
+    freeMediaEnabled: !!(setup?.enabled && setup?.auto_enabled),
+    catalog, deliveries,
+    freeMax: Number(a.settings?.free_media_max ?? 2),
+    declined: stage?.stage === "declined" || !!declinedEv,
+    underageHistory: recent.some((m) => m.role === "contact" && autoUnderage.test(m.text)),
+    confirmedPayments: [
+      ...(pays ?? []).map((p: any) => ({ id: `pay_${p.id}`, link_id: p.link_id ?? null, at: p.confirmed_at })),
+      ...(manual ?? []).map((p: any) => ({ id: `crm_${p.id}`, link_id: null, at: p.created_at })),
+    ],
+    handoffOpen: !!chat.handoff_open,
+    maxEmojis: Number(a.settings?.quality_max_emojis ?? 1),
+  };
+}
+
+// ---------- Moteur V4 : dépendances réelles (Telegram, base, IA) ----------
+async function tgStrict(method: string, body: Record<string, unknown>) {
+  const t = await cfg("telegram_bot_token");
+  if (!t) throw new TelegramSendError("Token Telegram non configuré", true);
+  let r: Response;
   try {
-    // Re-check after AI generation: the owner could have replied during an API call.
-    if (await wasTakenOver()) {
-      await finish("cancelled", "Le propriétaire a repris la conversation pendant la génération.");
-      return "cancelled";
-    }
-    const {data: currentReply} = await db.from("replies").select("status").eq("id",reply.id).maybeSingle();
-    if(currentReply?.status !== "generating") return "not-generating";
-    await sendBusiness(a, chat, text, reply.id);
-    if (offer) {
-      const now = new Date().toISOString();
-      await track(a.user_id, chat.id, "offer_presented", { intent: offer.intent.intent, confidence: offer.intent.confidence, link_id: offer.linkIds[0] ?? null, detail: { link_ids: offer.linkIds } });
-      // Garde le parcours d'aperçu existant cohérent (pas de seconde offre automatique).
-      await db.from("preview_automation_state").upsert({ chat_id: chat.id, user_id: a.user_id, stage: "offer_sent", last_reason: "Offre V4 sur demande explicite", updated_at: now }, { onConflict: "chat_id" });
-    }
-    return "sent";
+    r = await fetch(`https://api.telegram.org/bot${t}/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(30_000) });
   } catch (e) {
-    await finish("failed", String((e as Error).message ?? e)); return "failed";
+    // Pas de réponse : Telegram a peut-être reçu la demande. Résultat incertain.
+    throw new TelegramSendError(`Telegram ${method} : pas de réponse (${(e as Error).message})`, false);
   }
+  const j = await r.json().catch(() => null);
+  if (!j) throw new TelegramSendError(`Telegram ${method} : réponse illisible (${r.status})`, r.status >= 400 && r.status < 500);
+  if (!j.ok) throw new TelegramSendError(`Telegram ${method} : ${j.description ?? r.status}`, true);
+  return j.result;
+}
+
+const PAYMENT_PRESSURE_OUT = autoPaymentPressure;
+function stripPressure(text: string | null, lastContact: string): string | null {
+  if (!text) return text;
+  const parts = text.split(/(?<=[.!?…])\s+|\n+/).filter((s) => !PAYMENT_PRESSURE_OUT.test(s) && (autoAIQuestion.test(lastContact) || !autoUnsolicitedAIClaim.test(s)));
+  return parts.join(" ").trim() || null;
+}
+
+function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
+  const base = { user_id: a.user_id, chat_id: chat.id, reply_id: replyId };
+  let noticeDone = !!chat.notice_sent;
+  const withNotice = (text: string) => {
+    if (!noticeDone && a.settings?.ai_notice_enabled && a.settings?.ai_notice_text) { noticeDone = true; return `${text}\n\n${a.settings.ai_notice_text}`; }
+    return text;
+  };
+  const recordOut = async (tgId: number, text: string, preview: string) => {
+    const now = new Date().toISOString();
+    await db.from("messages").insert({ user_id: a.user_id, chat_id: chat.id, tg_message_id: tgId, role: "ai", text });
+    await db.from("chats").update({ last_message_at: now, last_message_preview: preview.slice(0, 120), unread: 0, notice_sent: true }).eq("id", chat.id);
+    await db.from("events").insert({ user_id: a.user_id, chat_id: chat.id, kind: "ai_sent" });
+  };
+  return {
+    replyId,
+    async llm(guidance) {
+      const primaryName = (await cfg("ai_provider")) || "anthropic";
+      const backupName = (await cfg("ai_fallback_provider")) || "";
+      const dailyMax = Number((await cfg("ai_fallback_daily_max")) || 100);
+      const { data: lastContact } = await db.from("messages").select("text").eq("chat_id", chat.id).eq("role", "contact").order("created_at", { ascending: false }).limit(1).maybeSingle();
+      const call = (p: string) => () => generateReply(a, chat, true, { provider: p, guidance });
+      const r = await generateWithFallback(
+        { name: primaryName, call: call(primaryName) },
+        backupName && ["anthropic", "openai", "notrack"].includes(backupName) ? { name: backupName, call: call(backupName) } : null,
+        {
+          backupAllowed: async () => {
+            const { count } = await db.from("ai_usage").select("id", { count: "exact", head: true }).eq("provider", backupName)
+              .gte("created_at", new Date(Date.now() - 864e5).toISOString());
+            return (count ?? 0) < dailyMax;
+          },
+          onFailure: (p, category, message) => track(a.user_id, chat.id, "ai_failure", { detail: { provider: p, category, message: message.slice(0, 160) } }),
+        },
+      );
+      if (r.usedFallback) await track(a.user_id, chat.id, "ai_fallback_used", { detail: { provider: r.provider } });
+      return stripPressure(r.text, String(lastContact?.text ?? ""));
+    },
+    async offer(intent) {
+      const o = await planOffer(a, chat, mode, intent).catch((e) => { console.error("planOffer", (e as Error).message); return null; });
+      return o ? { text: o.text, linkIds: o.linkIds } : null;
+    },
+    async sendText(text) {
+      if (!a.connection) throw new TelegramSendError("Pas de connexion Business", true);
+      const out = withNotice(text);
+      const res = await tgStrict("sendMessage", { business_connection_id: a.connection.id, chat_id: chat.tg_chat_id, text: out.slice(0, 4000) });
+      await recordOut(res.message_id, out, out);
+      const { data: links } = await db.from("links").select("url").eq("user_id", a.user_id);
+      if ((links ?? []).some((l: any) => out.includes(l.url)) || /\/functions\/v1\/go\?c=/.test(out)) await db.from("events").insert({ user_id: a.user_id, chat_id: chat.id, kind: "link_sent" });
+      return { message_id: res.message_id };
+    },
+    async sendMedia(kind, item, caption) {
+      if (!a.connection) throw new TelegramSendError("Pas de connexion Business", true);
+      const { data: signed, error } = await db.storage.from("relais-preview-media").createSignedUrl(item.ref, 120);
+      if (error || !signed?.signedUrl) throw new TelegramSendError("Photo indisponible dans le stockage", true);
+      const cap = caption ? withNotice(caption).slice(0, 1024) : undefined;
+      const res = await tgStrict(kind === "photo" ? "sendPhoto" : "sendVideo", {
+        business_connection_id: a.connection.id, chat_id: chat.tg_chat_id, [kind]: signed.signedUrl, ...(cap ? { caption: cap } : {}),
+      });
+      const label = item.tier === "paid" ? "[Média payant envoyé]" : kind === "photo" ? "[Photo envoyée]" : "[Vidéo envoyée]";
+      await recordOut(res.message_id, `${label} ${cap ?? ""}`.trim(), kind === "photo" ? "[Photo]" : "[Vidéo]");
+      await track(a.user_id, chat.id, "media_sent", { detail: { media_ref: item.ref, tier: item.tier, telegram_message_id: res.message_id } });
+      return { message_id: res.message_id };
+    },
+    async reserve(operationId) {
+      const action = operationId.split(":")[1];
+      const { error } = await db.from("conversation_actions").insert({ ...base, operation_id: operationId, action, status: "reserved" });
+      if (error && error.code !== "23505") throw new Error("Réservation d'action impossible : " + error.message);
+      return !error;
+    },
+    async log(e: ActionLog) {
+      const row = { ...base, operation_id: e.operation_id, action: e.action, status: e.status, context: e.context, intent: e.intent,
+        media_ref: e.media_ref ?? null, telegram_message_id: e.telegram_message_id ?? null, error: e.error?.slice(0, 500) ?? null, detail: e.detail ?? {}, updated_at: new Date().toISOString() };
+      const { error } = e.operation_id
+        ? await db.from("conversation_actions").upsert(row, { onConflict: "operation_id" })
+        : await db.from("conversation_actions").insert(row);
+      if (error) console.error("conversation_actions", error.message); // le journal ne bloque jamais l'envoi
+    },
+    async newContactMessagesSince(iso) {
+      if (!iso) return 0;
+      const { count } = await db.from("messages").select("id", { count: "exact", head: true }).eq("chat_id", chat.id).eq("role", "contact").gt("created_at", iso);
+      return count ?? 0;
+    },
+    async handoff(reason) {
+      await db.from("chats").update({ handoff_open: true, handoff_reason: reason.slice(0, 300), handoff_at: new Date().toISOString() }).eq("id", chat.id);
+      await track(a.user_id, chat.id, "handoff", { detail: { reason } });
+      await notifyOwner(a, `🙋 Intervention humaine nécessaire — ${chat.title ?? "un contact"}\n${reason}\n\nL'IA ne répond plus à cette discussion tant que tu ne l'as pas réactivée dans Conversations.`);
+    },
+    async markDeclined(reason) {
+      await db.from("preview_automation_state").upsert({ chat_id: chat.id, user_id: a.user_id, stage: "declined", last_reason: reason, updated_at: new Date().toISOString() }, { onConflict: "chat_id" });
+    },
+    async track(kind, detail) { await track(a.user_id, chat.id, kind, { detail }); },
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  };
+}
+
+// Panne du fournisseur IA : alerte (au plus une fois par 3 h), nouvelle tentative différée, aucun message perdu.
+async function handleProviderFailure(a: Account, chat: any, reply: any, err: ProviderUnavailable, finish: (s: string, e?: string) => any): Promise<string> {
+  const retries = Number(reply.retry_count ?? 0);
+  if (OUTAGE_FAILURES.includes(err.category)) {
+    const { data: recentAlert } = await db.from("funnel_events").select("id").eq("user_id", a.user_id).eq("kind", "ai_outage_alert")
+      .gte("created_at", new Date(Date.now() - 3 * 3600_000).toISOString()).limit(1).maybeSingle();
+    if (!recentAlert) {
+      const sent = await notifyOwner(a, `🚨 Relais IA : les réponses automatiques échouent (${err.category === "no_credit" ? "crédit du fournisseur IA épuisé" : "clé API refusée"}).\nLes messages de tes contacts sont conservés et seront traités dès que le fournisseur répondra. Recharge le crédit ou configure un fournisseur de secours.`);
+      await track(a.user_id, null, "ai_outage_alert", { detail: { category: err.category, delivered: sent } });
+    }
+  }
+  if (err.category === "content_refused") {
+    // Pas de contournement d'un refus de contenu : un humain reprend la main.
+    await db.from("chats").update({ handoff_open: true, handoff_reason: "Contenu refusé par le fournisseur IA", handoff_at: new Date().toISOString() }).eq("id", chat.id);
+    await finish("skipped", "Contenu refusé par le fournisseur IA : intervention humaine nécessaire");
+    return "skipped";
+  }
+  const backoffMin = err.category === "rate_limited" ? [1.5, 3, 6] : [5, 15, 30];
+  if (retries < backoffMin.length) {
+    const due = new Date(Date.now() + backoffMin[retries] * 60_000);
+    const { error } = await db.from("replies").update({
+      status: "scheduled", due_at: due.toISOString(), claimed_at: null, retry_count: retries + 1,
+      error: `IA indisponible (${err.category}) : nouvelle tentative prévue, messages conservés.`,
+    }).eq("id", reply.id).eq("status", "generating");
+    if (!error) return "retry-scheduled";
+  }
+  await finish("failed", `IA indisponible (${err.category}) après ${retries} nouvelles tentatives : ${err.detail.slice(0, 200)}`);
+  return "failed";
 }

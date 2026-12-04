@@ -358,3 +358,12 @@ th { font-weight: 600; color: var(--ink-2); font-size: 13px; border-top: 0; }
 .diag-warn{border-color:#d6a045;background:rgba(214,160,69,.08)}
 @media (max-width:560px){.funnel-row{grid-template-columns:1fr auto}.funnel-bar{grid-column:1/-1;order:3}}
 .diag-info{border-color:#6b8bd6;background:rgba(107,139,214,.08)}
+
+/* V4 — lignes techniques (actions) distinctes des messages du contact */
+.thread .sysline { align-self: center; max-width: 92%; font-size: 12.5px; padding: 5px 10px; border-radius: 8px; border: 1px dashed var(--line); background: #fff; color: var(--ink-2, #333); }
+.thread .sysline.sys-ok { border-color: #8fc9a3; background: #eef8f1; }
+.thread .sysline.sys-warn { border-color: #e7c07a; background: #fdf6e7; }
+.thread .sysline.sys-err { border-color: #e39b9b; background: #fbeeee; }
+.thread .sysline.sys-info { border-color: #a9bfdc; background: #f1f5fb; }
+.thread .sysline .meta { opacity: .7; }
+.v4-summary { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 10px 12px; margin: 10px 0 0; background: var(--mist); border-radius: var(--radius); }

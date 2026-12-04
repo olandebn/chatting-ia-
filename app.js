@@ -580,6 +580,49 @@ async function viewConvos(main) {
   if (sel) showChat(sel);
 }
 
+// ---------- V4 : actions techniques dans la conversation ----------
+const V4_CONTEXTS = { normal: "conversation", flirt: "flirt", media_request: "demande de média", commercial_interest: "intérêt commercial",
+  refusal: "refus", payment: "paiement", after_sale: "après-vente", distress: "situation sensible", end: "fin de conversation" };
+function sysLabel(a) {
+  const media = a.action === "SEND_FREE_PHOTO" ? "Photo" : a.action === "SEND_FREE_VIDEO" ? "Vidéo" : a.action === "SEND_PAID_MEDIA" ? "Média payant" : null;
+  if (media && a.status === "executed") return ["ok", `${media} envoyée`];
+  if (media && a.status === "failed") return ["err", /indisponible/i.test(a.error || "") ? "Photo indisponible" : "Envoi Telegram échoué"];
+  if (media && a.status === "unconfirmed") return ["err", "Envoi Telegram non confirmé : vérifier la conversation"];
+  if (media && a.status === "reserved") return ["warn", `${media} en cours d'envoi`];
+  if (a.status === "proposed") return ["info", `Action proposée (brouillon) : ${a.action}`];
+  if (a.status === "refused") return ["warn", "Action refusée"];
+  if (a.action === "HANDOFF_TO_HUMAN") return ["err", "Intervention humaine nécessaire"];
+  if (a.action === "CHECK_PAYMENT_STATUS") return a.detail?.confirmed ? ["ok", "Paiement confirmé"] : ["warn", "Paiement non confirmé"];
+  if (a.action === "PRESENT_OFFER") return a.status === "executed" ? ["ok", "Offre envoyée"] : ["info", "Offre non présentée"];
+  if (a.action === "CREATE_PAYMENT_LINK") return ["info", "Lien de paiement suivi créé"];
+  return null; // les réponses texte envoyées sont déjà visibles comme messages
+}
+function threadItems(msgs, actions) {
+  const items = [...msgs.map((m) => ({ ...m, t: m.created_at })), ...actions.filter((a) => sysLabel(a)).map((a) => ({ ...a, sys: true, t: a.created_at }))];
+  return items.sort((x, y) => String(x.t).localeCompare(String(y.t)));
+}
+function sysLineHtml(a) {
+  const [tone, label] = sysLabel(a);
+  const bits = [a.context ? `contexte : ${V4_CONTEXTS[a.context] || a.context}` : "", a.intent ? `intention : ${a.intent}` : "",
+    a.media_ref ? `média : ${String(a.media_ref).split("/").pop()}` : "", a.telegram_message_id ? `Telegram n° ${a.telegram_message_id}` : "",
+    a.detail?.reason ? String(a.detail.reason) : "", a.error && a.status !== "executed" ? String(a.error) : ""].filter(Boolean);
+  return `<div class="sysline sys-${tone}" role="note"><strong>${esc(label)}</strong>${bits.length ? ` · ${esc(bits.join(" · "))}` : ""}<span class="meta"> · ${fmtDate(a.created_at)}</span></div>`;
+}
+function actionSummaryHtml(actions) {
+  if (!actions.length) return "";
+  const last = actions[0];
+  const media = actions.filter((a) => /^SEND_(FREE|PAID)/.test(a.action));
+  const sent = media.filter((a) => a.status === "executed").length;
+  const errs = actions.filter((a) => ["failed", "unconfirmed"].includes(a.status)).length;
+  const pay = actions.find((a) => a.action === "CHECK_PAYMENT_STATUS");
+  return `<div class="v4-summary small"><span>Contexte : <strong>${esc(V4_CONTEXTS[last.context] || last.context || "—")}</strong></span>
+    <span>Intention : <strong>${esc(last.intent || "—")}</strong></span>
+    <span>Dernière action : <strong>${esc(last.action)}</strong> (${esc(last.status)})</span>
+    <span>Médias envoyés : <strong>${sent}</strong></span>
+    <span>Paiement : <strong>${pay ? (pay.detail?.confirmed ? "confirmé" : "non confirmé") : "—"}</strong></span>
+    <span>Erreurs : <strong>${errs}</strong></span></div>`;
+}
+
 async function showChat(c) {
   const d = $("#detail"), s = state.settings;
   d.innerHTML = `<div class="empty">Chargement…</div>`;
@@ -588,6 +631,9 @@ async function showChat(c) {
     q(sb.from("replies").select("id, status, due_at, error").eq("chat_id", c.id).order("created_at", { ascending: false }).limit(1)),
     q(sb.from("contact_memory").select("summary").eq("chat_id",c.id).limit(1)),
   ]);
+  // V4 : journal technique des actions (séparé des messages du contact). Absent tant que la migration n'est pas appliquée.
+  const actions = await q(sb.from("conversation_actions").select("action,status,context,intent,media_ref,telegram_message_id,error,detail,created_at")
+    .eq("chat_id", c.id).order("created_at", { ascending: false }).limit(80)).catch(() => []);
   const last = open[0];
   const paused = c.paused_until && new Date(c.paused_until) > new Date();
   d.innerHTML = `<div class="panel-head"><div><h2>${esc(c.title)}</h2><p>${c.username ? "@" + esc(c.username) + " · " : ""}${esc(chatStatus(c, s))}</p></div>
@@ -609,7 +655,10 @@ async function showChat(c) {
     <section class="panel" style="padding:12px"><div class="row" style="justify-content:space-between;align-items:center">
       <strong>Mémoire du contact</strong><button class="btn-sm" id="v2-clear-memory">Effacer le résumé</button></div>
       <p class="small muted">${esc(memory?.[0]?.summary || "Aucune information mémorisée")}</p></section>
-    <div class="thread" id="thread">${msgs.length ? msgs.reverse().map((m) => `<div class="bubble ${m.role === "contact" ? "in" : m.role}">${esc(m.text)}
+    ${c.handoff_open ? `<div class="mode-banner" style="background:#fdecd2"><strong>Intervention humaine nécessaire</strong> : ${esc(c.handoff_reason || "")}. L'IA ne répond plus à cette discussion.
+      <button class="btn-sm" id="v4-handoff-close" style="margin-left:8px">Rendre la main à l'IA</button></div>` : ""}
+    ${actionSummaryHtml(actions)}
+    <div class="thread" id="thread">${msgs.length || actions.length ? threadItems(msgs, actions).map((m) => m.sys ? sysLineHtml(m) : `<div class="bubble ${m.role === "contact" ? "in" : m.role}">${esc(m.text)}
         <div class="meta">${m.role === "ai" ? "Assistant" : m.role === "owner" ? "Toi" : esc(c.title)} · ${fmtDate(m.created_at)}</div></div>`).join("")
       : `<p class="muted small" style="margin:auto">Mémoire vide pour cette discussion.</p>`}</div>
     <div class="row" style="justify-content:space-between"><p class="small muted" style="margin:0">Messages conservés 30 jours, propres à cette discussion.</p>
@@ -625,6 +674,7 @@ async function showChat(c) {
     try{await q(sb.from("contact_memory").delete().eq("chat_id",c.id));toast("Résumé effacé");showChat(c);}catch(e){fail(e);}
   });
   $("#pin").addEventListener("click", () => upd({ pinned: !c.pinned }, c.pinned ? "Discussion désépinglée" : "Discussion épinglée"));
+  $("#v4-handoff-close")?.addEventListener("click", () => { if (confirm("La situation a été traitée ? L'IA pourra de nouveau répondre à ce contact.")) upd({ handoff_open: false }, "L'IA peut de nouveau répondre"); });
   $("#mode-o").addEventListener("change", (e) => upd({ mode_override: e.target.value || null }, "Mode de la discussion enregistré"));
   $("#pause")?.addEventListener("click", () => upd({ paused_until: new Date(Date.now() + 3600e3).toISOString() }, "Discussion en pause pendant 1 h"));
   $("#resume")?.addEventListener("click", () => upd({ paused_until: null }, "L'assistant reprend cette discussion"));
@@ -1442,7 +1492,7 @@ async function viewPreviewSales(main){
             <input type="checkbox" id="pc-auto" ${settings.auto_enabled?'checked':''}>
             Activer le parcours automatique (photo puis lien)
           </label>
-          <p class="hint" style="margin:8px 0 0">En mode Automatique uniquement. Le contact demande une photo, confirme son envie de recevoir l'aperçu, puis pourra demander une offre si cela l’intéresse. Une photo par discussion, puis une offre au maximum à chaque palier après achat confirmé. Aucune relance après refus.</p>
+          <p class="hint" style="margin:8px 0 0">En mode Automatique uniquement. Quand un contact demande une photo, l'IA envoie directement une photo gratuite du catalogue ci-dessous (jamais deux fois la même). Après le nombre de médias gratuits choisi, une nouvelle demande peut recevoir l'offre exacte (prix et lien). Aucune relance après refus.</p>
           <p class="hint" style="margin:8px 0 0">L'IA continue de répondre avec NoTrack aux autres messages. Pour les offres adultes, Dropp.fans effectue séparément les contrôles d'accès et d'âge.</p>
         </div>
         <label for="pc-caption">Légende de la photo gratuite</label>
@@ -1476,6 +1526,22 @@ async function viewPreviewSales(main){
       <div id="pc-photo"></div>
     </section>
     <section class="panel" style="margin-top:16px">
+      <div class="panel-head"><div><h2>Médias que l'IA peut envoyer</h2><p>Envoi direct quand un contact demande une photo, sans jamais renvoyer la même. Chaque envoi est prouvé par Telegram.</p></div></div>
+      <p class="hint">Nécessite le parcours automatique activé ci-dessus. Photos gratuites : envoyées une fois chacune par contact, au plus « Médias gratuits avant offre ». Photos payantes : livrées uniquement après un paiement réellement confirmé (table payments ou vente saisie dans le CRM), jamais sur simple déclaration.</p>
+      <form id="mc-settings" class="row" style="gap:12px;align-items:end">
+        <div><label for="mc-free-max">Médias gratuits avant offre</label><input id="mc-free-max" type="number" min="0" max="10" value="${esc(String(state.settings?.free_media_max ?? 2))}"></div>
+        <div><label for="mc-debounce">Anti-rebond (secondes)</label><input id="mc-debounce" type="number" min="1" max="30" value="${esc(String(state.settings?.debounce_seconds ?? 4))}"></div>
+        <button class="btn-sm" type="submit">Enregistrer</button>
+      </form>
+      <form id="mc-upload" class="row" style="gap:12px;align-items:end;margin-top:12px">
+        <div class="grow"><label for="mc-file">Ajouter une photo (JPG, PNG ou WebP, 5 Mo max)</label><input type="file" id="mc-file" accept="image/jpeg,image/png,image/webp" required></div>
+        <div><label for="mc-tier">Type</label><select id="mc-tier"><option value="free">Gratuite</option><option value="paid">Payante (après paiement)</option></select></div>
+        <div class="grow"><label for="mc-caption">Légende (facultative)</label><input id="mc-caption" maxlength="300"></div>
+        <button class="btn-sm" type="submit">Ajouter</button>
+      </form>
+      <div id="mc-list" class="row" style="gap:12px;flex-wrap:wrap;margin-top:12px"><p class="muted small">Chargement…</p></div>
+    </section>
+    <section class="panel" style="margin-top:16px">
       <div class="panel-head"><div><h2>Envoyer à un contact</h2><p>Les boutons ci-dessous restent manuels. Le parcours automatique utilise les réglages au-dessus.</p></div></div>
       <div class="field">
         <label for="pc-chat">Conversation Telegram</label>
@@ -1494,6 +1560,45 @@ async function viewPreviewSales(main){
       photoContainer.innerHTML=`<img src="${esc(url)}" alt="Photo d'aperçu" style="max-width:240px;max-height:220px;object-fit:cover;border-radius:12px;margin-top:12px">`;
     }catch(e){photoContainer.textContent='Aperçu temporairement indisponible';}
   }
+  async function mediaCatalogCall(body){
+    const {data,error}=await sb.functions.invoke('media-catalog',{body});
+    if(error){let msg=error.message;try{msg=(await error.context.json()).error||msg;}catch(_){/* noop */}throw Error(msg);}
+    if(data?.error)throw Error(data.error);return data;
+  }
+  async function loadCatalog(){
+    const box=$('#mc-list');
+    try{
+      const {items}=await mediaCatalogCall({action:'list'});
+      box.innerHTML=(items??[]).length?(items??[]).map(m=>`<figure style="margin:0;width:150px">
+        ${m.url?`<img src="${esc(m.url)}" alt="" style="width:150px;height:150px;object-fit:cover;border-radius:10px">`:'<div class="muted small">Aperçu indisponible</div>'}
+        <figcaption class="small">${m.tier==='paid'?'Payante':'Gratuite'} · envoyée ${Number(m.sent_count)||0} fois${m.caption?`<br>${esc(m.caption)}`:''}
+        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-mc-active="${m.id}" ${m.active?'checked':''}> Active</label>
+        <button class="btn-sm btn-danger" data-mc-del="${m.id}" type="button">Retirer</button></figcaption></figure>`).join('')
+        :'<p class="muted small">Aucun média : l\'IA dira simplement qu\'elle n\'a pas de photo à envoyer.</p>';
+      box.querySelectorAll('[data-mc-active]').forEach(cb=>cb.addEventListener('change',async()=>{
+        try{await q(sb.from('media_items').update({active:cb.checked}).eq('id',Number(cb.dataset.mcActive)));toast(cb.checked?'Média activé':'Média désactivé');}catch(err){fail(err);cb.checked=!cb.checked;}
+      }));
+      box.querySelectorAll('[data-mc-del]').forEach(b=>b.addEventListener('click',async()=>{
+        if(!confirm('Retirer ce média du catalogue ?'))return;
+        try{await mediaCatalogCall({action:'delete',id:Number(b.dataset.mcDel)});toast('Média retiré');loadCatalog();}catch(err){fail(err);}
+      }));
+    }catch(err){box.innerHTML='<p class="muted small">Catalogue indisponible (fonction media-catalog non déployée ou migration non appliquée).</p>';}
+  }
+  loadCatalog();
+  $('#mc-settings').addEventListener('submit',async e=>{
+    e.preventDefault();
+    const free_media_max=Math.min(10,Math.max(0,Number($('#mc-free-max').value)||0));
+    const debounce_seconds=Math.min(30,Math.max(1,Number($('#mc-debounce').value)||4));
+    try{await q(sb.from('bot_settings').update({free_media_max,debounce_seconds}).eq('user_id',state.session.user.id));
+      Object.assign(state.settings??{}, {free_media_max,debounce_seconds});toast('Réglages enregistrés');}catch(err){fail(err);}
+  });
+  $('#mc-upload').addEventListener('submit',async e=>{
+    e.preventDefault();const file=$('#mc-file').files?.[0];if(!file)return;
+    if(file.size>5242880)return toast('5 Mo maximum',true);
+    const form=new FormData();form.append('file',file);form.append('tier',$('#mc-tier').value);form.append('caption',$('#mc-caption').value.trim());
+    const btn=$('#mc-upload button');btn.disabled=true;
+    try{await mediaCatalogCall(form);toast('Média ajouté');$('#mc-upload').reset();loadCatalog();}catch(err){fail(err);}finally{btn.disabled=false;}
+  });
   $('#preview-config').addEventListener('submit',async e=>{
     e.preventDefault();const btn=$('#preview-config button');btn.disabled=true;
     try{await previewSalesCall('configure',{

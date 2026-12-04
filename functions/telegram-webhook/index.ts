@@ -1,5 +1,5 @@
 // Relais IA — webhook Telegram (Business + messages privés au bot)
-import { cfg, db, effectiveMode, loadAccount, randomDelaySeconds, sendBusiness, tg } from "./core.ts";
+import { cfg, db, effectiveMode, loadAccount, sendBusiness, tg } from "./core.ts";
 
 const HELP =
   "Bonjour 👋 Je suis l'assistant Relais IA.\n\n" +
@@ -208,12 +208,29 @@ async function handleBusinessMessage(m: any) {
   const mode = effectiveMode(chat, settings);
   if (mode !== "auto" && mode !== "validation") return;
 
-  // Une seule réponse programmée par discussion : celle qui existe garde son échéance
-  const { data: open } = await db.from("replies").select("id").eq("chat_id", chat.id).in("status", ["scheduled", "generating"]).maybeSingle();
-  if (open) return;
-  let due = now.getTime() + randomDelaySeconds(settings) * 1000;
+  // V4 — anti-rebond : une seule réponse ouverte par discussion (index unique replies_one_open).
+  // Chaque nouveau message repousse l'échéance de debounce_seconds tant que la génération n'a pas commencé ;
+  // si elle a commencé, le worker détecte les nouveaux messages et recalcule sa réponse (aucun message perdu).
+  const debounce = Math.min(30, Math.max(1, Number(settings?.debounce_seconds ?? 4)));
+  let due = now.getTime() + debounce * 1000;
   if (chat.paused_until) due = Math.max(due, new Date(chat.paused_until).getTime());
-  await db.from("replies").insert({ user_id: uid, chat_id: chat.id, due_at: new Date(due).toISOString() });
+  const { error } = await db.rpc("schedule_reply", { p_user: uid, p_chat: chat.id, p_due: new Date(due).toISOString() });
+  if (error) { console.error("schedule_reply", error.message); return; }
+  // Réveil du worker juste après l'échéance (le cron minute reste le filet de sécurité).
+  if (due - now.getTime() <= 60_000) kickWorker(due - now.getTime() + 400);
+}
+
+function kickWorker(delayMs: number) {
+  const job = (async () => {
+    await new Promise((r) => setTimeout(r, delayMs));
+    const secret = await cfg("cron_secret");
+    if (!secret) return;
+    await fetch(`${Deno.env.get("SUPABASE_URL")}/functions/v1/worker`, { method: "POST", headers: { "x-cron-secret": secret } })
+      .then((r) => r.body?.cancel()).catch((e) => console.error("kickWorker", e));
+  })();
+  // deno-lint-ignore no-explicit-any
+  const rt = (globalThis as any).EdgeRuntime;
+  if (rt?.waitUntil) rt.waitUntil(job);
 }
 
 async function chatIdFor(connectionId: string, tgChatId: number): Promise<number | null> {

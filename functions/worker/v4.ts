@@ -114,6 +114,12 @@ const ROBOTIC = [
   /je suis (?:ravie|heureuse) que (?:[çc]a|cela) te pla(?:ise|ît)/i,
   /n['’]h[ée]site pas [àa]/i,
   /en tant qu['’](?:ia|assistante?)/i,
+  // Tics relevés dans les vraies conversations (brief V4 chatting)
+  /(?:mdr\s+)?t['’]?es (?:trop )?direct(?:e)? toi/i,
+  /(?:mdr\s+)?tu es (?:trop )?curieux toi/i,
+  /a+h+\s+tu es (?:trop )?impatient/i,
+  /tu me fais rougir/i,
+  /je suis toute ou[iï]e/i,
 ];
 const EMOJI = /\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*/gu;
 

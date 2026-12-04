@@ -1,0 +1,143 @@
+// Relais IA V4 — registre d'actions typées, sélection des médias gratuits, validateur d'affirmations (pur).
+// Principe : le modèle de langage n'écrit que du texte. Toute action réelle (photo, lien, paiement…)
+// est décidée par le backend, validée ici, exécutée par l'exécuteur, puis prouvée (message_id Telegram).
+
+export const ACTION_TYPES = [
+  "SEND_FREE_PHOTO", "SEND_FREE_VIDEO", "SEND_PAID_MEDIA", "PRESENT_OFFER",
+  "CREATE_PAYMENT_LINK", "CHECK_PAYMENT_STATUS", "SEND_TEXT", "HANDOFF_TO_HUMAN",
+] as const;
+export type ActionType = typeof ACTION_TYPES[number];
+
+export type MediaItem = { ref: string; kind: "photo" | "video"; tier: "free" | "paid"; caption?: string | null; link_id?: number | null; label?: string | null };
+export type Delivery = { media_ref: string; action: ActionType; status: "reserved" | "sent" | "failed" | "unconfirmed"; at: string };
+
+export type Action =
+  | { type: "SEND_FREE_PHOTO"; media: MediaItem; caption: string | null }
+  | { type: "SEND_FREE_VIDEO"; media: MediaItem; caption: string | null }
+  | { type: "SEND_PAID_MEDIA"; media: MediaItem; payment_id: string; caption: string | null }
+  | { type: "PRESENT_OFFER"; intent: string }
+  | { type: "CREATE_PAYMENT_LINK"; link_id: number }
+  | { type: "CHECK_PAYMENT_STATUS"; link_id: number | null }
+  | { type: "SEND_TEXT"; text: string }
+  | { type: "HANDOFF_TO_HUMAN"; reason: string };
+
+export type ValidationContext = { paymentConfirmed: boolean; confirmedPaymentIds: string[]; safetyHigh: boolean; underage: boolean };
+
+// Validation stricte des paramètres. Retourne la raison du refus, ou null si l'action est valide.
+export function validateAction(a: Action, c: ValidationContext): string | null {
+  if (!ACTION_TYPES.includes(a?.type as ActionType)) return "type d'action inconnu";
+  const mediaOk = (m: MediaItem | undefined, kind: "photo" | "video", tier: "free" | "paid") =>
+    !!m && typeof m.ref === "string" && /^[\w./-]{3,300}$/.test(m.ref) && !m.ref.includes("..") && m.kind === kind && m.tier === tier;
+  const commercial = ["SEND_PAID_MEDIA", "PRESENT_OFFER", "CREATE_PAYMENT_LINK"].includes(a.type);
+  if (c.underage && a.type !== "SEND_TEXT" && a.type !== "HANDOFF_TO_HUMAN") return "indice de minorité : seules les réponses neutres sont permises";
+  if (c.safetyHigh && (commercial || a.type.startsWith("SEND_FREE"))) return "situation sensible : médias et offres suspendus";
+  switch (a.type) {
+    case "SEND_FREE_PHOTO": return mediaOk(a.media, "photo", "free") ? capOk(a.caption) : "photo gratuite invalide";
+    case "SEND_FREE_VIDEO": return mediaOk(a.media, "video", "free") ? capOk(a.caption) : "vidéo gratuite invalide";
+    case "SEND_PAID_MEDIA":
+      if (!c.paymentConfirmed || !c.confirmedPaymentIds.includes(a.payment_id)) return "paiement non confirmé";
+      return a.media && a.media.tier === "paid" && /^[\w./-]{3,300}$/.test(a.media.ref) ? capOk(a.caption) : "média payant invalide";
+    case "PRESENT_OFFER": return typeof a.intent === "string" && a.intent.length < 40 ? null : "intention invalide";
+    case "CREATE_PAYMENT_LINK":
+    case "CHECK_PAYMENT_STATUS": {
+      const id = (a as any).link_id;
+      return id === null && a.type === "CHECK_PAYMENT_STATUS" ? null : Number.isInteger(id) && id > 0 ? null : "lien invalide";
+    }
+    case "SEND_TEXT": return typeof a.text === "string" && a.text.trim().length > 0 && a.text.length <= 4000 ? null : "texte vide ou trop long";
+    case "HANDOFF_TO_HUMAN": return typeof a.reason === "string" && a.reason.length > 0 ? null : "raison manquante";
+  }
+}
+const capOk = (c: string | null) => (c === null || (typeof c === "string" && c.length <= 1024) ? null : "légende trop longue");
+
+// Identifiant d'opération unique et déterministe : la même action pour la même réponse ne peut pas
+// être exécutée deux fois (contrainte unique en base), même si le worker est relancé.
+export function operationId(replyId: number | string, a: Action, attempt = 0): string {
+  const key = "media" in a ? (a as any).media.ref : a.type === "CREATE_PAYMENT_LINK" || a.type === "CHECK_PAYMENT_STATUS" ? String(a.link_id) : a.type === "HANDOFF_TO_HUMAN" ? a.reason : "";
+  return `${replyId}:${a.type}:${key}${attempt ? `:r${attempt}` : ""}`.slice(0, 200);
+}
+
+// ---------- Sélection des médias gratuits ----------
+// Jamais deux fois le même média à un même contact, sauf demande explicite de répétition.
+export function pickFreeMedia(catalog: MediaItem[], deliveries: Delivery[], kind: "photo" | "video", sameAgain = false): MediaItem | null {
+  const sent = deliveries.filter((d) => d.status === "sent" || d.status === "unconfirmed" || d.status === "reserved");
+  const used = new Set(sent.map((d) => d.media_ref));
+  const free = catalog.filter((m) => m.tier === "free" && m.kind === kind);
+  if (sameAgain) {
+    const last = [...sent].sort((a, b) => b.at.localeCompare(a.at)).find((d) => free.some((m) => m.ref === d.media_ref));
+    if (last) return free.find((m) => m.ref === last.media_ref) ?? null;
+  }
+  return free.find((m) => !used.has(m.ref)) ?? null;
+}
+export function freeSentCount(deliveries: Delivery[]): number {
+  return new Set(deliveries.filter((d) => d.status === "sent" && (d.action === "SEND_FREE_PHOTO" || d.action === "SEND_FREE_VIDEO")).map((d) => d.media_ref)).size;
+}
+
+// ---------- Validateur d'affirmations avant envoi ----------
+// Bloque toute phrase qui affirme une action non confirmée par le système.
+export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting";
+
+const UB = String.raw`(?:(?<![\p{L}\p{N}])(?=[\p{L}\p{N}])|(?<=[\p{L}\p{N}])(?![\p{L}\p{N}]))`;
+const r = (x: RegExp) => new RegExp(x.source.replaceAll(String.raw`\b`, UB), "iu");
+const CLAIMS: { kind: ClaimKind; re: RegExp }[] = [
+  { kind: "whatsapp", re: r(/\b(whats ?app|snap(?:chat)?|signal|messenger|telegram perso|mon num[ée]ro|mon 0[67]|t['’]?ajoute(?:r)? sur|je t['’]?(?:ajoute|appelle|[ée]cris) sur)\b/) },
+  { kind: "other_message", re: r(/\b(je (?:viens de |t['’]?ai )(?:te )?(?:r?envoy[ée]|[ée]crit|laiss[ée]) (?:un |une |des |le |mon )?(?:petit )?(?:message|msg|texto|sms|vocal|mail)|regarde (?:tes|ton) (?:messages?|mails?|sms|bo[iî]te|t[ée]l[ée]phone|whats ?app)|je t['’]?ai r[ée]pondu (?:l[àa]-bas|ailleurs|en priv[ée]))\b/) },
+  { kind: "photo_sent", re: r(/\b(je (?:viens de |t['’]?ai )(?:te |t['’])?(?:r?envoy[ée]|envoie|mis|partag[ée])(?:[^.!?\n]{0,30})\b(?:photos?|selfies?|images?|pics?)|(?:voil[àa]|voici|tiens)[^.!?\n]{0,25}\b(?:photos?|selfies?|images?)|regarde (?:la|ma|cette) (?:photo|image)|tu as (?:vu|re[çc]u|aim[ée]) (?:la|ma|les|mes) (?:photos?|images?)|je (?:vais )?(?:te |t['’])?(?:r?envoie|r?envoyer|montre|montrer)[^.!?\n]{0,25}\b(?:photos?|selfies?|images?|pics?))\b/) },
+  { kind: "video_sent", re: r(/\b(je (?:viens de |t['’]?ai )(?:te |t['’])?(?:r?envoy[ée]|envoie|partag[ée])(?:[^.!?\n]{0,30})\bvid[ée]os?|(?:voil[àa]|voici|tiens)[^.!?\n]{0,25}\bvid[ée]os?|tu as (?:vu|re[çc]u|aim[ée]) (?:la|ma|les|mes) vid[ée]os?|je (?:vais )?(?:te |t['’])?(?:r?envoie|r?envoyer|montre|montrer)[^.!?\n]{0,25}\bvid[ée]os?)\b/) },
+  { kind: "link_sent", re: r(/\b(je (?:viens de |t['’]?ai )(?:te |t['’])?(?:r?envoy[ée]|donn[ée]|mis) (?:le|un|mon) lien|clique sur le lien (?:que je t['’]?ai|au[- ]dessus))\b/) },
+  { kind: "payment_received", re: r(/\b(j['’]?ai (?:bien )?re[çc]u ton (?:paiement|argent|virement)|paiement (?:bien )?(?:re[çc]u|valid[ée]|confirm[ée])|c['’]est (?:bien )?pay[ée]|merci pour ton (?:achat|paiement))\b/) },
+  { kind: "delivered", re: r(/\b(c['’]est d[ée]bloqu[ée]|je (?:t['’]?ai |viens de )d[ée]bloqu[ée]|tu as (?:maintenant )?acc[eè]s|ton acc[eè]s est (?:activ[ée]|ouvert)|c['’]est livr[ée])\b/) },
+  { kind: "notification", re: r(/\b(je (?:t['’]?ai|viens de te) (?:notifi[ée]|envoy[ée] une notif)|tu as d[ûu] recevoir une notif)\b/) },
+  { kind: "network_issue", re: r(/\b(r[ée]seau (?:est )?(?:vraiment )?(?:capricieux|nul|pourri|lent)|(?:probl[eè]me|souci|bug) (?:de |du )?(?:r[ée]seau|connexion|t[ée]l[ée]phone|appli|telegram)|[çc]a (?:ne )?(?:veut pas |pas )?(?:passe|charge) pas|mon t[ée]l[ée]phone (?:bug|beugue|plante)|telegram (?:bug|beugue|plante))\b/) },
+  { kind: "meeting", re: r(/\b(je (?:vais|peux|veux) (?:venir|passer) te voir|viens (?:chez moi|me voir)|on (?:se voit|se retrouve|se rencontre) (?:ce soir|demain|chez moi|en vrai|bient[ôo]t)|je t['’]?attends (?:chez moi|[àa] la maison|dans mon lit)|rendez[- ]vous (?:ce soir|demain|chez))\b/) },
+];
+const CONTACT_DETAILS = /(?:\+?\d[\d .-]{7,}\d)|[\w.+-]+@[\w-]+\.[\w.]+/;
+
+export type ClaimContext = {
+  photoAttached: boolean;     // le texte part comme légende d'une photo réellement envoyée
+  videoAttached: boolean;
+  linkInThisMessage: boolean; // le message contient lui-même le lien (offre déterministe)
+  paymentConfirmed: boolean;
+  realSendFailure: boolean;   // un échec Telegram réel vient d'avoir lieu
+};
+export type ClaimResult = { text: string; violations: ClaimKind[] };
+
+function sentences(t: string): string[] {
+  return t.split(/(?<=[.!?…])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
+}
+
+export function validateClaims(text: string, c: ClaimContext): ClaimResult {
+  const violations = new Set<ClaimKind>();
+  const allowed = (k: ClaimKind) =>
+    (k === "photo_sent" && c.photoAttached) || (k === "video_sent" && c.videoAttached) ||
+    (k === "link_sent" && c.linkInThisMessage) || (k === "payment_received" && c.paymentConfirmed) ||
+    (k === "network_issue" && c.realSendFailure);
+  // Les marqueurs « [photo] », « <image> », « ![](…) » ne sont jamais un vrai média : toujours retirés.
+  let src = String(text || "");
+  const stripped = src.replace(/\[\s*(?:photo|image|selfie|vid[eé]o|video|picture|pic|aper[çc]u)[^\]]{0,40}\]|<\s*(?:photo|image|selfie|vid[eé]o)\s*\/?>|!\[[^\]]*\]\([^)]*\)/giu, "");
+  if (stripped !== src) { violations.add("photo_sent"); src = stripped; }
+  const kept = sentences(src).filter((s) => {
+    let ok = true;
+    for (const cl of CLAIMS) if (cl.re.test(s) && !allowed(cl.kind)) { violations.add(cl.kind); ok = false; }
+    if (CONTACT_DETAILS.test(s.replace(/https?:\/\/\S+/g, ""))) { violations.add("contact_details"); ok = false; }
+    // « délivré / débloqué » n'est jamais affirmé par l'IA : la livraison est un fait système.
+    return ok;
+  });
+  return { text: kept.join(" ").trim(), violations: [...violations] };
+}
+
+// Réponses de repli : factuelles, courtes, choisies pour ne pas répéter une réponse récente.
+// Utilisées seulement quand le texte du modèle a été entièrement bloqué ou quand aucun modèle ne répond.
+export const FALLBACKS: Record<string, string[]> = {
+  whatsapp: ["Je préfère qu'on reste ici sur Telegram, c'est là que je réponds.", "Je reste sur Telegram, c'est plus simple pour moi.", "Ici sur Telegram c'est très bien, je n'utilise pas d'autre appli pour discuter."],
+  meeting: ["Je ne fais pas de rencontres, mes échanges restent en ligne, ici.", "Pas de rendez-vous en vrai pour moi, mais on peut continuer à discuter ici.", "Je reste en ligne, je ne rencontre personne en personne."],
+  no_free_photo: ["Je n'ai pas d'autre photo à t'envoyer gratuitement pour l'instant.", "Là je n'ai plus de photo gratuite à partager, désolée.", "Je t'ai déjà montré ce que je pouvais envoyer gratuitement."],
+  no_video: ["Je n'envoie pas de vidéo ici.", "Pas de vidéo de mon côté sur Telegram.", "Les vidéos, je n'en partage pas ici."],
+  generic: ["Dis-m'en un peu plus.", "Je t'écoute.", "Ah oui ? Raconte."],
+  photo_failed: ["Oups, ma photo n'est pas passée, je réessaie 🤍"],
+  purchase_claimed: ["Je regarde ça et je reviens vers toi, rien n'apparaît encore de mon côté.", "Je vérifie de mon côté avant tout, je te redis."],
+};
+export function pickFallback(kind: keyof typeof FALLBACKS, recentAi: string[]): string {
+  const opts = FALLBACKS[kind] ?? FALLBACKS.generic;
+  const used = new Set(recentAi.map((x) => x.trim()));
+  return opts.find((o) => !used.has(o)) ?? opts[0];
+}
