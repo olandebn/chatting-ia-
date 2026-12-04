@@ -181,3 +181,46 @@ export async function handlePaymentUpdate(u: any, d: PaymentDeps): Promise<Payme
   }
   return "ignored";
 }
+
+// ---------- Mode test : un seul contact choisi par l'administrateur ----------
+/** Les offres Stars sont actives pour ce contact : vente ouverte à tous, ou contact marqué « test Stars ». */
+export function starsActiveFor(salesEnabled: boolean, chatIsTest: boolean): boolean {
+  return salesEnabled || chatIsTest;
+}
+
+// ---------- Diagnostic : structure des mises à jour liées aux paiements (jamais leur contenu) ----------
+const PAYMENT_FIELDS = ["paid_media", "paid_star_count", "successful_payment", "refunded_payment", "invoice", "paid_message_price_changed", "gift", "unique_gift"];
+const KNOWN_UPDATES = ["update_id", "message", "callback_query", "business_connection", "business_message", "edited_business_message", "deleted_business_messages", "pre_checkout_query", "purchased_paid_media"];
+export type PaymentDiagnostic = { update_keys: string[]; payment_fields: string[]; business: boolean; from_bot: boolean };
+/** null si la mise à jour n'a rien à voir avec un paiement. */
+export function paymentDiagnostic(u: any): PaymentDiagnostic | null {
+  const m = u?.business_message ?? u?.message;
+  const fields = m ? PAYMENT_FIELDS.filter((k) => k in m) : [];
+  const unknown = Object.keys(u ?? {}).filter((k) => !KNOWN_UPDATES.includes(k));
+  if (!fields.length && !unknown.length) return null;
+  return { update_keys: Object.keys(u), payment_fields: fields, business: !!u.business_message, from_bot: !!m?.sender_business_bot };
+}
+
+// ---------- Réconciliation avec getStarTransactions (historique officiel des Stars du bot) ----------
+export type StarTx = { id: string; amount: number; date: number; source?: { type?: string; transaction_type?: string; invoice_payload?: string; paid_media_payload?: string; user?: { id: number } } };
+export type ReconOrder = { id: string; payload: string; status: string; delivery: "paid_media" | "invoice_link"; star_count: number };
+export type ReconMatch = { order: ReconOrder; tx: StarTx; charge: string; payer: number | null; confirm: boolean; problem: string | null };
+/** Associe les paiements officiels du bot à nos commandes par payload. confirm = commande encore ouverte à confirmer. */
+export function matchStarTransactions(txs: StarTx[], orders: ReconOrder[]): ReconMatch[] {
+  const byPayload = new Map(orders.map((o) => [o.payload, o]));
+  const out: ReconMatch[] = [];
+  for (const t of txs) {
+    const s = t.source;
+    if (s?.type !== "user") continue; // remboursements, retraits, etc. : pas des achats
+    const payload = s.paid_media_payload ?? s.invoice_payload;
+    const o = payload ? byPayload.get(payload) : undefined;
+    if (!o) continue;
+    const problem = t.amount !== o.star_count ? `montant ${t.amount} ≠ prix ${o.star_count}` : null;
+    out.push({
+      order: o, tx: t, payer: s.user?.id ?? null, problem,
+      charge: s.transaction_type === "invoice_payment" ? String(t.id) : `paid_media:${o.id}`,
+      confirm: !problem && ["offered", "cancelled"].includes(o.status),
+    });
+  }
+  return out;
+}

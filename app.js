@@ -1737,7 +1737,11 @@ async function loadCommercialBox(c) {
         <span>Sollicitations commerciales : <strong>${optout ? "coupées" : "autorisées sur demande explicite"}</strong></span>
         ${c.do_not_contact ? `<span><strong>A demandé à ne plus être contacté</strong> (${fmtDate(c.do_not_contact_at)}) : aucun message automatique, sauf s'il reprend lui-même la conversation.</span>` : ""}
         ${c.commercial_optout_reason ? `<span>Raison : ${esc(c.commercial_optout_reason)}</span>` : ""}</div>
-      <div class="row" style="gap:8px;margin-top:8px"><button class="btn-sm" id="v5-optout" type="button">${optout ? "Rétablir les propositions (s'il le demande)" : "Couper les sollicitations commerciales"}</button></div>
+      <div class="row" style="gap:8px;margin-top:8px"><button class="btn-sm" id="v5-optout" type="button">${optout ? "Rétablir les propositions (s'il le demande)" : "Couper les sollicitations commerciales"}</button>
+        ${state.overview?.profile?.is_admin ? `<button class="btn-sm" id="v5-startest" type="button">${c.stars_test ? "Retirer du test Stars" : "Contact de test Stars"}</button>
+        ${c.stars_test ? `<button class="btn-sm" id="v5-reconcile" type="button">Vérifier les paiements Telegram</button>` : ""}` : ""}</div>
+      ${c.stars_test ? `<p class="small" style="margin:6px 0 0"><span class="tag signal">Test Stars</span> Seul ce contact peut recevoir les offres Stars tant que la vente reste désactivée. À réserver à ton propre second compte.</p>` : ""}
+      <div id="v5-recon" class="small"></div>
       ${orders.length ? `<table class="small" style="width:100%;margin-top:10px"><thead><tr><th align="left">Offre Stars</th><th>Prix</th><th>État</th><th>Date</th><th></th></tr></thead><tbody>${orders.map((o) => `<tr>
         <td>${esc(o.star_offers?.title || "—")}</td><td align="center">${o.star_count} ⭐</td><td align="center">${esc(ORDER_STATUSES[o.status] || o.status)}</td><td align="center">${fmtDate(o.paid_at || o.created_at)}</td>
         <td>${["paid", "delivered", "delivery_failed"].includes(o.status) && o.delivery === "invoice_link" ? `<button class="btn-sm btn-danger" data-refund="${o.id}" type="button">Rembourser</button>` : ""}</td></tr>`).join("")}</tbody></table>` : `<p class="small muted" style="margin:6px 0 0">Aucune offre Stars présentée à ce contact.</p>`}
@@ -1747,6 +1751,21 @@ async function loadCommercialBox(c) {
       if (!next && !confirm("Rétablir les propositions commerciales ? Fais-le uniquement si ce contact l'a demandé.")) return;
       try { const st = await q(sb.rpc("set_commercial_optout", { p_chat: c.id, p_optout: next })); Object.assign(c, { commercial_optout: next, contact_status: st }); toast(next ? "Sollicitations coupées pour ce contact" : "Propositions rétablies"); loadCommercialBox(c); }
       catch (e) { fail(e); }
+    });
+    $("#v5-startest")?.addEventListener("click", async () => {
+      const on = !c.stars_test;
+      if (on && !confirm("Marquer ce contact comme contact de test Stars ? Il pourra recevoir les offres Stars même si la vente est désactivée. Utilise uniquement ton propre second compte Telegram. Un seul contact de test à la fois.")) return;
+      try { const r = await api("stars_test_set", { chat_id: c.id, on }); c.stars_test = r.stars_test; toast(r.stars_test ? "Contact de test Stars activé" : "Contact retiré du test Stars"); loadCommercialBox(c); }
+      catch (e) { fail(e); }
+    });
+    $("#v5-reconcile")?.addEventListener("click", async () => {
+      const out = $("#v5-recon"); out.textContent = "Interrogation de Telegram…";
+      try {
+        const r = await api("stars_reconcile");
+        out.innerHTML = `<p style="margin:6px 0">Transactions Stars du bot lues : <strong>${r.bot_transactions_seen}</strong> · solde du bot : <strong>${r.bot_balance ?? "?"}</strong> ⭐ · solde du compte Business : <strong>${esc(String(r.business_balance ?? "non lu"))}</strong></p>
+          ${r.matched.length ? `<ul>${r.matched.map((m) => `<li>${m.amount} ⭐ (${esc(m.transaction_type || "")}) → commande ${esc(m.order_id.slice(0, 8))} : ${m.newly_confirmed ? "confirmée maintenant" : esc(ORDER_STATUSES[m.status_before] || m.status_before)}${m.problem ? ` — ${esc(m.problem)}` : ""}</li>`).join("")}</ul>` : `<p class="muted" style="margin:4px 0">Aucun paiement de ce compte ne correspond à une commande.</p>`}
+          <p class="muted" style="margin:4px 0">Événements reçus : ${r.recent_events.map((e) => esc(e.kind)).join(", ") || "aucun"} · diagnostics : ${r.diagnostics.length}</p>`;
+      } catch (e) { out.textContent = ""; fail(e); }
     });
     box.querySelectorAll("[data-refund]").forEach((b) => b.addEventListener("click", async () => {
       if (!confirm("Rembourser cet achat en Stars ? Telegram rend les Stars à l'acheteur ; l'opération est définitive.")) return;

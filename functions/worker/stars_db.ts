@@ -1,7 +1,7 @@
 // Relais IA V4 — branchement réel des paiements Stars (base Supabase + Telegram).
 // Utilisé par telegram-webhook. La logique de décision est dans stars.ts (testée avec des simulations).
 import { db, tg } from "./core.ts";
-import { handlePaymentUpdate, type PaymentDeps, type PaymentOutcome } from "./stars.ts";
+import { handlePaymentUpdate, matchStarTransactions, type PaymentDeps, type PaymentOutcome, paymentDiagnostic, type ReconOrder, type StarTx } from "./stars.ts";
 
 const BUCKET = "relais-preview-media";
 
@@ -97,4 +97,60 @@ export async function handleStarsUpdate(u: any): Promise<PaymentOutcome | null> 
   const m = u.message ?? u.business_message;
   if (!u.pre_checkout_query && !u.purchased_paid_media && !m?.successful_payment && !m?.refunded_payment) return null;
   return await handlePaymentUpdate(u, paymentDeps());
+}
+
+// ---------- Diagnostic : ce que Telegram envoie réellement autour d'un paiement en Business ----------
+// La documentation ne précise pas quelles mises à jour arrivent pour un achat dans une discussion Business.
+// On enregistre uniquement la STRUCTURE (noms de champs), jamais le contenu des messages.
+export async function logPaymentDiagnostics(u: any): Promise<void> {
+  try {
+    const d = paymentDiagnostic(u);
+    if (!d) return;
+    await db.from("star_payment_events").insert({ kind: "diagnostic", update_id: typeof u.update_id === "number" ? u.update_id : null, detail: d });
+  } catch (e) { console.error("diagnostic", (e as Error).message); }
+}
+
+// ---------- Réconciliation avec l'historique officiel des Stars du bot ----------
+// getStarTransactions liste les paiements reçus par le BOT (source officielle Telegram). Si un achat y figure avec
+// notre payload, il est confirmé même si la mise à jour du webhook n'est jamais arrivée.
+// getBusinessAccountStarBalance (droit « voir les cadeaux et Stars ») donne seulement le solde du compte Business.
+export async function reconcileStars(user_id: string) {
+  const since = new Date(Date.now() - 30 * 864e5).toISOString();
+  const { data: orders } = await db.from("star_orders").select("id,payload,status,delivery,star_count").eq("user_id", user_id).gte("created_at", since);
+  const tx: StarTx[] = [];
+  for (let offset = 0; offset < 500; offset += 100) {
+    const r = await tg("getStarTransactions", { offset, limit: 100 });
+    tx.push(...(r?.transactions ?? []));
+    if ((r?.transactions ?? []).length < 100) break;
+  }
+  const d = paymentDeps();
+  const matched = [];
+  for (const m of matchStarTransactions(tx, (orders ?? []) as ReconOrder[])) {
+    let newly = false;
+    if (m.confirm) {
+      const fresh = await d.recordEvent({ kind: "reconciled", order_id: m.order.id, charge_id: `tx:${m.tx.id}`, star_count: m.tx.amount, update_id: null, user_id, detail: { transaction_type: m.tx.source?.transaction_type, date: m.tx.date } });
+      if (fresh && (await d.markPaid(m.order.id, m.charge, m.payer))) {
+        newly = true;
+        const full = await d.findOrder(m.order.payload);
+        if (full) {
+          await d.onPaid(full);
+          if (m.order.delivery === "invoice_link") {
+            try { await d.deliver(full); await d.markDelivered(m.order.id); } catch (e) { await d.markDeliveryFailed(m.order.id, String((e as Error).message)); }
+          } else await d.markDelivered(m.order.id); // média payant : déjà débloqué par Telegram
+        }
+      }
+    }
+    matched.push({ order_id: m.order.id, status_before: m.order.status, transaction_type: m.tx.source?.transaction_type, amount: m.tx.amount, date: m.tx.date, newly_confirmed: newly, problem: m.problem });
+  }
+  const botBalance = await tg("getMyStarBalance", {}).then((r: any) => r?.amount ?? null).catch(() => null);
+  let businessBalance: number | string | null = null;
+  const { data: link } = await db.from("telegram_links").select("telegram_user_id").eq("user_id", user_id).maybeSingle();
+  const { data: bc } = link?.telegram_user_id ? await db.from("business_connections").select("id").eq("telegram_user_id", link.telegram_user_id).maybeSingle() : { data: null };
+  if (bc?.id) businessBalance = await tg("getBusinessAccountStarBalance", { business_connection_id: bc.id }).then((r: any) => r?.amount ?? null)
+    .catch((e: Error) => `indisponible (${String(e.message).slice(0, 120)})`);
+  const { data: recent } = await db.from("star_payment_events").select("kind,detail,created_at").eq("user_id", user_id)
+    .gte("created_at", since).order("created_at", { ascending: false }).limit(20);
+  const { data: diag } = await db.from("star_payment_events").select("kind,detail,created_at").eq("kind", "diagnostic")
+    .gte("created_at", since).order("created_at", { ascending: false }).limit(10);
+  return { bot_transactions_seen: tx.length, matched, bot_balance: botBalance, business_balance: businessBalance, recent_events: recent ?? [], diagnostics: diag ?? [] };
 }

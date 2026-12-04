@@ -5,7 +5,7 @@ import { assert, assertEquals } from "jsr:@std/assert@1";
 import { type ActionLog, type Deps, runTurn, type StatusEvent, TelegramSendError, type TurnState } from "./engine.ts";
 import type { Msg } from "./understand.ts";
 import { type CommercialState, detectDoNotContact, detectRefusal, isAckOnly, nextStatus } from "./commercial.ts";
-import { handlePaymentUpdate, type PaymentDeps, presentStarsOffer, type StarOffer, type StarOrder } from "./stars.ts";
+import { handlePaymentUpdate, matchStarTransactions, type PaymentDeps, paymentDiagnostic, presentStarsOffer, type ReconOrder, starsActiveFor, type StarOffer, type StarOrder } from "./stars.ts";
 import { circuitAfter, circuitAllows, costUsd, parsePrice, type ProviderState } from "./budget.ts";
 
 const T0 = Date.parse("2026-12-06T20:00:00Z");
@@ -364,4 +364,66 @@ Deno.test("Stars : un contenu marqué adulte n'est jamais mis en vente en Stars"
   const r = await runTurn(m, state({ starOffers: [{ ...OFFER, adult_only: true }], batch: [contact("c'est combien ?")] }));
   assertEquals(tgSim.calls.length, 0);
   assert(!r.plan.starsOffer);
+});
+
+// ================= Mode test, « ne me contacte plus » et réconciliation =================
+
+Deno.test("DNC : même une demande de prix explicite ne déclenche ni offre ni lien, la réponse reste brève", async () => {
+  const store = fakeStore(); store.chat = { status: "DO_NOT_CONTACT", optout: true, dnc: true };
+  const tgSim = fakeTelegram(); const m = mock(store, tgSim);
+  const r = await runTurn(m, state({ commercial: fromStore(store), batch: [contact("c'est combien ton pack ? je veux acheter")] }));
+  assertEquals(m.presented, 0);
+  assertEquals(tgSim.calls.length, 0); // ni sendPaidMedia ni createInvoiceLink
+  assert(r.plan.statusEvent !== "optin", "le refus de contact reste en mémoire");
+  assert(r.plan.guidance.some((g) => /ne plus être contactée/.test(g)));
+  assertEquals(store.chat.dnc, true);
+});
+
+Deno.test("mode test : offres Stars actives seulement pour le contact de test tant que la vente est désactivée", async () => {
+  assertEquals(starsActiveFor(false, false), false);
+  assertEquals(starsActiveFor(false, true), true);
+  assertEquals(starsActiveFor(true, false), true);
+  // Client ordinaire, vente désactivée : aucune offre Stars, même sur demande.
+  const s1 = fakeStore(); const t1 = fakeTelegram(); const m1 = mock(s1, t1);
+  await runTurn(m1, state({ starsEnabled: starsActiveFor(false, false), batch: [contact("c'est combien ton pack ?")] }));
+  assertEquals(m1.presented, 0);
+  assert(!t1.calls.some((c) => c.method === "sendPaidMedia" || c.method === "createInvoiceLink"));
+  // Contact de test : l'offre est présentée (simulée, aucun appel réseau).
+  const s2 = fakeStore(); const t2 = fakeTelegram(); const m2 = mock(s2, t2);
+  await runTurn(m2, state({ starsEnabled: starsActiveFor(false, true), batch: [contact("c'est combien ton pack ?")] }));
+  assertEquals(m2.presented, 1);
+  assert(t2.calls.some((c) => c.method === "sendPaidMedia"));
+});
+
+Deno.test("réconciliation : seul un paiement officiel du bot avec notre payload confirme une commande", () => {
+  const orders: ReconOrder[] = [
+    { id: "o1", payload: "p1", status: "offered", delivery: "paid_media", star_count: 1 },
+    { id: "o2", payload: "p2", status: "offered", delivery: "invoice_link", star_count: 1 },
+    { id: "o3", payload: "p3", status: "delivered", delivery: "invoice_link", star_count: 1 },
+    { id: "o4", payload: "p4", status: "offered", delivery: "invoice_link", star_count: 5 },
+  ];
+  const r = matchStarTransactions([
+    { id: "t1", amount: 1, date: 1, source: { type: "user", transaction_type: "paid_media_payment", paid_media_payload: "p1", user: { id: 555 } } },
+    { id: "t2", amount: 1, date: 2, source: { type: "user", transaction_type: "invoice_payment", invoice_payload: "p2", user: { id: 555 } } },
+    { id: "t3", amount: 1, date: 3, source: { type: "user", transaction_type: "invoice_payment", invoice_payload: "p3" } },
+    { id: "t4", amount: 1, date: 4, source: { type: "user", transaction_type: "invoice_payment", invoice_payload: "p4" } }, // montant faux
+    { id: "t5", amount: 1, date: 5, source: { type: "user", transaction_type: "invoice_payment", invoice_payload: "inconnu" } },
+    { id: "t6", amount: 1, date: 6, source: { type: "fragment" } },
+  ], orders);
+  const by = Object.fromEntries(r.map((x) => [x.order.id, x]));
+  assertEquals(Object.keys(by).sort(), ["o1", "o2", "o3", "o4"]); // ni payload inconnu, ni transaction non-utilisateur
+  assertEquals([by.o1.confirm, by.o1.charge, by.o1.payer], [true, "paid_media:o1", 555]);
+  assertEquals([by.o2.confirm, by.o2.charge], [true, "t2"]);
+  assertEquals(by.o3.confirm, false); // déjà livrée : pas de seconde livraison
+  assertEquals(by.o4.confirm, false);
+  assert(by.o4.problem?.includes("montant"));
+});
+
+Deno.test("diagnostic : seuls les noms de champs sont conservés, jamais le contenu", () => {
+  assertEquals(paymentDiagnostic({ update_id: 1, business_message: { text: "salut", chat: { id: 1 } } }), null);
+  const d = paymentDiagnostic({ update_id: 2, business_message: { paid_star_count: 1, text: "secret", successful_payment: { invoice_payload: "p" } } })!;
+  assertEquals(d.payment_fields.sort(), ["paid_star_count", "successful_payment"]);
+  assertEquals(d.business, true);
+  assert(!JSON.stringify(d).includes("secret") && !JSON.stringify(d).includes("\"p\""));
+  assertEquals(paymentDiagnostic({ update_id: 3, nouveau_type: {} })!.update_keys, ["update_id", "nouveau_type"]);
 });

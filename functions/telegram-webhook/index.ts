@@ -1,6 +1,6 @@
 // Relais IA — webhook Telegram (Business + messages privés au bot)
 import { cfg, db, effectiveMode, loadAccount, sendBusiness, tg } from "./core.ts";
-import { handleStarsUpdate } from "../worker/stars_db.ts";
+import { handleStarsUpdate, logPaymentDiagnostics } from "../worker/stars_db.ts";
 
 const HELP =
   "Bonjour 👋 Je suis l'assistant Relais IA.\n\n" +
@@ -275,6 +275,7 @@ Deno.serve(async (req) => {
   try {
     // Paiements Telegram Stars (pré-validation, paiement confirmé, média payant acheté, remboursement).
     if (await handleStarsUpdate(u)) return new Response("ok");
+    await logPaymentDiagnostics(u);
     if (u.business_connection) await handleConnection(u.business_connection);
     else if (u.business_message) await handleBusinessMessage(u.business_message);
     else if (u.edited_business_message) await handleEdited(u.edited_business_message);

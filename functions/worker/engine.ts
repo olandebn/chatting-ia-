@@ -154,7 +154,11 @@ export function decideTurn(s: TurnState): Plan {
 
   // 6. Demande commerciale explicite → offre exacte (prix, description). Jamais de proposition non sollicitée.
   //    Après un refus général, seule une nouvelle demande explicite (prix, achat) rouvre les propositions.
-  const explicit = intent === "price_question" || intent === "purchase_intent" || (intent === "exclusive_question" && !cs.optout);
+  // « Ne me contacte plus » : refus conservé. S'il revient de lui-même, on répond à sa demande, sans relance ni offre automatique.
+  if (cs.doNotContact) {
+    plan.guidance.push("Cette personne a demandé à ne plus être contactée et revient d'elle-même : réponds seulement à ce qu'elle demande, brièvement, sans relancer, sans question pour prolonger, sans proposer d'offre, de prix, de lien ni de contenu payant.");
+  }
+  const explicit = !cs.doNotContact && (intent === "price_question" || intent === "purchase_intent" || (intent === "exclusive_question" && !cs.optout));
   if (explicit) {
     plan.context = "commercial_interest";
     plan.statusEvent = cs.optout ? "optin" : "explicit_interest";

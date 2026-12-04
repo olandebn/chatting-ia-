@@ -7,7 +7,7 @@ import type { Delivery, MediaItem } from "./actions.ts";
 import type { Msg } from "./understand.ts";
 import { budgetAllows, circuitAfter, circuitAllows, costUsd, MAX_QUEUE_HOURS, parsePrice, type ProviderState } from "./budget.ts";
 import { nextStatus, type ContactStatus } from "./commercial.ts";
-import { presentStarsOffer, type StarOffer } from "./stars.ts";
+import { presentStarsOffer, type StarOffer, starsActiveFor } from "./stars.ts";
 
 export const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -607,7 +607,8 @@ async function loadCommercial(a: Account, chat: any): Promise<Pick<TurnState, "c
     },
     offerPending: !!pendingOrder || !!lastLinkOffer || chat.contact_status === "OFFER_SENT",
     lastOfferId: lastOrder?.offer_id ?? null,
-    starsEnabled: !!a.settings?.stars_enabled,
+    // Mode test : un contact marqué « test Stars » peut recevoir les offres même si la vente est désactivée pour tous.
+    starsEnabled: starsActiveFor(!!a.settings?.stars_enabled, !!chat.stars_test),
     starOffers,
     termsLine: a.settings?.stars_terms_text ? String(a.settings.stars_terms_text).slice(0, 200) : null,
   };

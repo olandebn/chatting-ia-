@@ -1,5 +1,6 @@
 // Relais IA — actions du tableau de bord qui passent par Telegram ou le service role
 import { authUser, CORS, db, json, loadAccount, sendBusiness, tg, cfg, setCfg, SUPABASE_URL } from "./core.ts";
+import { reconcileStars } from "../worker/stars_db.ts";
 import { saveStarsSettings, STARS_SETTINGS_COLUMNS } from "./stars_settings.ts";
 
 const ALLOWED_UPDATES = [
@@ -67,6 +68,24 @@ Deno.serve(async (req) => {
           },
         }, uid, body);
         return r.status === 200 ? json({ ok: true, settings: r.settings }) : json({ error: r.error }, r.status);
+      }
+      // ----- Telegram Stars : vérification d'un achat auprès de l'historique officiel du bot -----
+      case "stars_reconcile": {
+        if (!(await isAdmin(uid))) return json({ error: "Accès refusé : réservé aux administrateurs" }, 403);
+        return json(await reconcileStars(uid));
+      }
+      // ----- Telegram Stars : contact de test (un seul à la fois, administrateur uniquement) -----
+      case "stars_test_set": {
+        if (!(await isAdmin(uid))) return json({ error: "Accès refusé : réservé aux administrateurs" }, 403);
+        const chatId = Number(body.chat_id);
+        if (!Number.isInteger(chatId) || typeof body.on !== "boolean") return json({ error: "Paramètres invalides" }, 400);
+        const { data: chat } = await db.from("chats").select("id,do_not_contact").eq("id", chatId).eq("user_id", uid).maybeSingle();
+        if (!chat) return json({ error: "Contact introuvable" }, 404);
+        if (body.on && chat.do_not_contact) return json({ error: "Ce contact a demandé à ne plus être contacté : il ne peut pas servir de contact de test." }, 400);
+        if (body.on) await db.from("chats").update({ stars_test: false }).eq("user_id", uid).eq("stars_test", true).neq("id", chatId);
+        const { data: row, error } = await db.from("chats").update({ stars_test: body.on }).eq("id", chatId).eq("user_id", uid).select("id,stars_test").single();
+        if (error) throw new Error(error.message);
+        return json({ ok: true, chat_id: row.id, stars_test: row.stars_test });
       }
       // ----- Telegram Stars : remboursement à l'initiative du propriétaire -----
       case "stars_refund": {
