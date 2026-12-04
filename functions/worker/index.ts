@@ -7,13 +7,16 @@ Deno.serve(async (req) => {
 
   const started = Date.now();
   const results: Record<string, number> = {};
-  // On boucle tant qu'il reste des réponses dues, dans la limite de ~50 s
-  while (Date.now() - started < 50_000) {
-    const { data, error } = await db.rpc("claim_due_replies", { p_limit: 10 });
+  // Processus séquentiel pour respecter la limite de 2 requêtes simultanées NoTrack.
+  // Fenêtre courte : permet de laisser finir une requête de 40 s avant le prochain cron d'une minute.
+  while (Date.now() - started < 12_000) {
+    const { data, error } = await db.rpc("claim_due_replies", { p_limit: 1 });
     if (error) { console.error(error); break; }
     if (!data?.length) break;
-    const out = await Promise.all(data.map((r: any) => processReply(r).catch((e) => { console.error(e); return "error"; })));
-    for (const o of out) results[o] = (results[o] ?? 0) + 1;
+    for (const r of data) {
+      const outcome = await processReply(r).catch((e) => { console.error(e); return "error"; });
+      results[outcome] = (results[outcome] ?? 0) + 1;
+    }
   }
   return new Response(JSON.stringify(results), { headers: { "Content-Type": "application/json" } });
 });
