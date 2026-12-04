@@ -1783,19 +1783,24 @@ async function loadCommercialDashboard(days) {
 // Aperçus & ventes : offres en Stars, conditions, budget IA.
 async function loadStarsPanel() {
   const box = $("#stars-panel"); if (!box) return;
-  const s = state.settings || {};
-  let offers = [], media = [];
+  let s = state.settings || {};
+  const isAdmin = !!state.overview?.profile?.is_admin;
+  let offers = [], media = [], saved = null;
   try {
-    [offers, media] = await Promise.all([
+    [offers, media, saved] = await Promise.all([
       q(sb.from("star_offers").select("id,title,description,star_count,delivery,active,adult_only,star_offer_media(media_id,position)").order("star_count")),
       q(sb.from("media_items").select("id,storage_path,tier,caption,active").eq("tier", "paid").order("id")),
+      // Valeurs réellement enregistrées (le statut affiché ne dépend jamais d'un état local).
+      q(sb.from("bot_settings").select("stars_enabled,stars_terms_text,stars_support_text,ai_daily_max_calls,ai_daily_budget_usd,ai_price_per_mtok").maybeSingle()),
     ]);
+    if (saved) { s = Object.assign(state.settings ?? (state.settings = {}), saved); }
   } catch (e) { box.innerHTML = `<h2>Ventes en Telegram Stars</h2><p class="hint">Indisponible tant que la migration Stars n'est pas appliquée.</p>`; return; }
   const mediaName = (m) => esc(m.caption || String(m.storage_path).split("/").pop());
   box.innerHTML = `<div class="panel-head"><div><h2>Ventes en Telegram Stars</h2><p>Le contact paie sans quitter Telegram. Rien n'est livré avant la confirmation officielle de Telegram.</p></div>
       <span class="tag ${s.stars_enabled ? "ok" : "warn"}">${s.stars_enabled ? "Activé" : "Désactivé"}</span></div>
     <p class="hint">Une offre n'est présentée que si le contact demande explicitement un prix ou un achat, jamais après un refus (sauf nouvelle demande de sa part). « Média payant » : les photos restent floutées par Telegram jusqu'au paiement. « Pack après paiement » : bouton de paiement Telegram, livraison dès la confirmation. Les contenus marqués 18+ ne sont jamais vendus en Stars.</p>
-    <form id="stars-settings" class="field">
+    ${isAdmin ? "" : `<p class="hint">Seul un administrateur peut modifier ces réglages.</p>`}
+    <form id="stars-settings" class="field"><fieldset style="border:0;padding:0;margin:0" ${isAdmin ? "" : "disabled"}>
       <label style="display:flex;gap:10px;align-items:center"><input type="checkbox" id="st-enabled" ${s.stars_enabled ? "checked" : ""}> Activer les offres en Stars (mode Automatique)</label>
       <label for="st-terms">Conditions d'achat (affichées avant l'achat et via /terms)</label>
       <textarea id="st-terms" rows="2" maxlength="600" placeholder="Contenus numériques livrés dans la discussion après paiement. Aide : /paysupport">${esc(s.stars_terms_text || "")}</textarea>
@@ -1808,7 +1813,7 @@ async function loadStarsPanel() {
       </div>
       <p class="hint">Sans tarif, les tokens sont mesurés mais aucun coût n'est inventé. Au-delà d'un plafond, aucune génération IA : les messages sont conservés et tu es prévenu.</p>
       <button class="btn-primary" type="submit">Enregistrer</button>
-    </form>
+    </fieldset></form>
     <h3 style="margin-top:16px">Offres</h3>
     <div id="st-offers">${offers.length ? offers.map((o) => `<div class="panel" style="padding:10px;margin:8px 0">
       <div class="row" style="justify-content:space-between"><strong>${esc(o.title)} — ${o.star_count} ⭐</strong>
@@ -1834,7 +1839,14 @@ async function loadStarsPanel() {
     const patch = { stars_enabled: $("#st-enabled").checked, stars_terms_text: $("#st-terms").value.trim() || null, stars_support_text: $("#st-support").value.trim() || null,
       ai_daily_max_calls: num($("#st-maxcalls").value), ai_daily_budget_usd: num($("#st-maxusd").value), ai_price_per_mtok: $("#st-price").value.trim() || null };
     if (patch.ai_price_per_mtok && !/^\s*\d+(\.\d+)?\s*\/\s*\d+(\.\d+)?\s*$/.test(patch.ai_price_per_mtok)) return toast("Tarif attendu sous la forme entrée/sortie, ex. 0.8/4", true);
-    try { await q(sb.from("bot_settings").update(patch).eq("user_id", state.session.user.id)); Object.assign(state.settings ?? {}, patch); toast("Réglages Stars et budget enregistrés"); loadStarsPanel(); } catch (err) { fail(err); }
+    // Écriture via l'Edge Function (administrateur, validation serveur). Le statut affiché vient de la ligne réellement enregistrée.
+    const btn = e.submitter; if (btn) btn.disabled = true;
+    try {
+      const r = await api("stars_settings_save", patch);
+      state.settings = Object.assign(state.settings ?? {}, r.settings);
+      toast(r.settings.stars_enabled ? "Réglages enregistrés : ventes Stars activées" : "Réglages enregistrés : ventes Stars désactivées");
+      loadStarsPanel();
+    } catch (err) { fail(err); if (btn) btn.disabled = false; }
   });
   $("#st-new").addEventListener("submit", async (e) => {
     e.preventDefault();

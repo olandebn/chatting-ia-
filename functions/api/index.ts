@@ -1,5 +1,6 @@
 // Relais IA — actions du tableau de bord qui passent par Telegram ou le service role
 import { authUser, CORS, db, json, loadAccount, sendBusiness, tg, cfg, setCfg, SUPABASE_URL } from "./core.ts";
+import { saveStarsSettings, STARS_SETTINGS_COLUMNS } from "./stars_settings.ts";
 
 const ALLOWED_UPDATES = [
   "message", "callback_query", "business_connection", "business_message",
@@ -55,6 +56,18 @@ Deno.serve(async (req) => {
         return json({ ok: true });
       }
 
+      // ----- Telegram Stars : réglages de vente et budget IA (administrateur uniquement) -----
+      case "stars_settings_save": {
+        const r = await saveStarsSettings({
+          isAdmin,
+          async update(id, patch) {
+            const { data, error } = await db.from("bot_settings").update(patch).eq("user_id", id).select(STARS_SETTINGS_COLUMNS).maybeSingle();
+            if (error) throw new Error(error.message);
+            return data;
+          },
+        }, uid, body);
+        return r.status === 200 ? json({ ok: true, settings: r.settings }) : json({ error: r.error }, r.status);
+      }
       // ----- Telegram Stars : remboursement à l'initiative du propriétaire -----
       case "stars_refund": {
         const { data: o } = await db.from("star_orders").select("id,status,delivery,telegram_payment_charge_id,payer_tg_id,star_count,chat_id")
