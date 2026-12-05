@@ -48,5 +48,14 @@ export function parsePrice(raw: string | null): Price | null {
   return m ? { inPerMTok: Number(m[1]), outPerMTok: Number(m[2]) } : null;
 }
 
+/** Ligne ai_usage d'un appel réussi. estimated_usd est NOT NULL (défaut 0) en base : sans tarif configuré on l'omet,
+ *  sinon l'insertion échoue, aucun appel n'est compté et le plafond quotidien d'appels ne se déclenche jamais (audit V6). */
+export function usageRow(base: { user_id: string; chat_id: number | null; provider: string; model: string; reply_id?: number | null }, tokensIn: number | null, tokensOut: number | null, price: Price | null): Record<string, unknown> {
+  const row: Record<string, unknown> = { ...base, tokens_in: tokensIn, tokens_out: tokensOut, outcome: "ok" };
+  const usd = costUsd(tokensIn, tokensOut, price);
+  if (usd !== null) row.estimated_usd = usd;
+  return row;
+}
+
 /** Délai maximal d'attente d'une réponse en file : au-delà, la réponse est abandonnée (le message reste visible). */
 export const MAX_QUEUE_HOURS = 24;

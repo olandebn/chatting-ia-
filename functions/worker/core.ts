@@ -5,7 +5,7 @@ import { type ActionLog, type Deps, runTurn, TelegramSendError, type TurnState }
 import { generateWithFallback, ProviderUnavailable } from "./providers.ts";
 import type { Delivery, MediaItem } from "./actions.ts";
 import type { Msg } from "./understand.ts";
-import { budgetAllows, circuitAfter, circuitAllows, costUsd, MAX_QUEUE_HOURS, parsePrice, type ProviderState } from "./budget.ts";
+import { budgetAllows, circuitAfter, circuitAllows, costUsd, MAX_QUEUE_HOURS, parsePrice, type ProviderState, usageRow } from "./budget.ts";
 import { nextStatus, type ContactStatus } from "./commercial.ts";
 import { isAuthorizedTestChat, presentStarsOffer, type StarOffer, starsActiveFor } from "./stars.ts";
 import { annotateForModel } from "./truth.ts";
@@ -353,10 +353,7 @@ async function logUsage(a: Account, chat: any, provider: string, model: string, 
   const tokens_out = tout !== null && tout !== undefined && Number.isFinite(Number(tout)) ? Number(tout) : null;
   // Coût calculé uniquement avec un tarif configuré (« entrée/sortie » USD par million de tokens) : aucun tarif inventé.
   const price = parsePrice(a.settings?.ai_price_per_mtok ?? (await cfg(`ai_price_${provider}`)));
-  const { error } = await db.from("ai_usage").insert({
-    user_id: a.user_id, chat_id: chat.id, provider, model, tokens_in, tokens_out,
-    estimated_usd: costUsd(tokens_in, tokens_out, price), outcome: "ok",
-  });
+  const { error } = await db.from("ai_usage").insert(usageRow({ user_id: a.user_id, chat_id: chat.id, provider, model }, tokens_in, tokens_out, price));
   if (error) console.error("ai_usage", error.message);
 }
 

@@ -108,7 +108,7 @@ const CLAIMS: { kind: ClaimKind; re: RegExp }[] = [
   { kind: "payment_received", re: r(/\b(j['’]?ai (?:bien )?re[çc]u ton (?:paiement|argent|virement)|paiement (?:bien )?(?:re[çc]u|valid[ée]|confirm[ée])|c['’]est (?:bien )?pay[ée]|merci pour ton (?:achat|paiement))\b/) },
   { kind: "delivered", re: r(/\b(c['’]est d[ée]bloqu[ée]|je (?:t['’]?ai |viens de )d[ée]bloqu[ée]|tu as (?:maintenant )?acc[eè]s|ton acc[eè]s est (?:activ[ée]|ouvert)|c['’]est livr[ée])\b/) },
   { kind: "notification", re: r(/\b(je (?:t['’]?ai|viens de te) (?:notifi[ée]|envoy[ée] une notif)|tu as d[ûu] recevoir une notif)\b/) },
-  { kind: "network_issue", re: r(/\b(r[ée]seau (?:est )?(?:vraiment )?(?:capricieux|nul|pourri|lent)|(?:probl[eè]me|souci|bug) (?:de |du )?(?:r[ée]seau|connexion|t[ée]l[ée]phone|appli|telegram)|[çc]a (?:ne )?(?:veut pas |pas )?(?:passe|charge) pas|mon t[ée]l[ée]phone (?:bug|beugue|plante)|telegram (?:bug|beugue|plante))\b/) },
+  { kind: "network_issue", re: r(/\b(r[ée]seau (?:est )?(?:vraiment )?(?:capricieux|nul|pourri|lent)|(?:probl[eè]me|souci|bug) (?:de |du )?(?:r[ée]seau|connexion|t[ée]l[ée]phone|appli|telegram)|[çc]a (?:ne )?(?:veut pas |pas )?(?:passe|charge) pas|mon t[ée]l[ée]phone (?:bug|beugue|plante)|telegram (?:bug|beugue|plante)|(?:le )?syst[eè]me a d[ûu] (?:bug|beug)[a-zé]*|a d[ûu] (?:bugu|beugu)er|(?:les |parfois les )?notifications? (?:tardent|ne (?:marchent|s'affichent|arrivent) pas|bug))\b/) },
   // Appels (audio ou vidéo) : le personnage ne peut ni appeler ni être appelé, ni « voir passer » un appel, ni garder un numéro.
   { kind: "call", re: r(/\b(je (?:te |t['’])(?:appellerai|rappellerai|rappelle)|je (?:te |t['’])appelle(?! (?:mon|ma|b[ée]b[ée]|ch[ée]ri)|\s*sur)|je vais (?:te |t['’])(?:appeler|rappeler)|tu peux m['’]appeler|appelle[- ]moi|on (?:peut |pourra |va )?s['’]appeler|(?:pas|rien) vu (?:passer )?(?:l['’]|ton |d['’]|un )appel|j['’]ai (?:rat[ée]|manqu[ée]) (?:ton |l['’]|un )appel|je (?:note|garde|enregistre|prends|retiens) ton (?:num[ée]ro|t[ée]l)|appel vid[ée]o (?:ce soir|demain|bient[ôo]t|plus tard))\b/) },
   { kind: "meeting", re: r(/\b(je (?:vais|peux|veux) (?:venir|passer) te voir|viens (?:chez moi|me voir)|on (?:se voit|se retrouve|se rencontre) (?:ce soir|demain|chez moi|en vrai|bient[ôo]t)|je t['’]?attends (?:chez moi|[àa] la maison|dans mon lit)|rendez[- ]vous (?:ce soir|demain|chez))\b/) },
@@ -118,6 +118,12 @@ const CONTACT_DETAILS = /(?:\+?\d[\d .-]{7,}\d)|[\w.+-]+@[\w-]+\.[\w.]+/;
 const PHOTO_DEICTIC = r(/(?:^(?:re)?voil[àa]\b|^voici\b|^tiens\b|\bla (?:re)?voil[àa]\b|\bla voici\b|c'est celle[- ]l[àa]|\bregarde (?:plus haut|au[- ]dessus|bien|ton historique|dans (?:le|ta|la) (?:chat|conv|discussion))|\bscroll|\bremonte (?:la|dans la|un peu)|\bv[ée]rifi[ée]? (?:bien )?ton historique|\bhistorique de messages|\btu (?:la |les |l')?vois (?:bien )?maintenant|\btu peux (?:v[ée]rifier|regarder)|^(?:alors |bon |ok |bah )?regarde\b|📸|\ble lien ne (?:doit|marche|fonctionne)|\bessaie de (?:cliquer|regarder|recharger))/);
 // Promesse d'envoi d'une photo (seulement tenue si une photo part réellement avec le message).
 const PHOTO_PROMISE = r(/\b(?:je (?:te |t')(?:la |l'|les |en )?(?:r?envoie|montre)(?! (?:des |un |plein de |gros )?(?:bisous?|c[aâ]lins?|kiss|baisers?|gros bisous))|je (?:la |l'|les )(?:te )?(?:r?envoie|montre)|je vais (?:te |t')?(?:la |l'|les |en )?(?:r?envoyer|montrer)|j'y pense|je m'en occupe|je te pr[ée]pare (?:une|un|des|quelque)|[çc]a arrive (?:tr[eè]s )?(?:bient[ôo]t|vite|tout de suite)|[çc]a vaut le coup d'attendre|(?:tout de suite|juste apr[eè]s|dans (?:une|deux|2|5|quelques) (?:minutes?|secondes?|min|sec))(?=[^.!?]*$))/);
+// Promesse d'envoi explicite (« je t'envoie ça », « je t'en envoie une », « ti mando la foto », « I'll send you one ») :
+// le personnage ne peut rien envoyer d'autre que du texte ou un média réel joint par le système.
+// Faux sans média joint, même si la conversation n'a pas été reconnue comme « parlant de photo ». Bisous, câlins, courage… exclus.
+const NOT_MEDIA = String.raw`(?:un |une |des |plein de |gros |mille |tous mes |toutes mes )?(?:bisous?|c[aâ]lins?|kiss|baisers?|courage|force|pens[ée]es?|ondes|c(?:œ|oe)urs?|love|tendresse|douceur|[ée]nergie|good vibes|hugs?|kisses?|baci|besos?)`;
+const STRONG_PROMISE = new RegExp(String.raw`(?:\bje (?:te |t')(?:la |l'|les )?(?:r?envoie|montre)(?! ${NOT_MEDIA})(?= (?:[çc]a|une?|la|le|les|celle|celui|tout de suite|direct|maintenant|alors|vite|de suite|toute?)\b)|\bje (?:te |t')en (?:r?envoie|montre)\b(?! ${NOT_MEDIA})|\bje (?:te |t')(?:la |l'|les )?(?:r?envoie|montre)\s*(?:[🤭😘🥰😊📸😉💕❤️]|$)|\b(?:ti mando|te mando|te env[ií]o|i(?:'ll| will) send|sending you|let me send|here(?:'s| is) (?:my|a|the) (?:photo|pic|picture|selfie))\b(?! ${NOT_MEDIA}))`, "iu");
+
 // Affirmer que la personne a reçu la photo (jamais sans confirmation de sa part).
 const RECEIPT = r(/\b(?:tu (?:l'as|les as) (?:bien |d[ée]j[àa] )?(?:re[çc]ue?s?|eue?s?|vue?s?)|tu as (?:bien )?re[çc]u (?:la|ma|les|mes)|elle est (?:bien )?(?:partie|arriv[ée]e)|donc tu l'as)\b/);
 const PHOTO_NOUN = r(/\b(?:photos?|selfies?|images?|pics?|aper[çc]us?|vid[ée]os?|contenus?|surprises?)\b/);
@@ -132,6 +138,7 @@ export function photoClaimKinds(text: string, photoContext: boolean): ClaimKind[
     if (CLAIMS.find((c) => c.kind === "photo_sent")!.re.test(low)) out.add("photo_sent");
     if (photoContext && PHOTO_DEICTIC.test(low)) out.add("photo_sent");
     if ((photoContext || PHOTO_NOUN.test(low)) && PHOTO_PROMISE.test(low)) out.add("photo_promise");
+    if (STRONG_PROMISE.test(low)) out.add("photo_promise");
     if (!low.includes("?") && RECEIPT.test(low)) out.add("receipt_assumed");
     if (PREVIEW_REF.test(low)) out.add("preview_referenced");
   }
@@ -147,7 +154,11 @@ export type ClaimContext = {
   photoContext?: boolean;     // la conversation porte sur une photo : « voilà », « tiens » désignent une photo
   receiptConfirmed?: boolean; // la personne vient de confirmer avoir reçu la photo
   realMediaSent?: boolean;    // un média est réellement parti (confirmé par Telegram) et la personne n'a pas dit ne rien avoir reçu
+  callContext?: boolean;      // la personne demande un appel / une rencontre : toute acceptation ou excuse est fausse
 };
+// Réponses vues en production à « je peux t'appeler ? » : « Pourquoi pas, ça me va », « on peut faire un appel vocal ici »,
+// « je n'ai pas entendu », « j'étais pas branchée », « pas de caméra… juste des voix ». Le personnage n'appelle jamais.
+const CALL_ACCEPT = new RegExp(String.raw`\b(?:pourquoi pas|[çc]a me va|avec plaisir|carr[ée]ment|on (?:peut|pourrait|va) (?:faire|essayer|s'appeler)|tu veux qu'on (?:essaie|s'appelle)|appel (?:vocal|vid[ée]o) ici|je (?:n'ai|n'avais) pas (?:entendu|vu)|(?:pas|plus) branch[ée]e|j'[ée]tais (?:occup[ée]e|pas l[àa])|pas de cam[ée]ra|juste des (?:photos et des )?voix|on se (?:voit|retrouve)|je (?:serai|suis) dispo)\b`, "iu");
 export type ClaimResult = { text: string; violations: ClaimKind[] };
 
 function sentences(t: string): string[] {
@@ -171,6 +182,7 @@ export function validateClaims(text: string, c: ClaimContext): ClaimResult {
     for (const cl of CLAIMS) if (cl.re.test(s) && !allowed(cl.kind)) { violations.add(cl.kind); ok = false; }
     for (const k of photoClaimKinds(s, !!c.photoContext)) if (!allowed(k)) { violations.add(k); ok = false; }
     if (CONTACT_DETAILS.test(s.replace(/https?:\/\/\S+/g, ""))) { violations.add("contact_details"); ok = false; }
+    if (c.callContext && CALL_ACCEPT.test(s.replace(/[’`]/g, "'"))) { violations.add("call"); ok = false; }
     // « délivré / débloqué » n'est jamais affirmé par l'IA : la livraison est un fait système.
     return ok;
   });

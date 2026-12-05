@@ -135,7 +135,8 @@ export function decideTurn(s: TurnState): Plan {
   const facts = conversationFacts(s.recent);
   plan.facts = facts;
   const paymentTopic = intent === "purchase_claimed" || intent === "payment_problem" || s.confirmedPayments.length > 0;
-  const pendingFollowUp = a.followUp && !!facts.pendingRequest;
+  // « de devant », « dans le miroir » juste après une demande non satisfaite : c'est la précision de cette demande.
+  const pendingFollowUp = (a.followUp || a.photoSpec.length > 0) && !!facts.pendingRequest;
   plan.photoTalk = a.media === "photo" || a.notReceived || pendingFollowUp || facts.falseClaims > 0 || !!facts.pendingRequest;
   if (facts.falseClaims > 0) {
     plan.guidance.push(`FAIT SYSTÈME : ${facts.falseClaims} de tes messages précédents annonçaient ou promettaient une photo (« voilà », « je te la renvoie »…), mais AUCUNE photo n'est partie. Ne dis jamais qu'une photo est partie ou a été reçue, ne dis pas de regarder plus haut, ne promets pas de l'envoyer ou de la renvoyer.`);
@@ -167,6 +168,10 @@ export function decideTurn(s: TurnState): Plan {
   if (a.whatsapp) {
     plan.guidance.push("WhatsApp, Snapchat, numéro de téléphone ou e-mail : tu n'en donnes pas et tu ne peux rien faire là-bas. Dis simplement que tu préfères rester ici sur Telegram. N'invente aucun problème de réseau.");
     plan.fallback = "whatsapp";
+  }
+  if (a.lang && a.lang !== "fr") {
+    const name = { en: "anglais", it: "italien", es: "espagnol" }[a.lang];
+    plan.guidance.push(`La personne écrit en ${name} : réponds en ${name}, simplement, même si la conversation était en français avant.`);
   }
   if (a.call) {
     plan.guidance.push("Appel (audio ou vidéo) : tu ne peux ni appeler ni être appelée, et tu n'as vu passer aucun appel. Dis-le simplement et gentiment, une seule fois. Ne promets jamais de rappeler plus tard et n'invente aucune excuse (occupée, réseau, pas vu l'appel).");
@@ -412,6 +417,7 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
       linkInThisMessage: false, paymentConfirmed: false, realSendFailure: false,
       photoContext: plan.photoTalk || plan.context === "media_request", receiptConfirmed: plan.analysis.receivedConfirmed,
       realMediaSent: !!plan.facts?.hadRealMedia && (plan.facts?.nonReceiptCount ?? 0) === 0,
+      callContext: !!(plan.analysis.call || plan.analysis.meeting),
     };
     const v = validateClaims(text, ctx);
     if (v.violations.length) {
