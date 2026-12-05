@@ -161,7 +161,17 @@ Légende : **[V]** fait vérifié (données, journaux ou rejeu du code) · **[H]
 - **Conséquences.**
   - Oublis : prénom, refus passés, ce qui a déjà été envoyé avant la fenêtre.
   - La section « Résumé » de la fiche contact reste toujours vide.
-- **Correction.** **Non réalisée dans cette passe.** Conception proposée au § 6.
+- **Correction (faite).** Nouveau module pur `memory.ts`, branché dans `core.ts`, sans migration ni changement RLS, dans la table existante.
+  - Faits confirmés : prénom déclaré, langue stable sur les derniers messages.
+  - Informations incertaines : un surnom dit une seule fois.
+  - Préférences de forme : réponses courtes, peu d'emojis, vouvoiement.
+  - Demande en attente : photo demandée et jamais partie, prouvé par l'historique système.
+  - Erreurs passées et sujets clos : arrêt, refus d'achat, appel, rencontre, autre messagerie.
+  - Expiration : 30 jours (données personnelles), 90 jours (sujets clos), 48 h (demande en attente).
+  - Aucun numéro, e-mail, âge, adresse, santé ni texte libre n'est stocké.
+  - Mise à jour après chaque tour, sans appel IA ; une erreur n'empêche jamais la réponse.
+  - Résumé lisible dans la fiche contact, effaçable par le propriétaire.
+  - 12 tests sur données synthétiques.
 
 ### 7. Réponse dans la mauvaise langue [V]
 - **Exemple C-14.** Contact anglophone : 11 réponses en français sur 31.
@@ -240,6 +250,7 @@ Telegram → `telegram-webhook` (v15) → `messages` + `replies` (anti-rebond `d
 | Suite | Avant (code de `main`) | Après (cette branche) |
 |---|---|---|
 | Tests existants du worker (74) | 74 / 74 | 74 / 74 |
+| Mémoire structurée `memory_test.ts` (12) | — | 12 / 12 |
 | Laboratoire synthétique `scenario_lab_test.ts` (60 tests dont 59 scénarios) | **35 / 60** | **60 / 60** |
 | Jeu réel étiqueté, hors dépôt : demandes de photo | 35 / 61 | 58 / 61 |
 | Jeu réel : faux positifs | 3 / 26 | 1 / 26 |
@@ -274,11 +285,7 @@ Telegram → `telegram-webhook` (v15) → `messages` + `replies` (anti-rebond `d
 
 ## 6. Améliorations non réalisées dans cette passe (proposées)
 
-1. **Mémoire structurée par contact**, dans la table existante `contact_memory`, sans migration.
-   - Contenu : faits confirmés (prénom donné, langue), préférences, demande en attente, erreurs passées (photo non partie), sujets à ne plus aborder (offre refusée, appel refusé).
-   - Expiration à 30 jours.
-   - Ni données sensibles ni coordonnées.
-   - Écriture par le worker : extraction déterministe, sans appel IA supplémentaire.
+1. ~~Mémoire structurée par contact~~ : réalisée (anomalie 6).
 2. **Page « Qualité IA »** dans le tableau de bord, réutilisant la grille du § 2 (une vue SQL) :
    - score, tendances, anomalies par type ;
    - exemple anonymisé ouvrable ;
@@ -296,6 +303,7 @@ Telegram → `telegram-webhook` (v15) → `messages` + `replies` (anti-rebond `d
 - `functions/worker/engine.ts` : `callContext`, consigne de langue, précision après demande en attente.
 - `functions/worker/budget.ts` + `core.ts` : journal des appels IA réussis (`usageRow`).
 - `functions/worker/scenario_lab_test.ts` : nouveau laboratoire de scénarios.
+- `functions/worker/memory.ts` + `memory_test.ts` + `core.ts` : mémoire structurée par contact (lecture dans le prompt, mise à jour après chaque tour).
 - `docs/AUDIT_IA_V6.md` : ce rapport.
 
 Aucune migration, aucune modification RLS, aucun changement des limites de photos gratuites, des protections Stars ou des droits.

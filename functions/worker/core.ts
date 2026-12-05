@@ -5,6 +5,7 @@ import { type ActionLog, type Deps, runTurn, TelegramSendError, type TurnState }
 import { generateWithFallback, ProviderUnavailable } from "./providers.ts";
 import type { Delivery, MediaItem } from "./actions.ts";
 import type { Msg } from "./understand.ts";
+import { memoryPromptLines, memoryRow, parseMemory, sameMemory, updateMemory } from "./memory.ts";
 import { budgetAllows, circuitAfter, circuitAllows, costUsd, MAX_QUEUE_HOURS, parsePrice, type ProviderState, usageRow } from "./budget.ts";
 import { nextStatus, type ContactStatus } from "./commercial.ts";
 import { isAuthorizedTestChat, presentStarsOffer, type StarOffer, starsActiveFor } from "./stars.ts";
@@ -153,7 +154,7 @@ export async function generateReply(a: Account, chat: any, noSalesLinks = false,
     : ((await cfg("anthropic_model")) || "claude-haiku-5-5");
 
   const since = new Date(Date.now() - 30 * 864e5).toISOString();
-  const [{ data: hist }, { data: instr }, { data: ex }, { data: links }] = await Promise.all([
+  const [{ data: hist }, { data: instr }, { data: ex }, { data: links }, { data: mem }] = await Promise.all([
     db.from("messages").select("role, text, created_at").eq("chat_id", chat.id).gte("created_at", since)
       .order("created_at", { ascending: false }).limit(40),
     a.plan.learning
@@ -166,6 +167,8 @@ export async function generateReply(a: Account, chat: any, noSalesLinks = false,
     a.plan.buy && a.settings?.buy_enabled && !noSalesLinks
       ? db.from("links").select("title, url, price_label, description").eq("user_id", a.user_id).eq("active", true)
       : Promise.resolve({ data: [] as any[] }),
+    // Mémoire structurée du contact (V6) : faits vérifiés, sujets clos. Une erreur de lecture n'empêche jamais la réponse.
+    db.from("contact_memory").select("facts").eq("chat_id", chat.id).maybeSingle(),
   ]);
 
   const history = (hist ?? []).reverse();
@@ -199,6 +202,8 @@ export async function generateReply(a: Account, chat: any, noSalesLinks = false,
   if (s.persona) parts.push(`Présentation et contexte du propriétaire :\n${s.persona}`);
   if ((instr ?? []).length)
     parts.push(`Consignes du propriétaire (prioritaires) :\n${(instr ?? []).map((i: any) => `- ${i.text}`).join("\n")}`);
+  const memLines = memoryPromptLines(parseMemory(mem?.facts));
+  if (memLines.length) parts.push(memLines.join("\n"));
   if ((ex ?? []).length)
     parts.push(
       `Exemples de vraies réponses du propriétaire, pour imiter son style (pas leur contenu) :\n` +
@@ -483,6 +488,9 @@ export async function processReply(reply: any): Promise<string> {
     return "failed";
   }
 
+  // Mémoire structurée (V6) : mise à jour après chaque tour, à partir de l'historique et des preuves système.
+  await refreshMemory(a, chat, state.recent);
+
   if (result.outcome === "failed" && result.providerError) {
     return await handleProviderFailure(a, chat, reply, result.providerError, finish);
   }
@@ -540,6 +548,23 @@ export async function processReply(reply: any): Promise<string> {
     await db.rpc("schedule_reply", { p_user: a.user_id, p_chat: chat.id, p_due: new Date(Date.now() + debounce * 1000).toISOString() });
   }
   return "sent";
+}
+
+// ---------- V6 : mémoire structurée par contact ----------
+// Déterministe, sans appel IA, écrite par le service (le propriétaire peut la lire et l'effacer depuis la fiche).
+// Jamais bloquante : une erreur est journalisée et la conversation continue.
+async function refreshMemory(a: Account, chat: any, recent: Msg[]) {
+  try {
+    const { data, error } = await db.from("contact_memory").select("facts").eq("chat_id", chat.id).maybeSingle();
+    if (error) throw error;
+    const prev = parseMemory(data?.facts);
+    const next = updateMemory(prev, recent);
+    if (data && sameMemory(prev, next)) return;
+    const { error: e2 } = await db.from("contact_memory").upsert(memoryRow(chat.id, a.user_id, next), { onConflict: "chat_id" });
+    if (e2) throw e2;
+  } catch (e) {
+    console.error("contact_memory", (e as Error)?.message ?? e);
+  }
 }
 
 // ---------- Moteur V4 : chargement de l'état d'un tour ----------
