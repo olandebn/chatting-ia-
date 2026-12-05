@@ -224,3 +224,27 @@ export function matchStarTransactions(txs: StarTx[], orders: ReconOrder[]): Reco
   }
   return out;
 }
+
+// ---------- Envoi manuel d'une offre au compte de test (bouton du tableau de bord) ----------
+export type ManualTestInput = {
+  isAdmin: boolean;
+  allowedTgId: number | null;          // bot_settings.stars_test_tg_user_id : saisi explicitement par l'administrateur
+  chat: { tg_chat_id: number; do_not_contact: boolean } | null;
+  offer: StarOffer | null;
+  hasConnection: boolean;
+};
+/** null = envoi autorisé ; sinon la raison du refus. Aucune exception : ce n'est jamais envoyé à un autre contact. */
+export function manualTestSendRefusal(p: ManualTestInput): string | null {
+  if (!p.isAdmin) return "Accès refusé : réservé aux administrateurs";
+  if (!p.allowedTgId) return "Aucun identifiant Telegram de test autorisé : renseigne-le dans Aperçus & ventes";
+  if (!p.chat) return "Contact introuvable";
+  if (Number(p.chat.tg_chat_id) !== Number(p.allowedTgId)) return "Ce contact n'est pas le compte de test autorisé : aucun envoi";
+  if (p.chat.do_not_contact) return "Ce contact a demandé à ne plus être contacté";
+  if (!p.offer) return "Offre introuvable";
+  if (!p.hasConnection) return "Connexion Telegram Business indisponible";
+  return offerSellable(p.offer);
+}
+/** Le mode test automatique ne s'applique qu'au compte explicitement autorisé. */
+export function isAuthorizedTestChat(chatIsTest: boolean, chatTgId: number, allowedTgId: number | null): boolean {
+  return chatIsTest && !!allowedTgId && Number(chatTgId) === Number(allowedTgId);
+}

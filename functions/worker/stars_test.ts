@@ -5,7 +5,7 @@ import { assert, assertEquals } from "jsr:@std/assert@1";
 import { type ActionLog, type Deps, runTurn, type StatusEvent, TelegramSendError, type TurnState } from "./engine.ts";
 import type { Msg } from "./understand.ts";
 import { type CommercialState, detectDoNotContact, detectRefusal, isAckOnly, nextStatus } from "./commercial.ts";
-import { handlePaymentUpdate, matchStarTransactions, type PaymentDeps, paymentDiagnostic, presentStarsOffer, type ReconOrder, starsActiveFor, type StarOffer, type StarOrder } from "./stars.ts";
+import { handlePaymentUpdate, isAuthorizedTestChat, manualTestSendRefusal, matchStarTransactions, type PaymentDeps, paymentDiagnostic, presentStarsOffer, type ReconOrder, starsActiveFor, type StarOffer, type StarOrder } from "./stars.ts";
 import { circuitAfter, circuitAllows, costUsd, parsePrice, type ProviderState } from "./budget.ts";
 
 const T0 = Date.parse("2026-12-06T20:00:00Z");
@@ -426,4 +426,67 @@ Deno.test("diagnostic : seuls les noms de champs sont conservés, jamais le cont
   assertEquals(d.business, true);
   assert(!JSON.stringify(d).includes("secret") && !JSON.stringify(d).includes("\"p\""));
   assertEquals(paymentDiagnostic({ update_id: 3, nouveau_type: {} })!.update_keys, ["update_id", "nouveau_type"]);
+});
+
+// ================= Envoi manuel d'une offre au compte de test =================
+const TEST_ID = 7000001, CLIENT_ID = 8123456;
+const okInput = { isAdmin: true, allowedTgId: TEST_ID, chat: { tg_chat_id: TEST_ID, do_not_contact: false }, offer: OFFER, hasConnection: true };
+
+Deno.test("envoi de test : seul un administrateur, vers le seul identifiant Telegram autorisé", () => {
+  assertEquals(manualTestSendRefusal(okInput), null);
+  assert(manualTestSendRefusal({ ...okInput, isAdmin: false })!.includes("administrateurs"));
+  assert(manualTestSendRefusal({ ...okInput, allowedTgId: null })!.includes("Aucun identifiant"));
+  // Un vrai client n'est jamais contacté, même par un administrateur.
+  assert(manualTestSendRefusal({ ...okInput, chat: { tg_chat_id: CLIENT_ID, do_not_contact: false } })!.includes("pas le compte de test"));
+  assert(manualTestSendRefusal({ ...okInput, chat: { tg_chat_id: TEST_ID, do_not_contact: true } })!.includes("ne plus être contacté"));
+  assert(manualTestSendRefusal({ ...okInput, hasConnection: false })!.includes("Business"));
+  assert(manualTestSendRefusal({ ...okInput, offer: { ...OFFER, adult_only: true } }) !== null);
+  assert(manualTestSendRefusal({ ...okInput, offer: { ...OFFER, active: false } }) !== null);
+  assert(manualTestSendRefusal({ ...okInput, offer: null }) !== null);
+});
+
+Deno.test("envoi de test : sendPaidMedia via la connexion Business, photo floutée, aucun double envoi", async () => {
+  const store = fakeStore(); const tgSim = fakeTelegram();
+  const deps = {
+    connectionId: "bc1", tgChatId: TEST_ID, tg: tgSim.tg,
+    async mediaUrl(ref: string) { return `https://signed.example/${ref}`; },
+    async openOrder(o: StarOffer, p: string) { return store.openOrder(o, p); },
+    async setOrderMessage() {}, async cancelOrder(id: string) { store.orders.get(id)!.status = "cancelled"; },
+  };
+  const first = await presentStarsOffer(deps, OFFER, null);
+  assert(first.ok);
+  const call = tgSim.calls[0];
+  assertEquals([call.method, call.body.business_connection_id, call.body.chat_id, call.body.star_count], ["sendPaidMedia", "bc1", TEST_ID, 250]);
+  assertEquals(call.body.protect_content, true);
+  // Deuxième clic (ou double clic simultané) : la commande ouverte bloque tout nouvel envoi.
+  const second = await presentStarsOffer(deps, OFFER, null);
+  assertEquals(second.ok, false);
+  assertEquals(!second.ok && second.alreadyOpen, true);
+  assertEquals(tgSim.calls.filter((c) => c.method === "sendPaidMedia").length, 1);
+  // Rien n'est livré avant l'événement officiel Telegram.
+  assertEquals(store.delivered.length, 0);
+  assertEquals([...store.orders.values()][0].status, "offered");
+});
+
+Deno.test("envoi de test → paiement officiel : déblocage par Telegram, commande payée une seule fois", async () => {
+  const store = fakeStore();
+  const o = store.openOrder(OFFER, "p_test") as StarOrder;
+  const upd = { update_id: 1, purchased_paid_media: { from: { id: TEST_ID }, paid_media_payload: "p_test" } };
+  await handlePaymentUpdate(upd, store.payment());
+  assertEquals(store.orders.get(o.id)!.status, "delivered"); // média payant : Telegram a débloqué la photo
+  assertEquals(store.delivered.length, 0); // le bot n'envoie aucune copie supplémentaire
+  assertEquals(store.paidHooks, 1);
+  await handlePaymentUpdate({ ...upd, update_id: 2 }, store.payment()); // même achat signalé deux fois
+  assertEquals(store.paidHooks, 1);
+});
+
+Deno.test("offres automatiques : restent coupées pour les clients, et le mode test exige l'identifiant autorisé", async () => {
+  assertEquals(isAuthorizedTestChat(true, TEST_ID, TEST_ID), true);
+  assertEquals(isAuthorizedTestChat(true, CLIENT_ID, TEST_ID), false); // un client marqué par erreur reste exclu
+  assertEquals(isAuthorizedTestChat(true, TEST_ID, null), false);
+  assertEquals(isAuthorizedTestChat(false, TEST_ID, TEST_ID), false);
+  const s = fakeStore(); const t = fakeTelegram(); const m = mock(s, t);
+  await runTurn(m, state({ starsEnabled: starsActiveFor(false, isAuthorizedTestChat(true, CLIENT_ID, TEST_ID)), batch: [contact("c'est combien ? je veux acheter")] }));
+  assertEquals(m.presented, 0);
+  assertEquals(t.calls.length, 0);
 });

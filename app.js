@@ -1732,14 +1732,25 @@ async function loadCommercialBox(c) {
     ]);
     if (state.selectedChat !== c.id || !document.body.contains(box)) return;
     const optout = !!c.commercial_optout;
+    // Envoi de test : administrateur ET contact = identifiant Telegram explicitement autorisé (revérifié par le serveur).
+    const testId = state.settings?.stars_test_tg_user_id;
+    const isTestAccount = !!state.overview?.profile?.is_admin && !!testId && String(c.tg_chat_id) === String(testId);
+    const testOffers = isTestAccount
+      ? await q(sb.from("star_offers").select("id,title,star_count,delivery,active,adult_only").eq("active", true).eq("adult_only", false).order("star_count")).catch(() => [])
+      : [];
+    if (state.selectedChat !== c.id || !document.body.contains(box)) return;
     box.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center"><strong>Statut commercial</strong>${statusTag(c.contact_status)}</div>
       <div class="v4-summary small">
         <span>Sollicitations commerciales : <strong>${optout ? "coupées" : "autorisées sur demande explicite"}</strong></span>
         ${c.do_not_contact ? `<span><strong>A demandé à ne plus être contacté</strong> (${fmtDate(c.do_not_contact_at)}) : aucun message automatique, sauf s'il reprend lui-même la conversation.</span>` : ""}
         ${c.commercial_optout_reason ? `<span>Raison : ${esc(c.commercial_optout_reason)}</span>` : ""}</div>
       <div class="row" style="gap:8px;margin-top:8px"><button class="btn-sm" id="v5-optout" type="button">${optout ? "Rétablir les propositions (s'il le demande)" : "Couper les sollicitations commerciales"}</button>
-        ${state.overview?.profile?.is_admin ? `<button class="btn-sm" id="v5-startest" type="button">${c.stars_test ? "Retirer du test Stars" : "Contact de test Stars"}</button>
-        ${c.stars_test ? `<button class="btn-sm" id="v5-reconcile" type="button">Vérifier les paiements Telegram</button>` : ""}` : ""}</div>
+        ${isTestAccount ? `<button class="btn-sm" id="v5-startest" type="button">${c.stars_test ? "Retirer du test Stars" : "Contact de test Stars"}</button>
+        <button class="btn-sm" id="v5-reconcile" type="button">Vérifier les paiements Telegram</button>` : ""}</div>
+      ${isTestAccount ? `<div class="row" style="gap:8px;margin-top:8px;align-items:center"><span class="tag signal">Compte de test autorisé</span>
+        <select id="v5-test-offer" style="max-width:260px">${testOffers.length ? testOffers.map((o) => `<option value="${o.id}">${esc(o.title)} — ${o.star_count} ⭐ (${o.delivery === "paid_media" ? "média payant" : "pack"})</option>`).join("") : `<option value="">Aucune offre vendable</option>`}</select>
+        <button class="btn-sm btn-primary" id="v5-send-offer" type="button" ${testOffers.length ? "" : "disabled"}>Envoyer une offre Stars</button></div>
+        <div id="v5-send-result" class="small"></div>` : ""}
       ${c.stars_test ? `<p class="small" style="margin:6px 0 0"><span class="tag signal">Test Stars</span> Seul ce contact peut recevoir les offres Stars tant que la vente reste désactivée. À réserver à ton propre second compte.</p>` : ""}
       <div id="v5-recon" class="small"></div>
       ${orders.length ? `<table class="small" style="width:100%;margin-top:10px"><thead><tr><th align="left">Offre Stars</th><th>Prix</th><th>État</th><th>Date</th><th></th></tr></thead><tbody>${orders.map((o) => `<tr>
@@ -1757,6 +1768,21 @@ async function loadCommercialBox(c) {
       if (on && !confirm("Marquer ce contact comme contact de test Stars ? Il pourra recevoir les offres Stars même si la vente est désactivée. Utilise uniquement ton propre second compte Telegram. Un seul contact de test à la fois.")) return;
       try { const r = await api("stars_test_set", { chat_id: c.id, on }); c.stars_test = r.stars_test; toast(r.stars_test ? "Contact de test Stars activé" : "Contact retiré du test Stars"); loadCommercialBox(c); }
       catch (e) { fail(e); }
+    });
+    $("#v5-send-offer")?.addEventListener("click", async (ev) => {
+      const sel = $("#v5-test-offer"); const offer = testOffers.find((o) => String(o.id) === sel.value);
+      if (!offer) return;
+      if (!confirm(`Envoyer « ${offer.title} » (${offer.star_count} ⭐) à ${c.title || "ce compte"} ?
+
+Uniquement ton compte de test. Telegram affichera la photo floutée avec un bouton de paiement ; rien n'est débité tant que tu ne paies pas toi-même.`)) return;
+      const btn = ev.currentTarget; btn.disabled = true; const out = $("#v5-send-result"); out.textContent = "Envoi via Telegram Business…";
+      try {
+        const r = await api("stars_send_test_offer", { chat_id: c.id, offer_id: offer.id });
+        out.innerHTML = `<p style="margin:6px 0"><strong>Offre envoyée</strong> le ${fmtDate(r.sent_at)} par <code>${esc(r.method)}</code> · message Telegram n° <strong>${r.telegram_message_id}</strong> · commande ${esc(String(r.order_id).slice(0, 8))} (en attente de paiement)</p>
+          <blockquote class="small" style="margin:4px 0;padding:6px 10px;border-left:3px solid var(--line);white-space:pre-wrap">${esc(r.caption)}</blockquote>
+          <p class="muted" style="margin:4px 0">Après ton paiement depuis le compte de test, clique sur « Vérifier les paiements Telegram ».</p>`;
+        toast("Offre Stars envoyée au compte de test");
+      } catch (e) { out.textContent = ""; fail(e); btn.disabled = false; }
     });
     $("#v5-reconcile")?.addEventListener("click", async () => {
       const out = $("#v5-recon"); out.textContent = "Interrogation de Telegram…";
@@ -1810,7 +1836,7 @@ async function loadStarsPanel() {
       q(sb.from("star_offers").select("id,title,description,star_count,delivery,active,adult_only,star_offer_media(media_id,position)").order("star_count")),
       q(sb.from("media_items").select("id,storage_path,tier,caption,active").eq("tier", "paid").order("id")),
       // Valeurs réellement enregistrées (le statut affiché ne dépend jamais d'un état local).
-      q(sb.from("bot_settings").select("stars_enabled,stars_terms_text,stars_support_text,ai_daily_max_calls,ai_daily_budget_usd,ai_price_per_mtok").maybeSingle()),
+      q(sb.from("bot_settings").select("*").maybeSingle()),
     ]);
     if (saved) { s = Object.assign(state.settings ?? (state.settings = {}), saved); }
   } catch (e) { box.innerHTML = `<h2>Ventes en Telegram Stars</h2><p class="hint">Indisponible tant que la migration Stars n'est pas appliquée.</p>`; return; }
@@ -1830,6 +1856,9 @@ async function loadStarsPanel() {
         <div><label for="st-maxusd">Budget IA / jour (USD)</label><input id="st-maxusd" type="number" min="0" step="0.01" placeholder="illimité" value="${s.ai_daily_budget_usd ?? ""}"></div>
         <div><label for="st-price">Tarif IA (USD / million de tokens, entrée/sortie)</label><input id="st-price" placeholder="ex. 0.8/4" value="${esc(s.ai_price_per_mtok || "")}"></div>
       </div>
+      <label for="st-testid">Identifiant Telegram du compte de test (numérique)</label>
+      <input id="st-testid" inputmode="numeric" placeholder="ex. 123456789 — ton second compte uniquement" value="${s.stars_test_tg_user_id ?? ""}">
+      <p class="hint">Seul ce compte peut recevoir une offre envoyée à la main depuis Conversations, et seulement par un administrateur. Ne mets jamais l'identifiant d'un client. Laisse vide pour couper tout envoi de test.</p>
       <p class="hint">Sans tarif, les tokens sont mesurés mais aucun coût n'est inventé. Au-delà d'un plafond, aucune génération IA : les messages sont conservés et tu es prévenu.</p>
       <button class="btn-primary" type="submit">Enregistrer</button>
     </fieldset></form>
@@ -1856,7 +1885,9 @@ async function loadStarsPanel() {
     e.preventDefault();
     const num = (v) => (v === "" ? null : Number(v));
     const patch = { stars_enabled: $("#st-enabled").checked, stars_terms_text: $("#st-terms").value.trim() || null, stars_support_text: $("#st-support").value.trim() || null,
-      ai_daily_max_calls: num($("#st-maxcalls").value), ai_daily_budget_usd: num($("#st-maxusd").value), ai_price_per_mtok: $("#st-price").value.trim() || null };
+      ai_daily_max_calls: num($("#st-maxcalls").value), ai_daily_budget_usd: num($("#st-maxusd").value), ai_price_per_mtok: $("#st-price").value.trim() || null,
+      stars_test_tg_user_id: $("#st-testid").value.trim() || null };
+    if (patch.stars_test_tg_user_id && !/^\d{5,15}$/.test(patch.stars_test_tg_user_id)) return toast("Identifiant Telegram : chiffres uniquement (pas de @pseudo)", true);
     if (patch.ai_price_per_mtok && !/^\s*\d+(\.\d+)?\s*\/\s*\d+(\.\d+)?\s*$/.test(patch.ai_price_per_mtok)) return toast("Tarif attendu sous la forme entrée/sortie, ex. 0.8/4", true);
     // Écriture via l'Edge Function (administrateur, validation serveur). Le statut affiché vient de la ligne réellement enregistrée.
     const btn = e.submitter; if (btn) btn.disabled = true;

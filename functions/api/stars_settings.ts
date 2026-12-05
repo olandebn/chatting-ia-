@@ -9,9 +9,10 @@ export type StarsSettings = {
   ai_daily_max_calls: number | null;
   ai_daily_budget_usd: number | null;
   ai_price_per_mtok: string | null;
+  stars_test_tg_user_id?: number | null;
 };
 
-export const STARS_SETTINGS_COLUMNS = "stars_enabled,stars_terms_text,stars_support_text,ai_daily_max_calls,ai_daily_budget_usd,ai_price_per_mtok,updated_at";
+export const STARS_SETTINGS_COLUMNS = "stars_enabled,stars_terms_text,stars_support_text,ai_daily_max_calls,ai_daily_budget_usd,ai_price_per_mtok,stars_test_tg_user_id,updated_at";
 
 const PRICE = /^\s*\d+(\.\d+)?\s*\/\s*\d+(\.\d+)?\s*$/;
 
@@ -43,7 +44,15 @@ export function validateStarsSettings(b: Record<string, unknown>): StarsSettings
     ai_daily_max_calls: num(b.ai_daily_max_calls, "Appels IA max / jour", true),
     ai_daily_budget_usd: num(b.ai_daily_budget_usd, "Budget IA / jour", false),
     ai_price_per_mtok: price ? price.replace(/\s+/g, "") : null,
+    // Champ facultatif : absent = inchangé. Identifiant Telegram du compte de test, saisi explicitement.
+    ...("stars_test_tg_user_id" in b ? { stars_test_tg_user_id: tgId(b.stars_test_tg_user_id) } : {}),
   };
+}
+function tgId(v: unknown): number | null {
+  if (v === null || v === undefined || v === "") return null;
+  const n = typeof v === "number" ? v : Number(String(v).trim());
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error("Identifiant Telegram de test : nombre entier positif attendu (identifiant du compte, pas @pseudo)");
+  return n;
 }
 
 export type SaveDeps = {

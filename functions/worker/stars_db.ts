@@ -1,7 +1,7 @@
 // Relais IA V4 — branchement réel des paiements Stars (base Supabase + Telegram).
 // Utilisé par telegram-webhook. La logique de décision est dans stars.ts (testée avec des simulations).
 import { db, tg } from "./core.ts";
-import { handlePaymentUpdate, matchStarTransactions, type PaymentDeps, type PaymentOutcome, paymentDiagnostic, type ReconOrder, type StarTx } from "./stars.ts";
+import { handlePaymentUpdate, manualTestSendRefusal, matchStarTransactions, presentStarsOffer, type StarOffer, type PaymentDeps, type PaymentOutcome, paymentDiagnostic, type ReconOrder, type StarTx } from "./stars.ts";
 
 const BUCKET = "relais-preview-media";
 
@@ -153,4 +153,61 @@ export async function reconcileStars(user_id: string) {
   const { data: diag } = await db.from("star_payment_events").select("kind,detail,created_at").eq("kind", "diagnostic")
     .gte("created_at", since).order("created_at", { ascending: false }).limit(10);
   return { bot_transactions_seen: tx.length, matched, bot_balance: botBalance, business_balance: businessBalance, recent_events: recent ?? [], diagnostics: diag ?? [] };
+}
+
+// ---------- Envoi manuel d'une offre Stars au compte de test autorisé ----------
+// Utilisé par l'action api « stars_send_test_offer ». Ne passe jamais par le worker ni par les offres automatiques.
+export async function sendTestOffer(user_id: string, isAdmin: boolean, chatId: number, offerId: number) {
+  const [{ data: settings }, { data: chat }, { data: o }, { data: link }] = await Promise.all([
+    db.from("bot_settings").select("stars_test_tg_user_id,stars_terms_text").eq("user_id", user_id).maybeSingle(),
+    db.from("chats").select("id,tg_chat_id,title,do_not_contact").eq("id", chatId).eq("user_id", user_id).maybeSingle(),
+    db.from("star_offers").select("id,title,description,star_count,delivery,active,adult_only,star_offer_media(position,media_items(id,storage_path,kind,active))")
+      .eq("id", offerId).eq("user_id", user_id).maybeSingle(),
+    db.from("telegram_links").select("telegram_user_id").eq("user_id", user_id).maybeSingle(),
+  ]);
+  const { data: bc } = link?.telegram_user_id
+    ? await db.from("business_connections").select("id").eq("telegram_user_id", link.telegram_user_id).eq("is_enabled", true).maybeSingle()
+    : { data: null };
+  const offer: StarOffer | null = o ? {
+    id: o.id, title: o.title, description: o.description, star_count: o.star_count, delivery: o.delivery, active: o.active, adult_only: o.adult_only,
+    media: ((o as any).star_offer_media ?? []).filter((x: any) => x.media_items?.active).sort((x: any, y: any) => x.position - y.position)
+      .map((x: any) => ({ id: x.media_items.id, ref: x.media_items.storage_path, kind: x.media_items.kind })),
+  } : null;
+  const refusal = manualTestSendRefusal({ isAdmin, allowedTgId: settings?.stars_test_tg_user_id ?? null, chat: chat as any, offer, hasConnection: !!bc?.id });
+  if (refusal) return { ok: false as const, status: isAdmin ? 400 : 403, error: refusal };
+
+  let orderId: string | null = null;
+  const r = await presentStarsOffer({
+    connectionId: bc!.id, tgChatId: chat!.tg_chat_id, tg,
+    async mediaUrl(ref) {
+      const { data, error } = await db.storage.from(BUCKET).createSignedUrl(ref, 300);
+      if (error || !data?.signedUrl) throw new Error("Média indisponible dans le stockage");
+      return data.signedUrl;
+    },
+    async openOrder(of, payload) {
+      // Index unique « une commande ouverte par contact et par offre » : empêche les doubles envois, même simultanés.
+      const { data, error } = await db.from("star_orders").insert({ user_id, chat_id: chat!.id, offer_id: of.id, payload, delivery: of.delivery, star_count: of.star_count })
+        .select("id,chat_id,offer_id,payload,delivery,star_count,status").single();
+      if (error?.code === "23505") return "already_open";
+      if (error || !data) throw new Error("Commande impossible : " + (error?.message ?? ""));
+      orderId = data.id;
+      return data as any;
+    },
+    async setOrderMessage(id, mid, invoiceLink) {
+      await db.from("star_orders").update({ tg_message_id: mid, invoice_link: invoiceLink }).eq("id", id);
+      await db.from("messages").insert({ user_id, chat_id: chat!.id, tg_message_id: mid, role: "ai", text: `[Offre Stars envoyée manuellement — test] ${offer!.title} — ${offer!.star_count} ⭐` });
+    },
+    async cancelOrder(id, err) { await db.from("star_orders").update({ status: "cancelled", error: err.slice(0, 300) }).eq("id", id).eq("status", "offered"); },
+  }, offer!, settings?.stars_terms_text ? String(settings.stars_terms_text).slice(0, 200) : null);
+
+  if (!r.ok) {
+    if (r.alreadyOpen) {
+      const { data: open } = await db.from("star_orders").select("id,tg_message_id,created_at").eq("chat_id", chat!.id).eq("offer_id", offer!.id).eq("status", "offered").maybeSingle();
+      return { ok: false as const, status: 409, error: "Cette offre a déjà été envoyée à ce compte et attend son paiement : aucun second envoi.", order_id: open?.id ?? null, telegram_message_id: open?.tg_message_id ?? null };
+    }
+    return { ok: false as const, status: 502, error: "Envoi Telegram échoué : " + r.reason };
+  }
+  await track(user_id, chat!.id, "stars_offer_presented", { order_id: r.orderId, offer_id: offer!.id, manual_test: true });
+  return { ok: true as const, order_id: r.orderId, telegram_message_id: r.messageId, method: offer!.delivery === "paid_media" ? "sendPaidMedia" : "createInvoiceLink + sendMessage",
+    caption: r.text, star_count: offer!.star_count, chat_title: chat!.title, sent_at: new Date().toISOString() };
 }

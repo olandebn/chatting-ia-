@@ -69,3 +69,13 @@ Deno.test("Réglages Stars : champs vides = illimité / sans texte", () => {
   const p = validateStarsSettings({ stars_enabled: false, ai_daily_max_calls: "", ai_daily_budget_usd: null, ai_price_per_mtok: "" });
   assertEquals([p.ai_daily_max_calls, p.ai_daily_budget_usd, p.ai_price_per_mtok, p.stars_terms_text], [null, null, null, null]);
 });
+
+Deno.test("Réglages Stars : identifiant Telegram de test validé, absent = inchangé", async () => {
+  assertEquals(validateStarsSettings({ stars_enabled: false, stars_test_tg_user_id: "7000001" }).stars_test_tg_user_id, 7000001);
+  assertEquals(validateStarsSettings({ stars_enabled: false, stars_test_tg_user_id: "" }).stars_test_tg_user_id, null);
+  assertEquals("stars_test_tg_user_id" in validateStarsSettings({ stars_enabled: false }), false);
+  const f = fakeDb();
+  for (const bad of ["@moncompte", "-5", "1.5", "abc"]) assertEquals((await saveStarsSettings(f.deps, ADMIN, { ...body, stars_test_tg_user_id: bad })).status, 400);
+  assertEquals((await saveStarsSettings(f.deps, USER, { ...body, stars_test_tg_user_id: "7000001" })).status, 403);
+  assertEquals(f.writes.length, 0);
+});

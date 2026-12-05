@@ -1,6 +1,6 @@
 // Relais IA — actions du tableau de bord qui passent par Telegram ou le service role
 import { authUser, CORS, db, json, loadAccount, sendBusiness, tg, cfg, setCfg, SUPABASE_URL } from "./core.ts";
-import { reconcileStars } from "../worker/stars_db.ts";
+import { reconcileStars, sendTestOffer } from "../worker/stars_db.ts";
 import { saveStarsSettings, STARS_SETTINGS_COLUMNS } from "./stars_settings.ts";
 
 const ALLOWED_UPDATES = [
@@ -74,13 +74,23 @@ Deno.serve(async (req) => {
         if (!(await isAdmin(uid))) return json({ error: "Accès refusé : réservé aux administrateurs" }, 403);
         return json(await reconcileStars(uid));
       }
+      // ----- Telegram Stars : envoi MANUEL d'une offre au seul compte de test autorisé -----
+      case "stars_send_test_offer": {
+        const chatId = Number(body.chat_id), offerId = Number(body.offer_id);
+        if (!Number.isInteger(chatId) || !Number.isInteger(offerId)) return json({ error: "Paramètres invalides" }, 400);
+        const r = await sendTestOffer(uid, await isAdmin(uid), chatId, offerId);
+        return r.ok ? json(r) : json({ error: r.error, order_id: (r as any).order_id ?? null, telegram_message_id: (r as any).telegram_message_id ?? null }, r.status);
+      }
       // ----- Telegram Stars : contact de test (un seul à la fois, administrateur uniquement) -----
       case "stars_test_set": {
         if (!(await isAdmin(uid))) return json({ error: "Accès refusé : réservé aux administrateurs" }, 403);
         const chatId = Number(body.chat_id);
         if (!Number.isInteger(chatId) || typeof body.on !== "boolean") return json({ error: "Paramètres invalides" }, 400);
-        const { data: chat } = await db.from("chats").select("id,do_not_contact").eq("id", chatId).eq("user_id", uid).maybeSingle();
+        const { data: chat } = await db.from("chats").select("id,tg_chat_id,do_not_contact").eq("id", chatId).eq("user_id", uid).maybeSingle();
         if (!chat) return json({ error: "Contact introuvable" }, 404);
+        const { data: st } = await db.from("bot_settings").select("stars_test_tg_user_id").eq("user_id", uid).maybeSingle();
+        if (body.on && Number(chat.tg_chat_id) !== Number(st?.stars_test_tg_user_id ?? 0))
+          return json({ error: "Seul le compte Telegram de test explicitement autorisé peut être marqué comme contact de test." }, 400);
         if (body.on && chat.do_not_contact) return json({ error: "Ce contact a demandé à ne plus être contacté : il ne peut pas servir de contact de test." }, 400);
         if (body.on) await db.from("chats").update({ stars_test: false }).eq("user_id", uid).eq("stars_test", true).neq("id", chatId);
         const { data: row, error } = await db.from("chats").update({ stars_test: body.on }).eq("id", chatId).eq("user_id", uid).select("id,stars_test").single();
