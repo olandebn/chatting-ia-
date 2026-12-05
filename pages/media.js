@@ -1,0 +1,339 @@
+// Bibliothèque média : catalogue IA (gratuit / payant), photo d'aperçu, coffre privé.
+// Protections conservées : quotas et anti-répétition côté serveur ; « envoyée » = confirmé par Telegram (media_send_history.sent).
+import { sb, state, q, fail, previewSalesCall, mediaCatalogCall } from "../core.js";
+import { $, $$, esc, icon, toast, nf, fmtDate, pageHeader, tabs, statCard, emptyState, loadingState, errorState, alertBox, badge, searchInput, segmented, bindSegmented, modal, drawer, confirmDialog, promptDialog, dataTable, busy } from "../ui.js";
+
+const TABS = [["catalogue", "Catalogue IA"], ["apercu", "Photo d'aperçu"], ["coffre", "Coffre privé"]];
+const DESC_HINT = "Mots reconnus : selfie, de face, de dos, miroir, visage / portrait / sourire, tenue / robe / jupe / pyjama, lingerie / maillot, pieds. Sans mot correspondant, l'IA répond honnêtement qu'elle n'a pas ce type de photo.";
+
+export async function viewMedia(main, tab) {
+  const active = TABS.some(([k]) => k === tab) ? tab : "catalogue";
+  window.relaisCrumb?.(active === "catalogue" ? "" : TABS.find(([k]) => k === active)[1]);
+  main.innerHTML = `${pageHeader("Bibliothèque média", "Les photos que l'IA peut envoyer, la photo d'aperçu et ton coffre privé, au même endroit.",
+    active === "catalogue" ? `<button type="button" class="btn-primary" id="add-media">${icon("upload")}Ajouter un média</button>` : "")}
+    ${tabs(TABS, active, "#/app/medias", "Sections de la bibliothèque")}<div id="tab-body"></div>`;
+  const body = $("#tab-body");
+  if (active === "catalogue") return catalogTab(body);
+  if (active === "apercu") return previewTab(body);
+  return vaultTab(body);
+}
+
+// ---------- Catalogue IA ----------
+const mediaName = (m) => m.caption || String(m.storage_path).split("/").pop();
+async function catalogTab(body) {
+  body.innerHTML = loadingState("Chargement du catalogue…");
+  let items;
+  try { ({ items } = await mediaCatalogCall({ action: "list" })); items = items ?? []; }
+  catch (e) { body.innerHTML = errorState("Catalogue indisponible : " + e.message, "retry"); $("#retry").addEventListener("click", () => catalogTab(body)); return; }
+  const n = {
+    free: items.filter((m) => m.tier === "free" && m.active).length, paid: items.filter((m) => m.tier === "paid" && m.active).length,
+    inactive: items.filter((m) => !m.active).length, never: items.filter((m) => !Number(m.sent_count)).length,
+    nodesc: items.filter((m) => !m.description).length,
+  };
+  let filter = "all", view = localStorage.getItem("relais.mediaView") || "grid";
+  body.innerHTML = `<div class="stats-grid" style="margin-bottom:16px">
+      ${statCard({ label: "Gratuites actives", value: nf.format(n.free), sub: "l'IA peut les envoyer", ic: "image" })}
+      ${statCard({ label: "Payantes actives", value: nf.format(n.paid), sub: "après paiement confirmé", ic: "lock" })}
+      ${statCard({ label: "Inactives", value: nf.format(n.inactive), sub: "réservées, jamais envoyées", ic: "pause" })}
+      ${statCard({ label: "Jamais envoyées", value: nf.format(n.never), ic: "clock" })}
+      ${statCard({ label: "Sans description", value: nf.format(n.nodesc), tone: n.nodesc ? "warn" : "", sub: n.nodesc ? "l'IA ne peut pas les choisir précisément" : "toutes décrites", ic: "edit" })}
+    </div>
+    <details class="advanced" style="margin-bottom:14px"><summary>Comment l'IA utilise ces médias</summary><div class="adv-body small">
+      <p><strong>Gratuite</strong> : envoyée quand un contact demande une photo (parcours automatique activé dans <a href="#/app/automatisations">Automatisations</a>). Jamais deux fois la même au même contact, une seule par contact et par jour. Seuls les envois confirmés par Telegram comptent.</p>
+      <p><strong>Payante</strong> : livrée uniquement après un paiement réellement confirmé (Telegram Stars ou paiement enregistré), jamais sur simple déclaration du contact. Elle se lie à une offre dans <a href="#/app/offres/offres">Offres & paiements</a>.</p>
+      <p><strong>Inactive</strong> : conservée mais réservée ; l'IA ne l'envoie pas.</p>
+      <p style="margin:0"><strong>Photo d'aperçu</strong> : fichier séparé envoyé à la main, géré dans l'onglet « Photo d'aperçu ». Le coffre privé n'est jamais partagé.</p></div></details>
+    <div class="filter-bar">${searchInput("mc-search", "Légende, description, fichier…", "Rechercher un média")}
+      ${segmented("mc-filter", [["all", "Tous", items.length], ["free", "Gratuit", n.free], ["paid", "Payant", n.paid], ["inactive", "Inactif", n.inactive], ["never", "Jamais envoyées", n.never]], filter, "Filtrer les médias")}
+      <div class="segmented" role="group" aria-label="Affichage" id="mc-view"><button type="button" data-v="grid" aria-pressed="${view === "grid"}" aria-label="Grille">${icon("grid")}</button><button type="button" data-v="list" aria-pressed="${view === "list"}" aria-label="Liste">${icon("rows")}</button></div></div>
+    <div id="mc-items"></div>`;
+  const visible = () => {
+    const s = $("#mc-search").value.trim().toLowerCase();
+    return items.filter((m) => {
+      if (filter === "free" && !(m.tier === "free" && m.active)) return false;
+      if (filter === "paid" && !(m.tier === "paid" && m.active)) return false;
+      if (filter === "inactive" && m.active) return false;
+      if (filter === "never" && Number(m.sent_count)) return false;
+      return !s || [m.caption, m.description, m.storage_path].filter(Boolean).join(" ").toLowerCase().includes(s);
+    });
+  };
+  const typeBadges = (m) => `${m.tier === "paid" ? badge("Payant", "info") : badge("Gratuit", "ok")}${m.active ? "" : badge("Inactif", "")}`;
+  const draw = () => {
+    const list = visible(), box = $("#mc-items");
+    if (!items.length) { box.innerHTML = emptyState("Aucun média", "Sans média, l'IA dit simplement qu'elle n'a pas de photo à envoyer.", `<button type="button" class="btn-primary btn-sm" id="empty-add">${icon("upload")}Ajouter un média</button>`, "image"); $("#empty-add").addEventListener("click", () => addMedia(() => catalogTab(body))); return; }
+    if (!list.length) { box.innerHTML = emptyState("Aucun média ne correspond", "Modifie la recherche ou le filtre."); return; }
+    box.innerHTML = view === "grid"
+      ? `<div class="media-grid">${list.map((m) => `<article class="media-card ${m.active ? "" : "inactive"}">
+          <button type="button" class="media-thumb" data-open="${m.id}" aria-label="Modifier ${esc(mediaName(m))}">${m.url ? `<img src="${esc(m.url)}" alt="" loading="lazy">` : "Aperçu indisponible"}<span class="badges">${typeBadges(m)}</span></button>
+          <div class="media-body"><div class="title" title="${esc(mediaName(m))}">${esc(mediaName(m))}</div>
+            <div class="desc ${m.description ? "" : "missing"}">${m.description ? esc(m.description) : "Description manquante"}</div>
+            <div class="meta">${Number(m.sent_count) ? `Envoyée ${nf.format(m.sent_count)} fois (confirmé)` : "Jamais envoyée"}</div></div></article>`).join("")}</div>`
+      : `<section class="card card-flush media-list">${dataTable({ caption: "Médias", rows: list, rowAttrs: (m) => `class="clickable" data-open="${m.id}" tabindex="0"`, columns: [
+          { label: "Média", render: (m) => `<div class="row" style="flex-wrap:nowrap">${m.url ? `<img class="thumb-sm" src="${esc(m.url)}" alt="" loading="lazy">` : `<span class="thumb-sm"></span>`}<span class="cell-title">${esc(mediaName(m))}</span></div>` },
+          { label: "Type", render: typeBadges },
+          { label: "Description interne", render: (m) => m.description ? esc(m.description) : `<span style="color:var(--warn)">Manquante</span>` },
+          { label: "Envois confirmés", cls: "num", render: (m) => nf.format(m.sent_count || 0) },
+          { label: "Ajouté", render: (m) => `<span class="nowrap">${fmtDate(m.created_at, false)}</span>` },
+        ] })}</section>`;
+    $$("[data-open]", box).forEach((el) => {
+      const go = () => editMedia(items.find((m) => String(m.id) === el.dataset.open), () => catalogTab(body));
+      el.addEventListener("click", go);
+      if (el.tagName === "TR") el.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+    });
+  };
+  $("#mc-search").addEventListener("input", draw);
+  bindSegmented($("#mc-filter"), (v) => { filter = v; draw(); });
+  bindSegmented($("#mc-view"), (v) => { view = v; localStorage.setItem("relais.mediaView", v); draw(); });
+  $("#add-media")?.replaceWith($("#add-media").cloneNode(true));
+  $("#add-media")?.addEventListener("click", () => addMedia(() => catalogTab(body)));
+  draw();
+}
+
+function addMedia(done) {
+  const { el, close } = modal({ title: "Ajouter un média", sub: "JPG, PNG ou WebP, 5 Mo maximum. Image dont tu possèdes les droits.",
+    body: `<form id="mc-upload" class="stack">
+      <div class="field"><label for="mc-file">Fichier</label><input type="file" id="mc-file" accept="image/jpeg,image/png,image/webp" required></div>
+      <div class="field"><label for="mc-tier">Type</label><select id="mc-tier"><option value="free">Gratuite — l'IA peut l'envoyer sur demande</option><option value="paid">Payante — livrée après paiement confirmé</option></select></div>
+      <div class="field"><label for="mc-description">Description interne (jamais envoyée)</label><input id="mc-description" maxlength="300" placeholder="ex. selfie de face, tenue noire"><p class="hint">${esc(DESC_HINT)}</p></div>
+      <div class="field"><label for="mc-caption">Légende (facultative)</label><input id="mc-caption" maxlength="300"></div></form>`,
+    foot: `<button type="button" data-close>Annuler</button><button type="submit" form="mc-upload" class="btn-primary">${icon("upload")}Ajouter</button>` });
+  $("#mc-upload", el).addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const file = $("#mc-file", el).files?.[0]; if (!file) return;
+    if (file.size > 5242880) return toast("5 Mo maximum", true);
+    const form = new FormData();
+    form.append("file", file); form.append("tier", $("#mc-tier", el).value);
+    form.append("caption", $("#mc-caption", el).value.trim()); form.append("description", $("#mc-description", el).value.trim());
+    await busy($('[form="mc-upload"]', el), async () => {
+      try { await mediaCatalogCall(form); toast("Média ajouté"); close(); done(); } catch (err) { fail(err); }
+    });
+  });
+}
+
+async function editMedia(m, done) {
+  if (!m) return;
+  const { el, close } = drawer({ title: mediaName(m), sub: m.tier === "paid" ? "Photo payante" : "Photo gratuite",
+    body: `<div class="stack">
+      ${m.url ? `<img class="preview-img" src="${esc(m.url)}" alt="${esc(m.description || mediaName(m))}" style="max-width:none">` : `<div class="dropzone">Aperçu indisponible</div>`}
+      <div class="row">${m.tier === "paid" ? badge("Payant", "info") : badge("Gratuit", "ok")}${badge(m.active ? "Actif" : "Inactif", m.active ? "ok" : "", true)}<span class="small muted">Ajouté le ${esc(fmtDate(m.created_at, false))}</span></div>
+      <label class="switch"><input type="checkbox" id="md-active" ${m.active ? "checked" : ""}><span class="track"></span>Disponible pour l'IA</label>
+      <form id="md-desc-form"><div class="field"><label for="md-desc">Description interne (jamais envoyée)</label>
+        <textarea id="md-desc" maxlength="300" rows="3" placeholder="ex. selfie de face">${esc(m.description || "")}</textarea><p class="hint">${esc(DESC_HINT)}</p></div>
+        <button type="submit" class="btn-primary btn-sm">Enregistrer la description</button></form>
+      ${m.caption ? `<dl class="kv"><dt>Légende</dt><dd>${esc(m.caption)}</dd></dl>` : ""}
+      <div><h3 style="margin-bottom:8px">Historique d'envoi</h3><div id="md-history">${loadingState()}</div></div>
+      <div><h3 style="margin-bottom:8px">Offres liées</h3><div id="md-offers">${loadingState()}</div></div>
+    </div>`,
+    foot: `<button type="button" class="btn-danger" id="md-delete">${icon("trash")}Retirer du catalogue</button><button type="button" data-close>Fermer</button>` });
+  let changed = false;
+  el.addEventListener("close", () => { if (changed) done(); });
+  $("#md-active", el).addEventListener("change", async (e) => {
+    const cb = e.target;
+    try { await q(sb.from("media_items").update({ active: cb.checked }).eq("id", Number(m.id))); m.active = cb.checked; changed = true; toast(cb.checked ? "Média activé" : "Média désactivé"); }
+    catch (err) { fail(err); cb.checked = !cb.checked; }
+  });
+  $("#md-desc-form", el).addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await busy(e.submitter, async () => {
+      try { const r = await mediaCatalogCall({ action: "describe", id: Number(m.id), description: $("#md-desc", el).value.trim() }); $("#md-desc", el).value = r.description || ""; m.description = r.description; changed = true; toast("Description enregistrée"); }
+      catch (err) { fail(err); }
+    });
+  });
+  $("#md-delete", el).addEventListener("click", async () => {
+    if (!(await confirmDialog({ title: "Retirer ce média du catalogue ?", message: "L'IA ne pourra plus l'envoyer. L'historique d'envoi est conservé.", confirmLabel: "Retirer", danger: true }))) return;
+    try { await mediaCatalogCall({ action: "delete", id: Number(m.id) }); toast("Média retiré"); changed = true; close(); } catch (err) { fail(err); }
+  });
+  const [hist, links] = await Promise.all([
+    q(sb.from("media_send_history").select("delivery_status,kind,telegram_message_id,sent_at,error,chats(title)").eq("media_ref", m.storage_path).order("sent_at", { ascending: false }).limit(50)).catch((e) => ({ error: e.message })),
+    q(sb.from("star_offer_media").select("offer_id,star_offers(title,star_count,active)").eq("media_id", m.id)).catch(() => []),
+  ]);
+  if (!document.contains(el)) return;
+  const ST = { sent: ["Envoyée (confirmée par Telegram)", "ok"], failed: ["Échec Telegram", "err"], unconfirmed: ["Non confirmée", "warn"] };
+  $("#md-history", el).innerHTML = hist.error ? `<p class="muted">${esc(hist.error)}</p>` : hist.length
+    ? `<ul class="list">${hist.map((h) => `<li><div class="grow"><div class="cell-title">${esc(h.chats?.title || "Contact")}</div><div class="cell-sub">${esc(fmtDate(h.sent_at))}${h.telegram_message_id ? ` · Telegram n° ${esc(String(h.telegram_message_id))}` : ""}${h.error ? ` · ${esc(h.error)}` : ""}</div></div>${badge(...(ST[h.delivery_status] || [h.delivery_status, ""]))}</li>`).join("")}</ul>`
+    : `<p class="muted" style="margin:0">Jamais envoyée.</p>`;
+  $("#md-offers", el).innerHTML = links.length
+    ? `<ul class="list">${links.map((l) => `<li><span>${esc(l.star_offers?.title || "Offre")} · ${esc(String(l.star_offers?.star_count ?? "?"))} ⭐</span>${badge(l.star_offers?.active ? "Active" : "Inactive", l.star_offers?.active ? "ok" : "")}</li>`).join("")}</ul>`
+    : `<p class="muted" style="margin:0">${m.tier === "paid" ? 'Aucune offre. <a href="#/app/offres/offres">Créer une offre</a>' : "Les photos gratuites ne sont liées à aucune offre."}</p>`;
+}
+
+// ---------- Photo d'aperçu (fichier séparé du coffre) ----------
+async function previewTab(body) {
+  body.innerHTML = loadingState();
+  let config;
+  try { config = await previewSalesCall("status"); }
+  catch (e) { body.innerHTML = errorState("Module d'aperçu indisponible : " + e.message, "retry"); $("#retry").addEventListener("click", () => previewTab(body)); return; }
+  const has = !!config.settings?.preview_image_path;
+  body.innerHTML = `<div class="grid-2"><section class="panel"><div class="panel-head"><div><h2>Photo d'aperçu actuelle</h2><p>Image non explicite, dont tu possèdes les droits. Envoyée uniquement à la main, depuis la fiche d'un contact.</p></div>${badge(has ? "Disponible" : "À ajouter", has ? "ok" : "warn", true)}</div>
+      <div id="pc-photo">${has ? loadingState() : emptyState("Aucune photo d'aperçu", "Ajoute une image pour pouvoir l'envoyer manuellement à un contact qui la demande.", "", "image")}</div></section>
+    <section class="panel"><div class="panel-head"><div><h2>${has ? "Remplacer" : "Ajouter"} la photo</h2><p>JPG, PNG ou WebP, 5 Mo maximum.</p></div></div>
+      <form id="pc-upload"><div class="field"><label for="pc-file">Fichier</label><input type="file" id="pc-file" accept="image/jpeg,image/png,image/webp" required></div>
+        <button class="btn-primary" type="submit">${icon("upload")}${has ? "Remplacer" : "Ajouter"}</button></form>
+      <p class="hint">Les photos du coffre privé ne sont jamais partagées directement : cet aperçu est un fichier séparé. Légende et parcours : <a href="#/app/automatisations">Automatisations</a>.</p></section></div>`;
+  if (has) {
+    try { const { url } = await previewSalesCall("preview_url"); $("#pc-photo").innerHTML = `<img class="preview-img" src="${esc(url)}" alt="Photo d'aperçu actuelle">`; }
+    catch (_) { $("#pc-photo").innerHTML = `<p class="muted">Aperçu temporairement indisponible.</p>`; }
+  }
+  $("#pc-upload").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const file = $("#pc-file").files?.[0]; if (!file) return;
+    if (file.size > 5242880) return toast("5 Mo maximum", true);
+    const form = new FormData(); form.append("action", "upload_preview"); form.append("file", file);
+    await busy(e.submitter, async () => {
+      try { await previewSalesCall("upload_preview", form); toast("Photo d'aperçu enregistrée"); previewTab(body); } catch (err) { fail(err); }
+    });
+  });
+}
+
+// ---------- Coffre privé : dossiers, noms, aperçus masqués ----------
+// Les fichiers et le PIN restent sur Supabase ; aucune image n'est chargée avant de saisir le PIN.
+let photoVaultPin = null;
+let photoVaultOwner = null;
+export function resetVault() { photoVaultPin = null; photoVaultOwner = null; }
+async function photoVaultRequest(action, pin = null, fields = {}, file = null) {
+  let body;
+  if (file) {
+    body = new FormData();
+    body.append("action", action); body.append("pin", pin);
+    for (const [key, value] of Object.entries(fields)) body.append(key, value ?? "");
+    body.append("file", file, file.name);
+  } else body = { action, ...(pin !== null ? { pin } : {}), ...fields };
+  const { data, error } = await sb.functions.invoke("photo-vault", { body });
+  if (error) {
+    let message = error.message;
+    try { const detail = await error.context?.json(); if (detail?.error) message = detail.error; } catch (_) { /* noop */ }
+    throw new Error(message || "Galerie indisponible");
+  }
+  if (data?.error) throw new Error(data.error);
+  return data;
+}
+async function vaultTab(body) {
+  const uid = state.session?.user?.id;
+  if (photoVaultOwner !== uid) { photoVaultOwner = uid; photoVaultPin = null; }
+  let currentFolder = null, configured = false;
+  body.innerHTML = `<section class="panel"><div id="vault-content">${loadingState("Chargement de la galerie…")}</div></section>`;
+  const area = $("#vault-content");
+  try { configured = !!(await photoVaultRequest("status")).configured; }
+  catch (err) { area.innerHTML = errorState("La galerie n'est pas disponible : " + err.message); return; }
+  function gate() {
+    currentFolder = null;
+    if (!configured) {
+      area.innerHTML = `<div class="vault-gate"><div class="vault-lock-icon" aria-hidden="true">🔐</div><h2>Créer ton code privé</h2>
+        <p class="muted">Choisis 4 chiffres différents des codes trop évidents. Le code est obligatoire pour accéder aux photos et dossiers.</p>
+        <form id="vault-setup" class="vault-form"><label>Code à 4 chiffres<input id="vault-pin-new" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="new-password" required></label>
+          <label>Confirmer le code<input id="vault-pin-confirm" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="new-password" required></label>
+          <button class="btn-primary" type="submit">Protéger ma galerie</button></form></div>`;
+      $("#vault-setup").addEventListener("submit", async (e) => {
+        e.preventDefault(); const pin = $("#vault-pin-new").value;
+        if (pin !== $("#vault-pin-confirm").value) return toast("Les codes ne correspondent pas", true);
+        await busy(e.submitter, async () => { try { await photoVaultRequest("setup", pin); photoVaultPin = pin; configured = true; await gallery(); } catch (err) { fail(err); } });
+      });
+    } else {
+      area.innerHTML = `<div class="vault-gate"><div class="vault-lock-icon" aria-hidden="true">🔒</div><h2>Galerie verrouillée</h2>
+        <p class="muted">Tes photos et tes dossiers sont cachés. Saisis ton code pour y accéder.<br>Après 5 erreurs, le code est bloqué pendant 15 minutes.</p>
+        <form id="vault-unlock" class="vault-form"><label>Code à 4 chiffres<input id="vault-pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" required></label>
+          <button class="btn-primary" type="submit">Déverrouiller</button></form></div>`;
+      $("#vault-pin").focus();
+      $("#vault-unlock").addEventListener("submit", async (e) => {
+        e.preventDefault(); const pin = $("#vault-pin").value;
+        await busy(e.submitter, async () => { try { await photoVaultRequest("unlock", pin); photoVaultPin = pin; await gallery(); } catch (err) { photoVaultPin = null; fail(err); } });
+      });
+    }
+  }
+  const pathLabel = (folder, all) => {
+    const names = [], seen = new Set(); let x = folder;
+    for (let n = 0; x && n < 12; n++) { if (seen.has(x.id)) break; seen.add(x.id); names.unshift(x.name); x = all.find((z) => z.id === x.parent_id); }
+    return names.join(" / ");
+  };
+  async function gallery() {
+    let result;
+    try { result = await photoVaultRequest("list", photoVaultPin, { folder_id: currentFolder }); }
+    catch (err) { photoVaultPin = null; gate(); fail(err); return; }
+    const items = result.items ?? [], folders = result.folders ?? [], all = result.all_folders ?? [];
+    const chain = [], used = new Set(); let f = all.find((x) => x.id === currentFolder);
+    for (let i = 0; f && i < 12; i++) { if (used.has(f.id)) break; used.add(f.id); chain.unshift(f); f = all.find((x) => x.id === f.parent_id); }
+    const foldersSelect = `<option value="">Racine</option>${all.map((x) => `<option value="${esc(x.id)}">${esc(pathLabel(x, all))}</option>`).join("")}`;
+    area.innerHTML = `<div class="vault-topbar"><div><h2>Ma galerie privée</h2><p class="muted">Photos masquées par défaut · ${items.length} photo(s) dans ce dossier</p></div>
+        <div class="vault-top-actions"><button type="button" class="btn-sm" id="vault-new-folder">${icon("plus")}Nouveau dossier</button>
+        <button type="button" class="btn-sm" id="vault-lock">${icon("lock")}Verrouiller</button></div></div>
+      <nav class="vault-breadcrumbs" aria-label="Emplacement"><button type="button" data-folder="">Mes fichiers</button>
+        ${chain.map((c) => `<span aria-hidden="true">›</span><button type="button" data-folder="${esc(c.id)}">${esc(c.name)}</button>`).join("")}</nav>
+      <div class="vault-search-wrap">${searchInput("vault-search", "Nom d'une photo ou d'un dossier…", "Rechercher dans ce dossier")}</div>
+      ${folders.length ? `<div class="vault-section-title">Dossiers <span>${folders.length}</span></div><div class="vault-folders">
+        ${folders.map((x) => `<div class="vault-folder" data-search="${esc(x.name.toLocaleLowerCase("fr"))}">
+          <button type="button" class="vault-folder-open" data-id="${esc(x.id)}"><span class="vault-folder-icon" aria-hidden="true">📁</span><span class="vault-folder-name">${esc(x.name)}</span></button>
+          <div class="vault-folder-actions"><button type="button" class="btn-sm vault-folder-rename" data-id="${esc(x.id)}">Renommer</button>
+          <button type="button" class="btn-sm btn-danger vault-folder-delete" data-id="${esc(x.id)}">Supprimer</button></div></div>`).join("")}</div>` : ""}
+      <form id="vault-upload" class="vault-upload"><div class="vault-upload-title"><strong>Ajouter une photo</strong><small>JPG, PNG, WebP · 5 Mo max</small></div>
+        <label>Fichier<input type="file" id="vault-file" accept="image/jpeg,image/png,image/webp" required></label>
+        <label>Nom de la photo<input type="text" id="vault-photo-name" maxlength="120" placeholder="Ex. Portrait soirée" required></label>
+        <button class="btn-primary" type="submit">Importer</button></form>
+      <div class="vault-section-title">Photos <span>${items.length}</span></div>
+      <div class="vault-gallery">${items.length ? items.map((item) => `
+        <article class="vault-item vault-photo" data-search="${esc(String(item.name).toLocaleLowerCase("fr"))}">
+          <div class="vault-image-wrap">${item.signed_url ? `<img class="vault-thumbnail" src="${esc(item.signed_url)}" loading="lazy" alt="Aperçu masqué de ${esc(item.name)}"><div class="vault-blur-overlay"><span>Aperçu masqué</span></div>` : `<div class="vault-missing">Aperçu indisponible</div>`}</div>
+          <div class="vault-item-body"><strong title="${esc(item.name)}">${esc(item.name)}</strong>
+            <div class="vault-item-buttons"><button type="button" class="btn-sm vault-reveal" aria-pressed="false" ${item.signed_url ? "" : "disabled"}>${icon("eye")}Afficher</button>
+              ${item.signed_url ? `<a href="${esc(item.signed_url)}" target="_blank" rel="noopener noreferrer" class="vault-zoom" hidden>Agrandir</a>` : ""}
+              <button type="button" class="btn-sm vault-item-rename" data-id="${esc(item.id)}">Renommer</button>
+              <button type="button" class="btn-sm btn-danger vault-item-delete" data-id="${esc(item.id)}">Supprimer</button></div>
+            <label class="vault-move-label">Déplacer vers<select class="vault-move" data-id="${esc(item.id)}">${foldersSelect}</select></label></div>
+        </article>`).join("") : `<p class="muted vault-no-items">Aucune photo ici. Importe une image ou ouvre un dossier.</p>`}</div>
+      <p class="small muted vault-footnote">Tes fichiers restent privés. Déverrouiller donne accès à des liens temporaires ; le flou est une protection visuelle, pas un chiffrement.</p>`;
+    $("#vault-lock").addEventListener("click", () => { photoVaultPin = null; gate(); });
+    $$(".vault-breadcrumbs button", area).forEach((btn) => btn.addEventListener("click", () => { currentFolder = btn.dataset.folder || null; gallery(); }));
+    $$(".vault-folder-open", area).forEach((btn) => btn.addEventListener("click", () => { currentFolder = btn.dataset.id; gallery(); }));
+    $("#vault-search").addEventListener("input", (e) => {
+      const term = e.target.value.trim().toLocaleLowerCase("fr");
+      $$(".vault-folder, .vault-photo", area).forEach((card) => { card.hidden = !!term && !card.dataset.search.includes(term); });
+    });
+    $("#vault-new-folder").addEventListener("click", async () => {
+      const name = await promptDialog({ title: "Nouveau dossier", label: "Nom du dossier", maxlength: 80, confirmLabel: "Créer" }); if (name === null) return;
+      if (!name.trim() || name.trim().length > 80) return toast("Nom entre 1 et 80 caractères", true);
+      try { await photoVaultRequest("create_folder", photoVaultPin, { name: name.trim(), parent_id: currentFolder }); toast("Dossier créé"); await gallery(); } catch (err) { fail(err); }
+    });
+    $$(".vault-folder-rename", area).forEach((btn) => btn.addEventListener("click", async () => {
+      const folder = all.find((x) => x.id === btn.dataset.id); if (!folder) return;
+      const name = await promptDialog({ title: "Renommer le dossier", label: "Nouveau nom", value: folder.name, maxlength: 80 }); if (name === null) return;
+      if (!name.trim() || name.trim().length > 80) return toast("Nom entre 1 et 80 caractères", true);
+      try { await photoVaultRequest("rename_folder", photoVaultPin, { id: folder.id, name: name.trim() }); toast("Dossier renommé"); await gallery(); } catch (err) { fail(err); }
+    }));
+    $$(".vault-folder-delete", area).forEach((btn) => btn.addEventListener("click", async () => {
+      if (!(await confirmDialog({ title: "Supprimer ce dossier ?", message: "Le dossier doit être vide.", confirmLabel: "Supprimer", danger: true }))) return;
+      try { await photoVaultRequest("delete_folder", photoVaultPin, { id: btn.dataset.id }); toast("Dossier supprimé"); await gallery(); } catch (err) { fail(err); }
+    }));
+    $("#vault-file").addEventListener("change", () => {
+      const file = $("#vault-file").files?.[0]; if (!file) return;
+      if (!$("#vault-photo-name").value.trim()) $("#vault-photo-name").value = file.name.replace(/\.[^.]+$/, "").slice(0, 120) || "Photo";
+    });
+    $("#vault-upload").addEventListener("submit", async (e) => {
+      e.preventDefault(); const file = $("#vault-file").files?.[0], name = $("#vault-photo-name").value.trim();
+      if (!file) return; if (file.size > 5 * 1024 * 1024) return toast("Photo supérieure à 5 Mo", true);
+      if (!name || name.length > 120) return toast("Nom entre 1 et 120 caractères", true);
+      await busy(e.submitter, async () => { try { await photoVaultRequest("upload", photoVaultPin, { name, folder_id: currentFolder }, file); toast("Photo importée"); await gallery(); } catch (err) { fail(err); } });
+    });
+    $$(".vault-reveal", area).forEach((btn) => btn.addEventListener("click", () => {
+      const card = btn.closest(".vault-photo"); const revealed = card.classList.toggle("vault-revealed");
+      btn.innerHTML = `${icon("eye")}${revealed ? "Masquer" : "Afficher"}`; btn.setAttribute("aria-pressed", String(revealed));
+      const zoom = card.querySelector(".vault-zoom"); if (zoom) zoom.hidden = !revealed;
+    }));
+    $$(".vault-item-rename", area).forEach((btn) => btn.addEventListener("click", async () => {
+      const item = items.find((x) => x.id === btn.dataset.id); if (!item) return;
+      const name = await promptDialog({ title: "Renommer la photo", label: "Nouveau nom", value: item.name, maxlength: 120 }); if (name === null) return;
+      if (!name.trim() || name.trim().length > 120) return toast("Nom entre 1 et 120 caractères", true);
+      try { await photoVaultRequest("rename_item", photoVaultPin, { id: item.id, name: name.trim() }); toast("Photo renommée"); await gallery(); } catch (err) { fail(err); }
+    }));
+    $$(".vault-move", area).forEach((select) => {
+      const item = items.find((x) => x.id === select.dataset.id); select.value = item?.folder_id ?? "";
+      select.addEventListener("change", async () => {
+        select.disabled = true;
+        try { await photoVaultRequest("move_item", photoVaultPin, { id: select.dataset.id, folder_id: select.value || null }); toast("Photo déplacée"); await gallery(); } catch (err) { fail(err); select.disabled = false; }
+      });
+    });
+    $$(".vault-item-delete", area).forEach((btn) => btn.addEventListener("click", async () => {
+      if (!(await confirmDialog({ title: "Supprimer cette photo ?", message: "La suppression est définitive.", confirmLabel: "Supprimer", danger: true }))) return;
+      await busy(btn, async () => { try { await photoVaultRequest("delete", photoVaultPin, { id: btn.dataset.id }); toast("Photo supprimée"); await gallery(); } catch (err) { fail(err); } });
+    }));
+  }
+  if (photoVaultPin) await gallery(); else gate();
+}
