@@ -1,5 +1,6 @@
 // Relais IA — webhook Telegram (Business + messages privés au bot)
 import { cfg, db, effectiveMode, loadAccount, sendBusiness, tg } from "./core.ts";
+import { detectResumeRequest } from "../worker/nopay.ts";
 import { handleStarsUpdate, logPaymentDiagnostics } from "../worker/stars_db.ts";
 
 const HELP =
@@ -103,6 +104,11 @@ async function handleCallback(q: any) {
   const a = await loadAccount(uid);
   const { data: chat } = await db.from("chats").select("*").eq("id", r.chat_id).maybeSingle();
   if (!a || !chat) return answer("Discussion introuvable");
+  if (chat.ai_suspended) {
+    await db.from("replies").update({ status: "cancelled", error: "IA suspendue (Pas payé) : brouillon annulé" }).eq("id", r.id).eq("status", "draft");
+    await editMsg(`⏸️ Brouillon annulé : l'IA est suspendue pour ${chat.title ?? "ce contact"} (Pas payé). Réponds-lui toi-même si tu le souhaites.`);
+    return answer("IA suspendue : brouillon annulé");
+  }
   if (a.quota_used >= a.plan.msg_quota) return answer("Quota de messages atteint");
   try {
     await sendBusiness(a, chat, r.draft_text, r.id);
@@ -211,6 +217,21 @@ async function handleBusinessMessage(m: any) {
     unread: (chat.unread ?? 0) + 1,
   }).eq("id", chat.id);
   await db.from("events").insert({ user_id: uid, chat_id: chat.id, kind: "received" });
+
+  if (chat.ai_suspended) {
+    // Le retour du contact ne réactive jamais l'IA. Une demande explicite de reprise est signalée une fois au propriétaire.
+    if (!chat.resume_requested_at && detectResumeRequest(text)) {
+      await db.from("chats").update({ resume_requested_at: now.toISOString() }).eq("id", chat.id).is("resume_requested_at", null);
+      await db.from("events").insert({ user_id: uid, chat_id: chat.id, kind: "resume_requested" });
+      if (bc.user_chat_id) {
+        await tg("sendMessage", {
+          chat_id: bc.user_chat_id,
+          text: `🔔 ${chat.title ?? "Un contact"} (classé « Pas payé ») semble vouloir reprendre :\n« ${text.slice(0, 200)} »\n\nL'IA reste suspendue. Réponds-lui toi-même ou réactive l'IA depuis sa fiche.`,
+        }).catch(() => {});
+      }
+    }
+    return;
+  }
 
   const mode = effectiveMode(chat, settings);
   if (mode !== "auto" && mode !== "validation") return;

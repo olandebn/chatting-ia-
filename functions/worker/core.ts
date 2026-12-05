@@ -1,5 +1,6 @@
 // Relais IA — code partagé entre les fonctions
 import { createClient, SupabaseClient } from "npm:@supabase/supabase-js@2";
+import { SUSPENDED_MARKER } from "./nopay.ts";
 import { classifyAiError, classifyIntent, COMMERCIAL_INTENTS, decideOffer, offerMessage, OUTAGE_FAILURES, type IntentResult } from "./v4.ts";
 import { type ActionLog, type Deps, runTurn, TelegramSendError, type TurnState } from "./engine.ts";
 import { generateWithFallback, ProviderUnavailable } from "./providers.ts";
@@ -116,6 +117,7 @@ export function accountBlockReason(a: Account): string | null {
 
 export function effectiveMode(chat: any, settings: any): string {
   if (chat.ai_stopped) return "off";
+  if (chat.ai_suspended) return "off"; // V6 « Pas payé » : seul le propriétaire peut réactiver
   return chat.mode_override ?? settings?.mode ?? "observation";
 }
 
@@ -433,6 +435,7 @@ export async function processReply(reply: any): Promise<string> {
   const finish = (status: string, error?: string) =>
     db.from("replies").update({ status, error: error ?? null }).eq("id", reply.id);
 
+  if (chat.ai_suspended) { await finish("cancelled", `${SUSPENDED_MARKER} (Pas payé) : aucune réponse automatique`); return "suspended"; }
   if (mode === "off" || mode === "observation") { await finish("skipped", "Mode observation / IA arrêtée"); return "skipped"; }
   if (chat.paused_until && new Date(chat.paused_until).getTime() > Date.now()) {
     await db.from("replies").update({ status: "scheduled", due_at: chat.paused_until }).eq("id", reply.id);
@@ -483,6 +486,7 @@ export async function processReply(reply: any): Promise<string> {
   try {
     result = await runTurn(deps, state);
   } catch (e) {
+    if ((e as { suspended?: boolean })?.suspended) { await finish("cancelled", (e as Error).message); return "suspended"; }
     console.error("runTurn", (e as Error).message);
     await finish("failed", String((e as Error).message ?? e).slice(0, 300));
     return "failed";
@@ -511,6 +515,7 @@ export async function processReply(reply: any): Promise<string> {
       await finish("failed", `Envoi Telegram échoué : ${String(result.reason ?? "").slice(0, 200)}`);
       return "failed";
     case "draft": {
+      if (await isSuspended(chat.id)) { await finish("cancelled", `${SUSPENDED_MARKER} : brouillon abandonné`); return "suspended"; }
       const text = result.text!;
       await db.from("replies").update({ status: "draft", draft_text: text, error: null }).eq("id", reply.id);
       await db.from("events").insert({ user_id: a.user_id, chat_id: chat.id, kind: "draft" });
@@ -682,7 +687,19 @@ function stripPressure(text: string | null, lastContact: string): string | null 
   return parts.join(" ").trim() || null;
 }
 
+async function isSuspended(chatId: number): Promise<boolean> {
+  const { data, error } = await db.from("chats").select("ai_suspended,ai_stopped").eq("id", chatId).maybeSingle();
+  if (error) throw new Error("Contrôle de suspension impossible : " + error.message); // dans le doute, aucun envoi
+  return !!data?.ai_suspended || !!data?.ai_stopped;
+}
+function suspendedError(): Error {
+  const e = new TelegramSendError(`${SUSPENDED_MARKER} : envoi bloqué`, true) as TelegramSendError & { suspended: boolean };
+  e.suspended = true;
+  return e;
+}
+
 function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
+  const guard = async () => { if (await isSuspended(chat.id)) throw suspendedError(); };
   const base = { user_id: a.user_id, chat_id: chat.id, reply_id: replyId };
   let noticeDone = !!chat.notice_sent;
   const withNotice = (text: string) => {
@@ -747,6 +764,7 @@ function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
     },
     async sendText(text) {
       if (!a.connection) throw new TelegramSendError("Pas de connexion Business", true);
+      await guard();
       const out = withNotice(text);
       const res = await tgStrict("sendMessage", { business_connection_id: a.connection.id, chat_id: chat.tg_chat_id, text: out.slice(0, 4000) });
       await recordOut(res.message_id, out, out);
@@ -756,6 +774,7 @@ function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
     },
     async sendMedia(kind, item, caption) {
       if (!a.connection) throw new TelegramSendError("Pas de connexion Business", true);
+      await guard();
       const { data: signed, error } = await db.storage.from("relais-preview-media").createSignedUrl(item.ref, 120);
       if (error || !signed?.signedUrl) throw new TelegramSendError("Photo indisponible dans le stockage", true);
       const cap = caption ? withNotice(caption).slice(0, 1024) : undefined;
@@ -820,15 +839,23 @@ function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
         .eq("chat_id", chat.id).eq("status", "scheduled").neq("id", replyId).select("id");
       const cancelled = (cancelledOrders ?? []).length + (cancelledReplies ?? []).length;
       for (let i = 0; i < cancelled; i++) await track(a.user_id, chat.id, "followup_avoided", { detail: { reason: "refusal", scope: r.scope } });
-      if (r.scope !== "offer") await notifyOwner(a, `🛑 ${chat.title ?? "Un contact"} a refusé les propositions commerciales (${r.kind}). Plus aucune offre ne lui sera faite sans nouvelle demande explicite.`);
+      if (r.scope !== "offer" && !r.kind.startsWith("not_paid:")) await notifyOwner(a, `🛑 ${chat.title ?? "Un contact"} a refusé les propositions commerciales (${r.kind}). Plus aucune offre ne lui sera faite sans nouvelle demande explicite.`);
       return { cancelled };
     },
     async setStatus(ev, reason) { await setContactStatus(a, chat, ev, reason, "ai"); },
+    async suspendAI(sp) {
+      const { data, error } = await db.rpc("suspend_ai_not_paid", { p_chat: chat.id, p_kind: sp.kind, p_reason: sp.reason, p_keep_reply: replyId });
+      if (error) throw new Error("Suspension impossible : " + error.message); // aucun envoi : runTurn s'arrête, la réponse échoue
+      await track(a.user_id, chat.id, "ai_suspended_not_paid", { detail: { kind: sp.kind, reason: sp.reason } });
+      await notifyOwner(a, `⏸️ ${chat.title ?? "Un contact"} classé « Pas payé » : l'IA ne lui répond plus.\n${sp.reason}\n\nSes messages restent visibles dans Conversations. Tu peux lui répondre toi-même ou réactiver l'IA depuis sa fiche.`);
+      return { cancelled: Number((data as any)?.cancelled ?? 0) };
+    },
     async presentStars(offer) {
       if (!a.connection) return { ok: false, reason: "Pas de connexion Business" };
+      await guard();
       return await presentStarsOffer({
         connectionId: a.connection.id, tgChatId: chat.tg_chat_id,
-        tg: (m, b) => tgStrict(m, b),
+        tg: async (m, b) => { await guard(); return tgStrict(m, b); },
         async mediaUrl(ref) {
           const { data, error } = await db.storage.from("relais-preview-media").createSignedUrl(ref, 300);
           if (error || !data?.signedUrl) throw new Error("Média indisponible dans le stockage");

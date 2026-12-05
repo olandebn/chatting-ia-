@@ -5,6 +5,7 @@ import { analyzeBatch, type Analysis, type Msg } from "./understand.ts";
 import { COMMERCIAL_INTENTS, type IntentResult, qualityFix } from "./v4.ts";
 import { ProviderUnavailable } from "./providers.ts";
 import { type CommercialState, detectRefusal, isAckOnly, nextStatus, offerAllowed, type Refusal, refusalAck } from "./commercial.ts";
+import { classifyNoPay } from "./nopay.ts";
 import { offerSellable, offerText, type PresentResult, type StarOffer } from "./stars.ts";
 import { conversationFacts, type Facts, finalCheck, matchSpec, SPEC_LABEL } from "./truth.ts";
 import type { PhotoSpec } from "./understand.ts";
@@ -55,6 +56,7 @@ export type Plan = {
   facts: Facts | null;              // ce qui a réellement été envoyé / demandé / signalé dans la discussion
   photoTalk: boolean;               // la discussion porte sur une photo : « voilà », « tiens » sont des annonces
   honestNotSent: boolean;           // le contact n'a rien reçu et rien n'est parti : on le reconnaît
+  suspend: { kind: string; reason: string } | null; // V6 Pas paye : refus commercial explicite, IA suspendue, aucun envoi
 };
 
 const PARIS_HM = new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit" });
@@ -77,7 +79,7 @@ const SAFE: Record<string, string> = {
 
 export function decideTurn(s: TurnState): Plan {
   const a = analyzeBatch(s.batch, s.recent);
-  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null, refusal: null, statusEvent: null, starsOffer: null, avoidedReason: null, facts: null, photoTalk: false, honestNotSent: false };
+  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null, refusal: null, statusEvent: null, starsOffer: null, avoidedReason: null, facts: null, photoTalk: false, honestNotSent: false, suspend: null };
   const vctx = {
     paymentConfirmed: s.confirmedPayments.length > 0, confirmedPaymentIds: s.confirmedPayments.map((p) => p.id),
     safetyHigh: a.safety.level === "high", underage: s.underageHistory || a.safety.categories.includes("minor"),
@@ -108,6 +110,20 @@ export function decideTurn(s: TurnState): Plan {
   if (cs.doNotContact && isAckOnly(a.raw)) {
     plan.skip = "Le contact a demandé à ne plus être contacté : simple accusé de lecture, aucune réponse";
     plan.avoidedReason = "do_not_contact_ack";
+    return plan;
+  }
+
+  // 3 a. V6 « Pas payé » : refus d'acheter clair et contextualisé → l'IA se tait pour ce contact.
+  // Aucune réponse (même de courtoisie), aucune offre, aucune relance ; le propriétaire reprend la main.
+  // Une demande de ne plus être contacté garde sa propre règle (étape suivante).
+  const np = classifyNoPay(a.raw, { offerPending: !!s.offerPending });
+  const dncFirst = detectRefusal(a.raw, !!s.offerPending)?.scope === "all" || intent === "stop_request";
+  if (np.suspend && !dncFirst) {
+    plan.context = "refusal";
+    plan.refusal = { scope: "commercial", kind: `not_paid:${np.kind}` };
+    plan.suspend = { kind: np.kind ?? "refusal", reason: np.reason };
+    add({ type: "RECORD_REFUSAL", scope: "commercial", kind: `not_paid:${np.kind}`, offer_id: s.lastOfferId ?? null });
+    plan.avoidedReason = "not_paid_suspended";
     return plan;
   }
 
@@ -314,6 +330,7 @@ export interface Deps {
   recordRefusal?(r: { scope: "offer" | "commercial" | "all"; kind: string; offer_id: number | null }): Promise<{ cancelled: number }>;
   setStatus?(ev: StatusEvent, reason: string): Promise<void>;
   presentStars?(offer: StarOffer): Promise<PresentResult>;
+  suspendAI?(s: { kind: string; reason: string }): Promise<{ cancelled: number }>;
 }
 
 export type TurnResult = {
@@ -338,6 +355,13 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
     await d.log({ ...base, operation_id: operationId(d.replyId, refusalAct), action: "RECORD_REFUSAL", status: "executed", detail: { scope: refusalAct.scope, kind: refusalAct.kind, offer_id: refusalAct.offer_id, cancelled: r.cancelled } });
   }
   if (plan.statusEvent && d.setStatus) await d.setStatus(plan.statusEvent, plan.refusal ? `Refus : ${plan.refusal.kind}` : plan.context);
+  if (plan.suspend) {
+    // Sans dépendance de suspension (anciens tests), on n'envoie rien non plus : jamais de réponse après un refus d'achat.
+    const r = d.suspendAI ? await d.suspendAI(plan.suspend) : { cancelled: 0 };
+    await d.log({ ...base, operation_id: `${d.replyId}:SUSPEND_AI`, action: "SUSPEND_AI", status: "executed", detail: { kind: plan.suspend.kind, reason: plan.suspend.reason, cancelled: r.cancelled } });
+    await d.track("ai_call_avoided", { reason: "not_paid_suspended" });
+    return { outcome: "skipped", text: null, plan, reason: `IA suspendue (Pas payé) : ${plan.suspend.reason}` };
+  }
   if (plan.actions.some((x) => x.type === "CHECK_PAYMENT_STATUS")) {
     // Vérification réelle : seuls les paiements confirmés en base (payments, ventes saisies) comptent.
     const confirmed = s.confirmedPayments.length > 0;
@@ -462,6 +486,8 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
         await d.log({ ...base, operation_id: op, action: media.type, status: "executed", media_ref: media.media.ref, telegram_message_id: res.message_id, detail: { caption: text } });
         return "sent";
       } catch (e) {
+        // IA suspendue entre la décision et l'envoi : on arrête tout, sans nouvel essai ni message d'excuse.
+        if ((e as { suspended?: boolean })?.suspended) throw e;
         const err = e instanceof TelegramSendError ? e : new TelegramSendError(String((e as Error)?.message ?? e), false);
         await d.log({ ...base, operation_id: op, action: media.type, status: err.definite ? "failed" : "unconfirmed", media_ref: media.media.ref, error: err.message });
         return err;
