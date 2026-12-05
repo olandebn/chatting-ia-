@@ -19,7 +19,12 @@ export async function viewMedia(main, tab) {
 }
 
 // ---------- Catalogue IA ----------
-const mediaName = (m) => m.caption || String(m.storage_path).split("/").pop();
+const mediaName = (m) => {
+  if (m.caption) return m.caption;
+  const file = String(m.storage_path || "").split("/").pop();
+  // Les fichiers importés portent un identifiant technique : on affiche un libellé lisible.
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(file) ? `${m.tier === "paid" ? "Média payant" : "Média"} sans titre` : file;
+};
 async function catalogTab(body) {
   body.innerHTML = loadingState("Chargement du catalogue…");
   let items;

@@ -130,7 +130,7 @@ export async function viewLogs(main) {
       { label: "Source", render: (r) => esc(r.src) },
       { label: "Événement", render: (r) => badge(r.kind, r.tone) },
       { label: "Contact", render: (r) => r.chat ? `<a href="#/app/conversations" data-chat="${r.chat}">${esc(r.title || "Ouvrir")}</a>` : "—" },
-      { label: "Détail", render: (r) => `<span class="small">${esc(r.detail)}</span>` },
+      { label: "Détail", render: (r) => `<span class="small clamp-2" title="${esc(r.detail)}">${esc(r.detail)}</span>` },
     ] });
     $$("#log-table [data-chat]").forEach((a) => a.addEventListener("click", () => { state.selectedChat = Number(a.dataset.chat); }));
   };

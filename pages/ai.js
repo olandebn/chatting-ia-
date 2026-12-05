@@ -56,7 +56,7 @@ async function modelTab(body) {
         ${dataTable({ caption: "Erreurs récentes", rows: errors, empty: "Aucune réponse en échec cette semaine.", columns: [
           { label: "Date", render: (r) => `<span class="nowrap">${fmtDate(r.created_at)}</span>` },
           { label: "Contact", render: (r) => esc(r.chats?.title || "—") },
-          { label: "Erreur", render: (r) => `<span style="color:var(--err)">${esc(r.error || "inconnue")}</span>` },
+          { label: "Erreur", render: (r) => `<span class="clamp-2" style="color:var(--err)" title="${esc(r.error || "inconnue")}">${esc(r.error || "inconnue")}</span>` },
         ] })}<p class="hint" style="padding:0 20px 14px"><a href="#/app/journaux">Tous les journaux</a></p></section>
     </div>`;
   $("#resume-ai")?.addEventListener("click", (e) => busy(e.currentTarget, async () => {

@@ -329,7 +329,7 @@ async function loadContactMedia(c) {
     box.innerHTML = `<div class="row" style="justify-content:space-between">${badge(data.quota_used_today ? "Quota du jour utilisé" : "Quota du jour disponible", data.quota_used_today ? "warn" : "ok", true)}
         <a class="small" href="#/app/medias">Bibliothèque</a></div>
       <dl class="kv"><dt>Au catalogue</dt><dd>${data.available}</dd><dt>Déjà envoyées</dt><dd>${data.sent_count}</dd><dt>Inédites</dt><dd>${data.unseen}</dd>
-        <dt>Dernière</dt><dd>${last ? esc(String(last.media_ref).split("/").pop()) + " · " + fmtDate(last.sent_at) : "aucune"}</dd></dl>
+        <dt>Dernier envoi</dt><dd>${last ? fmtDate(last.sent_at) : "aucun"}</dd></dl>
       ${data.history.length ? `<div class="thumbs">${data.history.map((h) => `<figure title="${esc(h.error || "")}">
         ${h.url ? `<img src="${esc(h.url)}" alt="Photo envoyée le ${esc(fmtDate(h.sent_at))}" loading="lazy">` : `<div class="ph">${esc(st[h.delivery_status] || h.delivery_status)}</div>`}
         <figcaption>${esc(st[h.delivery_status] || h.delivery_status)}<br>${fmtDate(h.sent_at)}</figcaption></figure>`).join("")}</div>` : `<p class="muted" style="margin:0">Aucune photo envoyée à ce contact.</p>`}
