@@ -86,6 +86,7 @@ export type Analysis = {
   moreMedia: boolean;      // « une autre », « encore »
   whatsapp: boolean;       // demande de passer sur une autre messagerie / numéro
   meeting: boolean;        // demande de rencontre physique
+  call: boolean;           // demande d'appel (audio ou vidéo), ou appel manqué signalé
   directQuestion: boolean;
   acceptsProposal: boolean; // « oui / vas-y » en réponse à une proposition récente
   ambiguous: boolean;
@@ -132,6 +133,7 @@ const ASK_VERB = re(/\b(tu a|envoie|renvoie|m'envoyer|montre|je veux|je voudrais
 const MORE = re(/\b(une autre|encore une|d'autres|encore|plus de photo|une deuxi[eè]me|une 2e|une nouvelle|re ?une)\b/);
 const SAME = re(/\b(renvoie(?:[- ]la)?(?: moi)? la m[eê]me|la m[eê]me photo|la photo de tout [àa] l'heure|renvoie[- ]la)\b/);
 const WHATSAPP = re(/\b(whatsapp|snap|snapchat|messenger|signal|ton num[ée]ro|ton numero|ton 06|ton 07|ton tel|ton t[ée]l[ée]phone|ton mail|ton e-?mail|ajoute[- ]moi)\b/);
+const CALL = re(/\b(appelle[- ]moi|tu (?:peux|pourrais|veux) m'appeler|m'appelleras|(?:je )?(?:peux|vais|veux) t'appeler|je t'ai appel[ée]e?|t'appeler|appel(?:er)? (?:par|sur) t[ée]l[ée]gramm?e?|appel vid[ée]o|appel audio|coup de fil|facetime|on s'appelle|appelle bb|appelle b[ée]b[ée])\b/);
 const MEETING = re(/\b(se voir|on se voit|se rencontrer|on se rencontre|rencontrer|te rencontrer|venir chez (?:toi|moi)|viens chez moi|je viens chez toi|rendez[- ]vous|rdv|boire un verre|un caf[ée] ensemble|irl|o[uù] tu habites|tu habites o[uù]|ton adresse|en personne)\b/);
 const YES = re(/^(?:oui+|ouais|ouep|yes|yep|ok|okay|d'accord|vas[- ]y|go|envoie|carr[ée]ment|grave|bien s[uû]r|avec plaisir|je veux bien|volontiers)\b/);
 const VAGUE_ONLY = re(/^(?:envoie|m'envoyer|tu m'envoies|montre|tu peux|t'envoie|alors|et alors|donc|bah|ben|hein|quoi|ok et|et)\s*\??\s*$/);
@@ -152,7 +154,7 @@ export function analyzeBatch(batch: Msg[], recent: Msg[] = []): Analysis {
   const proposalPhoto = !lastIsRealMedia && /\b(photo|aper[çc]u|selfie)\b.*\?|\btu veux (?:que je|une|voir)|\bje (?:t'|te )?(?:en )?(?:envoie|montre|r?envoie) (?:un|une|le|la|mon|ma)?\s*(?:petit |petite )?(?:aper[çc]u|photo|selfie)/iu.test(lastOutText);
 
   let media: Analysis["media"] = null;
-  if (MEDIA_VIDEO.test(text)) media = "video";
+  if (MEDIA_VIDEO.test(text) && !/appel vid[ée]o|facetime/iu.test(text)) media = "video";
   else if (MEDIA_PHOTO.test(text) && (ASK_VERB.test(text) || /\?/.test(text) || MORE.test(text) || /^(?:une )?photo\b/iu.test(text))) media = "photo";
   // Le contact propose SON média ou parle d'une demande passée : ce n'est pas une demande de photo.
   //   « Tu veux voir une vidéo de moi… », « je veux le montrer un selfie », « parce que je t'ai demandé une photo ».
@@ -185,6 +187,7 @@ export function analyzeBatch(batch: Msg[], recent: Msg[] = []): Analysis {
     moreMedia: MORE.test(text),
     whatsapp: WHATSAPP.test(text),
     meeting: MEETING.test(text),
+    call: CALL.test(text),
     directQuestion: /\?/.test(raw) || re(/^(?:est-ce que|tu|t'es|c'est|comment|pourquoi|quand|o[uù]|qui|quel|quelle|combien)\b/).test(text),
     acceptsProposal, ambiguous, clarification, safety,
   };

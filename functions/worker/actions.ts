@@ -95,7 +95,7 @@ export function pickFreeMedia(unseen: MediaItem[], random: () => number = Math.r
 
 // ---------- Validateur d'affirmations avant envoi ----------
 // Bloque toute phrase qui affirme une action non confirmée par le système.
-export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "photo_promise" | "receipt_assumed" | "preview_referenced" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting";
+export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "photo_promise" | "receipt_assumed" | "preview_referenced" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting" | "call";
 
 const UB = String.raw`(?:(?<![\p{L}\p{N}])(?=[\p{L}\p{N}])|(?<=[\p{L}\p{N}])(?![\p{L}\p{N}]))`;
 const r = (x: RegExp) => new RegExp(x.source.replaceAll(String.raw`\b`, UB), "iu");
@@ -109,6 +109,8 @@ const CLAIMS: { kind: ClaimKind; re: RegExp }[] = [
   { kind: "delivered", re: r(/\b(c['’]est d[ée]bloqu[ée]|je (?:t['’]?ai |viens de )d[ée]bloqu[ée]|tu as (?:maintenant )?acc[eè]s|ton acc[eè]s est (?:activ[ée]|ouvert)|c['’]est livr[ée])\b/) },
   { kind: "notification", re: r(/\b(je (?:t['’]?ai|viens de te) (?:notifi[ée]|envoy[ée] une notif)|tu as d[ûu] recevoir une notif)\b/) },
   { kind: "network_issue", re: r(/\b(r[ée]seau (?:est )?(?:vraiment )?(?:capricieux|nul|pourri|lent)|(?:probl[eè]me|souci|bug) (?:de |du )?(?:r[ée]seau|connexion|t[ée]l[ée]phone|appli|telegram)|[çc]a (?:ne )?(?:veut pas |pas )?(?:passe|charge) pas|mon t[ée]l[ée]phone (?:bug|beugue|plante)|telegram (?:bug|beugue|plante))\b/) },
+  // Appels (audio ou vidéo) : le personnage ne peut ni appeler ni être appelé, ni « voir passer » un appel, ni garder un numéro.
+  { kind: "call", re: r(/\b(je (?:te |t['’])(?:appellerai|rappellerai|rappelle)|je (?:te |t['’])appelle(?! (?:mon|ma|b[ée]b[ée]|ch[ée]ri)|\s*sur)|je vais (?:te |t['’])(?:appeler|rappeler)|tu peux m['’]appeler|appelle[- ]moi|on (?:peut |pourra |va )?s['’]appeler|(?:pas|rien) vu (?:passer )?(?:l['’]|ton |d['’]|un )appel|j['’]ai (?:rat[ée]|manqu[ée]) (?:ton |l['’]|un )appel|je (?:note|garde|enregistre|prends|retiens) ton (?:num[ée]ro|t[ée]l)|appel vid[ée]o (?:ce soir|demain|bient[ôo]t|plus tard))\b/) },
   { kind: "meeting", re: r(/\b(je (?:vais|peux|veux) (?:venir|passer) te voir|viens (?:chez moi|me voir)|on (?:se voit|se retrouve|se rencontre) (?:ce soir|demain|chez moi|en vrai|bient[ôo]t)|je t['’]?attends (?:chez moi|[àa] la maison|dans mon lit)|rendez[- ]vous (?:ce soir|demain|chez))\b/) },
 ];
 const CONTACT_DETAILS = /(?:\+?\d[\d .-]{7,}\d)|[\w.+-]+@[\w-]+\.[\w.]+/;
@@ -179,6 +181,7 @@ export function validateClaims(text: string, c: ClaimContext): ClaimResult {
 // Utilisées seulement quand le texte du modèle a été entièrement bloqué ou quand aucun modèle ne répond.
 export const FALLBACKS: Record<string, string[]> = {
   whatsapp: ["Je préfère qu'on reste ici sur Telegram, c'est là que je réponds.", "Je reste sur Telegram, c'est plus simple pour moi.", "Ici sur Telegram c'est très bien, je n'utilise pas d'autre appli pour discuter."],
+  call: ["Je ne fais pas d'appels, je reste ici par message.", "Pas d'appel de mon côté, je préfère qu'on s'écrive ici.", "Je ne peux pas appeler, mais je suis là pour discuter ici."],
   meeting: ["Je ne fais pas de rencontres, mes échanges restent en ligne, ici.", "Pas de rendez-vous en vrai pour moi, mais on peut continuer à discuter ici.", "Je reste en ligne, je ne rencontre personne en personne."],
   no_free_photo: ["Je n'ai pas de photo à t'envoyer pour l'instant, désolée.", "Là je ne peux pas t'envoyer de photo, désolée.", "Pas de photo de dispo pour l'instant."],
   no_video: ["Je n'envoie pas de vidéo ici.", "Pas de vidéo de mon côté sur Telegram.", "Les vidéos, je n'en partage pas ici."],

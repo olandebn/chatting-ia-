@@ -296,3 +296,11 @@ Deno.test("description interne : choisit la photo demandée (selfie, miroir, de 
   assert(/de face/.test(r3.out[0].text!), r3.out[0].text!);
   for (const c of [m, f, g]) assert(c.sent.every((x) => !/miroir, tenue|portrait de face/.test(x.text ?? "")), "description divulguée");
 });
+
+Deno.test("demande d'appel : le modèle promet de rappeler → bloqué, réponse honnête, aucune promesse", async () => {
+  const c = conversation({ model: () => "Je t'appellerai dès que j'aurai un moment de libre 😊" });
+  const r = await c.say("Merci, mon amour, quand m'appelleras-tu bébé ?");
+  assertEquals(r.out.length, 1);
+  assert(/appel/.test(r.out[0].text!) && !/t'appellerai|rappeler/.test(r.out[0].text!), r.out[0].text!);
+  assert(c.logs.some((l) => l.status === "refused" && /call/.test(l.error ?? "")));
+});

@@ -168,6 +168,10 @@ export function decideTurn(s: TurnState): Plan {
     plan.guidance.push("WhatsApp, Snapchat, numéro de téléphone ou e-mail : tu n'en donnes pas et tu ne peux rien faire là-bas. Dis simplement que tu préfères rester ici sur Telegram. N'invente aucun problème de réseau.");
     plan.fallback = "whatsapp";
   }
+  if (a.call) {
+    plan.guidance.push("Appel (audio ou vidéo) : tu ne peux ni appeler ni être appelée, et tu n'as vu passer aucun appel. Dis-le simplement et gentiment, une seule fois. Ne promets jamais de rappeler plus tard et n'invente aucune excuse (occupée, réseau, pas vu l'appel).");
+    plan.fallback ??= "call";
+  }
   if (a.meeting) {
     plan.guidance.push("Demande de rencontre : tu ne rencontres personne en vrai et tu ne proposes aucun lieu ni rendez-vous. Les échanges restent ici, en ligne.");
     plan.fallback ??= "meeting";
@@ -416,7 +420,7 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
       text = v.text || null;
       if (!text && !media) {
         // Une seule régénération avec la raison du refus ; jamais de formule creuse sans rapport.
-        const again = await d.llm([...plan.guidance, "Ta réponse précédente annonçait ou promettait un envoi (photo, lien…) qui n'a pas eu lieu. Réécris-la sans rien annoncer ni promettre : réponds simplement et honnêtement à la personne."]).catch(() => null);
+        const again = await d.llm([...plan.guidance, "Ta réponse précédente annonçait ou promettait quelque chose qui n'a pas eu lieu ou qui est impossible (photo, lien, appel…). Réécris-la sans rien annoncer ni promettre : réponds simplement et honnêtement à la personne."]).catch(() => null);
         const v2 = again ? validateClaims(qualityFix(again, recentAi, { maxEmojis: s.maxEmojis }).text ?? "", ctx) : null;
         text = v2 && !v2.violations.length && v2.text ? v2.text : plan.fallback ? pickFallback(plan.fallback, recentAi) : null;
       }
