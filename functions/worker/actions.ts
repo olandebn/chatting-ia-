@@ -95,14 +95,14 @@ export function pickFreeMedia(unseen: MediaItem[], random: () => number = Math.r
 
 // ---------- Validateur d'affirmations avant envoi ----------
 // Bloque toute phrase qui affirme une action non confirmée par le système.
-export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting";
+export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "photo_promise" | "receipt_assumed" | "preview_referenced" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting";
 
 const UB = String.raw`(?:(?<![\p{L}\p{N}])(?=[\p{L}\p{N}])|(?<=[\p{L}\p{N}])(?![\p{L}\p{N}]))`;
 const r = (x: RegExp) => new RegExp(x.source.replaceAll(String.raw`\b`, UB), "iu");
 const CLAIMS: { kind: ClaimKind; re: RegExp }[] = [
   { kind: "whatsapp", re: r(/\b(whats ?app|snap(?:chat)?|signal|messenger|telegram perso|mon num[ée]ro|mon 0[67]|t['’]?ajoute(?:r)? sur|je t['’]?(?:ajoute|appelle|[ée]cris) sur)\b/) },
   { kind: "other_message", re: r(/\b(je (?:viens de |t['’]?ai )(?:te )?(?:r?envoy[ée]|[ée]crit|laiss[ée]) (?:un |une |des |le |mon )?(?:petit )?(?:message|msg|texto|sms|vocal|mail)|regarde (?:tes|ton) (?:messages?|mails?|sms|bo[iî]te|t[ée]l[ée]phone|whats ?app)|je t['’]?ai r[ée]pondu (?:l[àa]-bas|ailleurs|en priv[ée]))\b/) },
-  { kind: "photo_sent", re: r(/\b(je (?:viens de |t['’]?ai )(?:te |t['’])?(?:r?envoy[ée]|envoie|mis|partag[ée])(?:[^.!?\n]{0,30})\b(?:photos?|selfies?|images?|pics?)|(?:voil[àa]|voici|tiens)[^.!?\n]{0,25}\b(?:photos?|selfies?|images?)|regarde (?:la|ma|cette) (?:photo|image)|tu as (?:vu|re[çc]u|aim[ée]) (?:la|ma|les|mes) (?:photos?|images?)|je (?:vais )?(?:te |t['’])?(?:r?envoie|r?envoyer|montre|montrer)[^.!?\n]{0,25}\b(?:photos?|selfies?|images?|pics?))\b/) },
+  { kind: "photo_sent", re: r(/\b(je (?:viens de |t['’]?ai )(?:te |t['’])?(?:r?envoy[ée]|envoie|mis|partag[ée])(?:[^.!?\n]{0,30})\b(?:photos?|selfies?|images?|pics?|aper[çc]us?)|(?:voil[àa]|voici|tiens)[^.!?\n]{0,25}\b(?:photos?|selfies?|images?|aper[çc]us?)|regarde (?:la|ma|cette) (?:photo|image)|tu as (?:vu|re[çc]u|aim[ée]) (?:la|ma|les|mes) (?:photos?|images?)|je (?:vais )?(?:te |t['’])?(?:r?envoie|r?envoyer|montre|montrer)[^.!?\n]{0,25}\b(?:photos?|selfies?|images?|pics?|aper[çc]us?)|je (?:te |t['’])?(?:l['’]|la |les )?ai (?:bien |d[ée]j[àa] |pourtant )?(?:r?envoy[ée]e?s?|montr[ée]e?s?|partag[ée]e?s?)|que je (?:te |t['’])(?:ai |les ai |l['’]ai )?(?:r?envoy[ée]e?s?|montr[ée]e?s?))\b/) },
   { kind: "video_sent", re: r(/\b(je (?:viens de |t['’]?ai )(?:te |t['’])?(?:r?envoy[ée]|envoie|partag[ée])(?:[^.!?\n]{0,30})\bvid[ée]os?|(?:voil[àa]|voici|tiens)[^.!?\n]{0,25}\bvid[ée]os?|tu as (?:vu|re[çc]u|aim[ée]) (?:la|ma|les|mes) vid[ée]os?|je (?:vais )?(?:te |t['’])?(?:r?envoie|r?envoyer|montre|montrer)[^.!?\n]{0,25}\bvid[ée]os?)\b/) },
   { kind: "link_sent", re: r(/\b(je (?:viens de |t['’]?ai )(?:te |t['’])?(?:r?envoy[ée]|donn[ée]|mis) (?:le|un|mon) lien|clique sur le lien (?:que je t['’]?ai|au[- ]dessus))\b/) },
   { kind: "payment_received", re: r(/\b(j['’]?ai (?:bien )?re[çc]u ton (?:paiement|argent|virement)|paiement (?:bien )?(?:re[çc]u|valid[ée]|confirm[ée])|c['’]est (?:bien )?pay[ée]|merci pour ton (?:achat|paiement))\b/) },
@@ -112,6 +112,29 @@ const CLAIMS: { kind: ClaimKind; re: RegExp }[] = [
   { kind: "meeting", re: r(/\b(je (?:vais|peux|veux) (?:venir|passer) te voir|viens (?:chez moi|me voir)|on (?:se voit|se retrouve|se rencontre) (?:ce soir|demain|chez moi|en vrai|bient[ôo]t)|je t['’]?attends (?:chez moi|[àa] la maison|dans mon lit)|rendez[- ]vous (?:ce soir|demain|chez))\b/) },
 ];
 const CONTACT_DETAILS = /(?:\+?\d[\d .-]{7,}\d)|[\w.+-]+@[\w-]+\.[\w.]+/;
+// Dans une conversation où il est question de photo : « voilà », « tiens », « regarde plus haut »… désignent une photo.
+const PHOTO_DEICTIC = r(/(?:^(?:re)?voil[àa]\b|^voici\b|^tiens\b|\bla (?:re)?voil[àa]\b|\bla voici\b|c'est celle[- ]l[àa]|\bregarde (?:plus haut|au[- ]dessus|bien|ton historique|dans (?:le|ta|la) (?:chat|conv|discussion))|\bscroll|\bremonte (?:la|dans la|un peu)|\bv[ée]rifi[ée]? (?:bien )?ton historique|\bhistorique de messages|\btu (?:la |les |l')?vois (?:bien )?maintenant|\btu peux (?:v[ée]rifier|regarder)|^(?:alors |bon |ok |bah )?regarde\b|📸|\ble lien ne (?:doit|marche|fonctionne)|\bessaie de (?:cliquer|regarder|recharger))/);
+// Promesse d'envoi d'une photo (seulement tenue si une photo part réellement avec le message).
+const PHOTO_PROMISE = r(/\b(?:je (?:te |t')(?:la |l'|les |en )?(?:r?envoie|montre)(?! (?:des |un |plein de |gros )?(?:bisous?|c[aâ]lins?|kiss|baisers?|gros bisous))|je (?:la |l'|les )(?:te )?(?:r?envoie|montre)|je vais (?:te |t')?(?:la |l'|les |en )?(?:r?envoyer|montrer)|j'y pense|je m'en occupe|je te pr[ée]pare (?:une|un|des|quelque)|[çc]a arrive (?:tr[eè]s )?(?:bient[ôo]t|vite|tout de suite)|[çc]a vaut le coup d'attendre|(?:tout de suite|juste apr[eè]s|dans (?:une|deux|2|5|quelques) (?:minutes?|secondes?|min|sec))(?=[^.!?]*$))/);
+// Affirmer que la personne a reçu la photo (jamais sans confirmation de sa part).
+const RECEIPT = r(/\b(?:tu (?:l'as|les as) (?:bien |d[ée]j[àa] )?(?:re[çc]ue?s?|eue?s?|vue?s?)|tu as (?:bien )?re[çc]u (?:la|ma|les|mes)|elle est (?:bien )?(?:partie|arriv[ée]e)|donc tu l'as)\b/);
+const PHOTO_NOUN = r(/\b(?:photos?|selfies?|images?|pics?|aper[çc]us?|vid[ée]os?|contenus?|surprises?)\b/);
+// Parler d'un aperçu comme déjà vu (« j'espère que mon petit aperçu t'a plu ») : vrai seulement si un média est réellement parti.
+const PREVIEW_REF = r(/\b(?:j'esp[eè]re que (?:mon|ma|mes) (?:petit |petite |petits |petites )?(?:aper[çc]us?|photos?|selfies?) (?:t'a|t'ont) plu|tu as (?:bien )?aim[ée] (?:mon|ma|mes) (?:petit |petite )?(?:aper[çc]u|photo|selfie)s?)\b/);
+
+/** Types d'affirmations photo contenues dans un texte (utilisé aussi pour relire l'historique). */
+export function photoClaimKinds(text: string, photoContext: boolean): ClaimKind[] {
+  const out = new Set<ClaimKind>();
+  for (const s of sentences(String(text || "").replace(/[’`]/g, "'"))) {
+    const low = s.toLowerCase();
+    if (CLAIMS.find((c) => c.kind === "photo_sent")!.re.test(low)) out.add("photo_sent");
+    if (photoContext && PHOTO_DEICTIC.test(low)) out.add("photo_sent");
+    if ((photoContext || PHOTO_NOUN.test(low)) && PHOTO_PROMISE.test(low)) out.add("photo_promise");
+    if (!low.includes("?") && RECEIPT.test(low)) out.add("receipt_assumed");
+    if (PREVIEW_REF.test(low)) out.add("preview_referenced");
+  }
+  return [...out];
+}
 
 export type ClaimContext = {
   photoAttached: boolean;     // le texte part comme légende d'une photo réellement envoyée
@@ -119,6 +142,9 @@ export type ClaimContext = {
   linkInThisMessage: boolean; // le message contient lui-même le lien (offre déterministe)
   paymentConfirmed: boolean;
   realSendFailure: boolean;   // un échec Telegram réel vient d'avoir lieu
+  photoContext?: boolean;     // la conversation porte sur une photo : « voilà », « tiens » désignent une photo
+  receiptConfirmed?: boolean; // la personne vient de confirmer avoir reçu la photo
+  realMediaSent?: boolean;    // un média est réellement parti (confirmé par Telegram) et la personne n'a pas dit ne rien avoir reçu
 };
 export type ClaimResult = { text: string; violations: ClaimKind[] };
 
@@ -131,7 +157,9 @@ export function validateClaims(text: string, c: ClaimContext): ClaimResult {
   const allowed = (k: ClaimKind) =>
     (k === "photo_sent" && c.photoAttached) || (k === "video_sent" && c.videoAttached) ||
     (k === "link_sent" && c.linkInThisMessage) || (k === "payment_received" && c.paymentConfirmed) ||
-    (k === "network_issue" && c.realSendFailure);
+    (k === "network_issue" && c.realSendFailure) ||
+    (k === "photo_promise" && c.photoAttached) || (k === "receipt_assumed" && !!c.receiptConfirmed) ||
+    (k === "preview_referenced" && (c.photoAttached || !!c.realMediaSent));
   // Les marqueurs « [photo] », « <image> », « ![](…) » ne sont jamais un vrai média : toujours retirés.
   let src = String(text || "");
   const stripped = src.replace(/\[\s*(?:photo|image|selfie|vid[eé]o|video|picture|pic|aper[çc]u)[^\]]{0,40}\]|<\s*(?:photo|image|selfie|vid[eé]o)\s*\/?>|!\[[^\]]*\]\([^)]*\)/giu, "");
@@ -139,6 +167,7 @@ export function validateClaims(text: string, c: ClaimContext): ClaimResult {
   const kept = sentences(src).filter((s) => {
     let ok = true;
     for (const cl of CLAIMS) if (cl.re.test(s) && !allowed(cl.kind)) { violations.add(cl.kind); ok = false; }
+    for (const k of photoClaimKinds(s, !!c.photoContext)) if (!allowed(k)) { violations.add(k); ok = false; }
     if (CONTACT_DETAILS.test(s.replace(/https?:\/\/\S+/g, ""))) { violations.add("contact_details"); ok = false; }
     // « délivré / débloqué » n'est jamais affirmé par l'IA : la livraison est un fait système.
     return ok;
@@ -151,9 +180,14 @@ export function validateClaims(text: string, c: ClaimContext): ClaimResult {
 export const FALLBACKS: Record<string, string[]> = {
   whatsapp: ["Je préfère qu'on reste ici sur Telegram, c'est là que je réponds.", "Je reste sur Telegram, c'est plus simple pour moi.", "Ici sur Telegram c'est très bien, je n'utilise pas d'autre appli pour discuter."],
   meeting: ["Je ne fais pas de rencontres, mes échanges restent en ligne, ici.", "Pas de rendez-vous en vrai pour moi, mais on peut continuer à discuter ici.", "Je reste en ligne, je ne rencontre personne en personne."],
-  no_free_photo: ["Je n'ai pas d'autre photo à t'envoyer gratuitement pour l'instant.", "Là je n'ai plus de photo gratuite à partager, désolée.", "Je t'ai déjà montré ce que je pouvais envoyer gratuitement."],
+  no_free_photo: ["Je n'ai pas de photo à t'envoyer pour l'instant, désolée.", "Là je ne peux pas t'envoyer de photo, désolée.", "Pas de photo de dispo pour l'instant."],
   no_video: ["Je n'envoie pas de vidéo ici.", "Pas de vidéo de mon côté sur Telegram.", "Les vidéos, je n'en partage pas ici."],
-  generic: ["Dis-m'en un peu plus.", "Je t'écoute.", "Ah oui ? Raconte."],
+  generic: ["Je ne suis pas sûre de t'avoir bien compris, tu parles de quoi ?"],
+  photo_not_sent: ["Tu as raison, elle n'est pas partie, désolée. Je ne t'ai rien envoyé pour l'instant.", "Non, rien n'est parti de mon côté, désolée.", "Elle n'est pas partie, désolée : je ne peux pas te l'envoyer pour l'instant."],
+  // Une vraie photo est déjà partie plus tôt : on ne dit jamais « je ne t'ai rien envoyé ».
+  no_other_photo: ["Je n'ai pas d'autre photo à t'envoyer pour l'instant, désolée.", "Pas d'autre photo de dispo pour l'instant, désolée.", "Là je ne peux pas t'en envoyer une autre, désolée."],
+  not_received_handoff: ["Je suis désolée, ça ne marche pas comme prévu. Je préfère vérifier avant de te promettre quoi que ce soit, je reviens vers toi.", "Désolée pour ça. Je vérifie ce qui se passe de mon côté avant de te promettre quoi que ce soit."],
+  photo_failed_final: ["Elle ne veut pas partir de mon côté, désolée. Je regarde ça et je reviens vers toi."],
   stars_open: ["Je te l'ai mise juste au-dessus 🙂", "Elle est juste au-dessus si tu veux 🙂"],
   all_seen: ["Je t'ai déjà montré mes petits aperçus disponibles pour l'instant 🤭", "Tu as déjà vu tous mes petits aperçus du moment 🤭", "Là tu as déjà tout vu de ce que je peux montrer gratuitement 🤭"],
   daily_used: ["Je t'en ai déjà envoyé une aujourd'hui 🤭", "Une petite photo par jour, et tu as déjà eu la tienne aujourd'hui 😉", "Tu as déjà eu ton petit aperçu du jour 🤭"],
@@ -162,6 +196,11 @@ export const FALLBACKS: Record<string, string[]> = {
 };
 export function pickFallback(kind: keyof typeof FALLBACKS, recentAi: string[]): string {
   const opts = FALLBACKS[kind] ?? FALLBACKS.generic;
-  const used = new Set(recentAi.map((x) => x.trim()));
-  return opts.find((o) => !used.has(o)) ?? opts[0];
+  // Un texte fixe peut avoir été préfixé (« Tu as raison… ») : on compare par inclusion pour ne jamais le répéter.
+  return opts.find((o) => !recentAi.some((x) => x.includes(o))) ?? opts[0];
+}
+/** Texte de secours écrit par le système lui-même (vrai par construction) : jamais une « annonce fausse ». */
+export function isSystemFallback(text: string): boolean {
+  const t = text.trim();
+  return Object.values(FALLBACKS).some((opts) => opts.some((o) => t.includes(o)));
 }

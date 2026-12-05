@@ -8,6 +8,7 @@ import type { Msg } from "./understand.ts";
 import { budgetAllows, circuitAfter, circuitAllows, costUsd, MAX_QUEUE_HOURS, parsePrice, type ProviderState } from "./budget.ts";
 import { nextStatus, type ContactStatus } from "./commercial.ts";
 import { isAuthorizedTestChat, presentStarsOffer, type StarOffer, starsActiveFor } from "./stars.ts";
+import { annotateForModel } from "./truth.ts";
 
 export const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -170,6 +171,7 @@ export async function generateReply(a: Account, chat: any, noSalesLinks = false,
   const history = (hist ?? []).reverse();
   // Messages Claude : contact = user, propriétaire/IA = assistant ; on fusionne les rôles consécutifs
   const msgs: { role: "user" | "assistant"; content: string }[] = [];
+  let hadRealMedia = false;
   for (const m of history) {
     const role = m.role === "contact" ? "user" : "assistant";
     // A prior literal [photo] message was NOT an uploaded Telegram image.
@@ -178,7 +180,9 @@ export async function generateReply(a: Account, chat: any, noSalesLinks = false,
     const safeHistoryText = realMedia
       ? `(Le système a réellement envoyé une photo à ce moment-là${realMedia[1] ? `, avec la légende : ${realMedia[1]}` : ""})`
       : m.role === "ai" && /^\s*\[\s*(?:photo|image|selfie|vid[eé]o)\s*\]\s*$/i.test(raw)
-      ? "[Ancienne réponse erronée : aucun fichier média envoyé]" : raw;
+      ? "[Ancienne réponse erronée : aucun fichier média envoyé]"
+      : m.role === "ai" ? annotateForModel({ role: "ai", text: raw }, hadRealMedia) : raw; // « voilà » sans photo : signalé comme faux
+    if (realMedia || (m.role === "owner" && /^\[(?:photo|vid[ée]o)\]$/iu.test(raw.trim()))) hadRealMedia = true;
     const last = msgs[msgs.length - 1];
     if (last && last.role === role) last.content += "\n" + safeHistoryText;
     else msgs.push({ role, content: safeHistoryText });
@@ -548,7 +552,7 @@ async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation")
     db.from("messages").select("role,text,created_at").eq("chat_id", chat.id).gte("created_at", since30).order("created_at", { ascending: false }).limit(40),
     db.from("messages").select("created_at").eq("chat_id", chat.id).in("role", ["ai", "owner"]).order("created_at", { ascending: false }).limit(1).maybeSingle(),
     db.from("preview_campaign_settings").select("enabled,auto_enabled,preview_image_path").eq("user_id", a.user_id).maybeSingle(),
-    db.from("media_items").select("id,storage_path,kind,tier,caption,link_id,position").eq("user_id", a.user_id).eq("active", true).order("position").order("id"),
+    db.from("media_items").select("id,storage_path,kind,tier,caption,description,link_id,position").eq("user_id", a.user_id).eq("active", true).order("position").order("id"),
     // Historique des envois (source de vérité de la règle anti-répétition) : tout l'historique de ce contact.
     db.from("media_send_history").select("media_ref,kind,delivery_status,sent_at").eq("contact_id", chat.id).in("delivery_status", ["sent", "unconfirmed"]),
     // Usage global de chaque média (envois confirmés, tous contacts) pour varier les choix.
@@ -565,7 +569,7 @@ async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation")
   }));
   const usage = new Map<string, number>();
   for (const g of globalSent ?? []) usage.set(g.media_ref, (usage.get(g.media_ref) ?? 0) + 1);
-  const catalog: MediaItem[] = (items ?? []).map((i: any) => ({ id: i.id, ref: i.storage_path, kind: i.kind, tier: i.tier, caption: i.caption, link_id: i.link_id, globalSent: usage.get(i.storage_path) ?? 0 }));
+  const catalog: MediaItem[] = (items ?? []).map((i: any) => ({ id: i.id, ref: i.storage_path, kind: i.kind, tier: i.tier, caption: i.caption, label: i.description ?? null, link_id: i.link_id, globalSent: usage.get(i.storage_path) ?? 0 }));
   return {
     mode, batch, recent,
     freeMediaEnabled: !!(setup?.enabled && setup?.auto_enabled),

@@ -93,7 +93,8 @@ Deno.test("2. échec Telegram → « Oups… je réessaie », un seul nouvel ess
   const r2 = await runTurn(m2, state({ batch: [contact("envoie une photo stp")] }));
   assertEquals(r2.outcome, "failed");
   assertEquals(m2.sentMedia.length, 0);
-  assertEquals(m2.sentTexts.length, 1); // seulement le message d'échec honnête
+  // « je réessaie », puis, après le second échec, un message honnête : la photo n'est pas partie (aucune promesse).
+  assertEquals(m2.sentTexts, ["Oups, ma photo n'est pas passée, je réessaie 🤍", "Elle ne veut pas partir de mon côté, désolée. Je regarde ça et je reviens vers toi."]);
   assert(m2.handoffs.some((h) => /échoué/.test(h)));
 
   // Réponse Telegram incertaine : pas de nouvel essai (risque de doublon), pas d'affirmation, humain prévenu.

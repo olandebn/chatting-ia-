@@ -10,6 +10,17 @@ const re = (r: RegExp) => new RegExp(r.source.replaceAll(String.raw`\b`, UB), "i
 
 // Remplacements mot à mot (après mise en minuscules). L'ordre compte : expressions d'abord.
 const PHRASES: [RegExp, string][] = [
+  // Orthographe phonétique fréquente (« esque », « set quoi », « ranvoi », « jai rien », « jatan »).
+  [/\best[- ]?ce que\b|\besque\b|\beske\b|\besq\b|\bestce que\b|\bes que\b/g, "est-ce que"],
+  [/\b(?:sets?|sé|cé|cest|c'est)\b(?= (?:quoi|koi|ça|sa|la|là|ma|celle|pas|qui|bon|vrai|moi|toi))/g, "c'est"],
+  [/\bc'est sa\b/g, "c'est ça"], [/\bsa (?=va|marche|me |te |fait|d[ée]range|arrive)/g, "ça "],
+  [/\br[ae]nvoi[esz]?\b|\br[ae]nvoy[eé]r?\b|\brenvoy\b/g, "renvoie"],
+  [/\bl['’ ]?[ae]nvoi[esz]?\b/g, "l'envoies"],
+  [/\bj['’ ]ai\b|\bjai\b/g, "j'ai"],
+  [/\bre[çcs]ue?s?\b|\bresu\b/g, "reçu"],
+  [/\bj['’ ]?at+[ae]n[dt]?s?\b|\bjatan\b/g, "j'attends"],
+  [/\bdevan\b/g, "devant"], [/\bpigama\b|\bpyjam\b/g, "pyjama"], [/\bmiroire\b/g, "miroir"],
+  [/\bpour?r?ai[st]?\b/g, "pourrais"],
   [/\bs['’]?te? ?pl[ae]i?[st]?\b|\bstp\b|\bsvp\b|\bsil te plait\b/g, "s'il te plaît"],
   [/\bc ?koi\b|\bc ?quoi\b/g, "c'est quoi"],
   [/\bc ?combien\b|\bcb\b|\bcmb\b|\bcombi[e]?n\b/g, "combien"],
@@ -80,11 +91,44 @@ export type Analysis = {
   ambiguous: boolean;
   clarification: string | null;
   safety: Safety;
+  notReceived: boolean;     // « j'ai rien », « je l'ai pas », ou « oui » à « tu l'as pas reçue ? »
+  receivedConfirmed: boolean; // « oui » à « tu l'as reçue ? »
+  resend: boolean;          // « renvoie », « ranvoi »
+  photoSpec: PhotoSpec[];   // ce que la photo doit montrer : face, dos, selfie, miroir, tenue…
+  followUp: boolean;        // relance courte (« alors ? », « je pourrais voir », « j'attends », « oui stp »)
 };
 
-const MEDIA_PHOTO = re(/\b(photo|selfie|image|pic|picture|montre[- ]?moi|te voir|ta t[eê]te|ton visage|[àa] quoi tu ressembles)\b/);
+// ---------- Précisions sur la photo demandée ----------
+export type PhotoSpec = "front" | "back" | "selfie" | "mirror" | "face" | "outfit" | "lingerie" | "feet";
+export const SPEC_RE: Record<PhotoSpec, RegExp> = {
+  front: re(/\b(de (?:face|devant)|en face|vue de face)\b/),
+  back: re(/\b(de dos|de derri[eè]re|ton dos|tes fesses|ton cul)\b/),
+  selfie: re(/\b(selfie|autoportrait)\b/),
+  mirror: re(/\b(miroir|glace)\b/),
+  face: re(/\b(ton visage|ta t[eê]te|ta bouche|tes yeux|ton sourire)\b/),
+  outfit: re(/\b(tenue|habill[ée]e?|robe|jupe|pyjama|ta tenue|ce que tu portes)\b/),
+  lingerie: re(/\b(lingerie|sous[- ]v[eê]tements?|culotte|string|soutien[- ]gorge|nuisette|maillot)\b/),
+  feet: re(/\b(tes pieds|pieds)\b/),
+};
+export function photoSpecs(text: string): PhotoSpec[] {
+  const t = normalizeFr(text);
+  return (Object.keys(SPEC_RE) as PhotoSpec[]).filter((k) => SPEC_RE[k].test(t));
+}
+
+// ---------- « Je n'ai rien reçu » ----------
+const NOT_RECEIVED = re(/(?:^(?:toujours|encore) (?:rien|pas)\b)|\bje (?:ne )?vois (?:aucune?|pas (?:d'|de |la |ta |ton |les |tes )?)\s*(?:photos?|aper[çc]us?|images?)\b|\by a (?:pas|aucune?) (?:de )?(?:photos?|aper[çc]us?)\b|\b(j'ai (?:toujours )?(?:rien|pas|jamais) (?:re[çc]u|eu|vu)|j'ai rien|j'ai toujours rien|je l'ai (?:toujours )?(?:pas|jamais)|je les ai (?:toujours )?pas|rien re[çc]u|pas re[çc]u|rien (?:ne )?(?:s'affiche|arrive|est arriv[ée])|je (?:la |les |l')?vois (?:rien|pas)|[çc]a (?:n'?)?arrive pas|elle (?:n'?)?(?:est|arrive) pas|j'ai que (?:[çc]a|c'est (?:[çc]a|la|là|celle))|j'ai que (?:celle|cell)|tu (?:es|est) s[uû]re? (?:que tu|de) (?:me )?l'envoie|o[uù] (?:est|elle est) la photo|elle est o[uù] la photo|je l'ai pas re[çc]u)\b/);
+// Question récente de l'IA sur la réception : négative (« tu l'as pas reçue ? ») ou positive (« tu l'as reçue ? »).
+const ASK_NEG_RECEIPT = re(/\b(tu (?:l'as|les as|l'a) (?:pas|toujours pas|jamais) (?:re[çc]u|eu|vu)|(?:t'as|tu as) (?:rien|pas) re[çc]u|elle (?:est|est toujours) pas arriv[ée]e?)[^?]*\?/);
+const ASK_POS_RECEIPT = re(/\b(tu (?:l'as|les as) (?:bien )?(?:re[çc]u|eu|vu)|elle est (?:bien )?arriv[ée]e?)[^?]*\?/);
+const ANSWER_YES = re(/^(?:oui+|ouais|ouep|yes|si|ok|c'est [çc]a|oui c'est [çc]a|exact|exactement|voil[àa])\b/);
+const ANSWER_NO = re(/^(?:non+|nan|nn|no|pas du tout|toujours pas|rien)\b/);
+const FOLLOW_UP = re(/^(?:ok |oui |bon )?(?:alors|et alors|donc|bah alors|j'attends|je pourrais (?:voir|l'avoir|la voir)|je peux (?:voir|l'avoir|la voir)|oui s'il te pla[iî]t|stp|s'il te pla[iî]t|vas[- ]y|envoie|renvoie(?: la| moi| la moi)?|je veux voir|montre)\b[\s?!.]*$/);
+
+const MEDIA_PHOTO = re(/\b(photo|selfie|image|pic|picture|aper[çc]u|montre[- ]?moi|te voir|la voir|les voir|ta t[eê]te|ton visage|[àa] quoi tu ressembles|de (?:face|devant|dos)|miroir|ta tenue)\b/);
+const OWN_MEDIA = re(/\b(tu veux voir|je (?:veux|vais) (?:te |le |la |les )?(?:montrer|envoyer)|de moi qui|je t'ai (?:demand[ée]|envoy[ée])|ma (?:queue|bite)|mon (?:sexe|outil))\b/);
+const RECEIVED_ACK = re(/\b(bien re[çc]ue?|c'est re[çc]ue?|je l'ai (?:bien )?re[çc]ue?|merci pour (?:la|ta) photo)\b/);
 const MEDIA_VIDEO = re(/\b(vid[ée]o|video|appel vid[ée]o|facetime)\b/);
-const ASK_VERB = re(/\b(envoie|renvoie|m'envoyer|montre|je veux|je voudrais|tu peux|tu as|donne|file|fais voir|t'as|j'aimerais|tu m'en)\b/);
+const ASK_VERB = re(/\b(tu a|envoie|renvoie|m'envoyer|montre|je veux|je voudrais|tu peux|tu pourrais|tu as|donne|file|fais voir|t'as|j'aimerais|tu m'en|est-ce que je (?:peux|pourrais)|je (?:peux|pourrais) (?:avoir|voir|la voir|l'avoir)|(?:avoir|voir) (?:une|ta|la|ton|tes|un))\b/);
 const MORE = re(/\b(une autre|encore une|d'autres|encore|plus de photo|une deuxi[eè]me|une 2e|une nouvelle|re ?une)\b/);
 const SAME = re(/\b(renvoie(?:[- ]la)?(?: moi)? la m[eê]me|la m[eê]me photo|la photo de tout [àa] l'heure|renvoie[- ]la)\b/);
 const WHATSAPP = re(/\b(whatsapp|snap|snapchat|messenger|signal|ton num[ée]ro|ton numero|ton 06|ton 07|ton tel|ton t[ée]l[ée]phone|ton mail|ton e-?mail|ajoute[- ]moi)\b/);
@@ -101,12 +145,22 @@ export function analyzeBatch(batch: Msg[], recent: Msg[] = []): Analysis {
   const safety = detectSafety(raw);
   const lastOut = [...recent].reverse().find((m) => m.role !== "contact");
   const lastOutText = normalizeFr(lastOut?.text ?? "");
-  const proposalPhoto = /\b(photo|aper[çc]u|selfie)\b.*\?|\btu veux (?:que je|une|voir)/iu.test(lastOutText);
+  // Proposition ou annonce de photo dans le dernier message sortant (avec ou sans point d'interrogation).
+  // La légende d'une vraie photo (« [Photo envoyée] … ») n'est pas une proposition : le « oui » suivant n'en redemande pas une.
+  const lastOutRaw = String(lastOut?.text ?? "").trim();
+  const lastIsRealMedia = /^\[(?:Photo envoyée|Vidéo envoyée|Aperçu envoyé|Média payant)/u.test(lastOutRaw) || (lastOut?.role === "owner" && /^\[(?:photo|vid[ée]o)\]$/iu.test(lastOutRaw));
+  const proposalPhoto = !lastIsRealMedia && /\b(photo|aper[çc]u|selfie)\b.*\?|\btu veux (?:que je|une|voir)|\bje (?:t'|te )?(?:en )?(?:envoie|montre|r?envoie) (?:un|une|le|la|mon|ma)?\s*(?:petit |petite )?(?:aper[çc]u|photo|selfie)/iu.test(lastOutText);
 
   let media: Analysis["media"] = null;
   if (MEDIA_VIDEO.test(text)) media = "video";
   else if (MEDIA_PHOTO.test(text) && (ASK_VERB.test(text) || /\?/.test(text) || MORE.test(text) || /^(?:une )?photo\b/iu.test(text))) media = "photo";
-  const acceptsProposal = YES.test(text.trim()) && proposalPhoto;
+  // Le contact propose SON média ou parle d'une demande passée : ce n'est pas une demande de photo.
+  //   « Tu veux voir une vidéo de moi… », « je veux le montrer un selfie », « parce que je t'ai demandé une photo ».
+  if (media && OWN_MEDIA.test(text) && !/\b(?:envoie|m'envoyer|envoie[- ]moi|montre[- ]moi)\b/iu.test(text)) media = null;
+  // « OK c'est bien reçu merci » : accusé de réception, jamais une nouvelle demande.
+  const ackReceived = RECEIVED_ACK.test(text);
+  if (ackReceived && !/\b(?:une autre|encore|nouvelle)\b/iu.test(text)) media = null;
+  const acceptsProposal = !ackReceived && YES.test(text.trim()) && proposalPhoto;
   if (!media && acceptsProposal) media = "photo";
 
   const vague = VAGUE_ONLY.test(text.trim());
@@ -114,8 +168,19 @@ export function analyzeBatch(batch: Msg[], recent: Msg[] = []): Analysis {
   const ambiguous = !media && vague && !proposalPhoto;
   const clarification = ambiguous ? pickClarification(text, recent) : null;
 
+  // Réponses courtes interprétées avec la question précédente. « non » n'est JAMAIS une acceptation.
+  const askedNeg = ASK_NEG_RECEIPT.test(lastOutText), askedPos = !askedNeg && ASK_POS_RECEIPT.test(lastOutText);
+  const shortAnswer = text.trim().length <= 40;
+  const notReceived = NOT_RECEIVED.test(text)
+    || (shortAnswer && askedNeg && (ANSWER_YES.test(text.trim()) || ANSWER_NO.test(text.trim())) && !/^si\b/iu.test(text.trim()))
+    || (shortAnswer && askedPos && ANSWER_NO.test(text.trim()));
+  const receivedConfirmed = !notReceived && (ackReceived || shortAnswer && ((askedPos && ANSWER_YES.test(text.trim())) || (askedNeg && /^si\b/iu.test(text.trim()))));
+  const resend = re(/\brenvoie\b/).test(text);
+  const followUp = FOLLOW_UP.test(text.trim());
+  if (!media && resend) media = "photo";
+
   return {
-    text, raw, intent, media,
+    text, raw, intent, media, notReceived, receivedConfirmed, resend, followUp, photoSpec: photoSpecs(raw),
     sameAgain: SAME.test(text),
     moreMedia: MORE.test(text),
     whatsapp: WHATSAPP.test(text),

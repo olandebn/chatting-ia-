@@ -34,6 +34,7 @@ Deno.serve(async (req) => {
       if (file.size > 5 * 1024 * 1024) return json({ error: "5 Mo maximum" }, 400);
       const tier = form.get("tier") === "paid" ? "paid" : "free";
       const caption = String(form.get("caption") ?? "").trim().slice(0, 300) || null;
+      const description = String(form.get("description") ?? "").trim().slice(0, 300) || null;
       const linkId = Number(form.get("link_id")) || null;
       if (linkId) {
         const { data: l } = await db.from("links").select("id").eq("id", linkId).eq("user_id", uid).maybeSingle();
@@ -43,14 +44,14 @@ Deno.serve(async (req) => {
       const { error: up } = await db.storage.from(BUCKET).upload(path, file, { contentType: file.type, upsert: false });
       if (up) return json({ error: "Envoi du fichier impossible" }, 500);
       const { count } = await db.from("media_items").select("id", { count: "exact", head: true }).eq("user_id", uid);
-      const { error } = await db.from("media_items").insert({ user_id: uid, storage_path: path, kind: "photo", tier, caption, link_id: linkId, position: count ?? 0 });
+      const { error } = await db.from("media_items").insert({ user_id: uid, storage_path: path, kind: "photo", tier, caption, description, link_id: linkId, position: count ?? 0 });
       if (error) { await db.storage.from(BUCKET).remove([path]); return json({ error: "Enregistrement impossible" }, 500); }
       return json({ ok: true });
     }
 
     const body = await req.json().catch(() => ({}));
     if (body.action === "list") {
-      const { data } = await db.from("media_items").select("id,storage_path,kind,tier,caption,link_id,active,position,created_at").eq("user_id", uid).order("position").order("id");
+      const { data } = await db.from("media_items").select("id,storage_path,kind,tier,caption,description,link_id,active,position,created_at").eq("user_id", uid).order("position").order("id");
       const items = await Promise.all((data ?? []).map(async (m: any) => {
         const { data: s } = await db.storage.from(BUCKET).createSignedUrl(m.storage_path, 300);
         const { count } = await db.from("media_send_history").select("id", { count: "exact", head: true }).eq("user_id", uid).eq("media_ref", m.storage_path).eq("delivery_status", "sent");
@@ -81,6 +82,16 @@ Deno.serve(async (req) => {
         quota_used_today: sent.some((h: any) => h.sent_day === today),
         history,
       });
+    }
+    if (body.action === "describe") {
+      // Description interne (jamais envoyée au contact) : sert à choisir la photo qui correspond à la demande.
+      const id = Number(body.id);
+      const description = String(body.description ?? "").trim().slice(0, 300) || null;
+      const { data: m } = await db.from("media_items").select("id").eq("id", id).eq("user_id", uid).maybeSingle();
+      if (!m) return json({ error: "Média introuvable" }, 404);
+      const { error } = await db.from("media_items").update({ description }).eq("id", id).eq("user_id", uid);
+      if (error) return json({ error: "Enregistrement impossible" }, 500);
+      return json({ ok: true, description });
     }
     if (body.action === "delete") {
       const id = Number(body.id);

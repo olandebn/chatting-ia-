@@ -1567,8 +1567,10 @@ async function viewPreviewSales(main){
         <div class="grow"><label for="mc-file">Ajouter une photo (JPG, PNG ou WebP, 5 Mo max)</label><input type="file" id="mc-file" accept="image/jpeg,image/png,image/webp" required></div>
         <div><label for="mc-tier">Type</label><select id="mc-tier"><option value="free">Gratuite</option><option value="paid">Payante (après paiement)</option></select></div>
         <div class="grow"><label for="mc-caption">Légende (facultative)</label><input id="mc-caption" maxlength="300"></div>
+        <div class="grow"><label for="mc-description">Description interne (jamais envoyée)</label><input id="mc-description" maxlength="300" placeholder="ex. selfie de face, tenue noire"></div>
         <button class="btn-sm" type="submit">Ajouter</button>
       </form>
+      <p class="hint">Description interne : décris ce que montre vraiment la photo pour que l'IA envoie la bonne quand on lui demande un selfie, une photo de face, dans le miroir… Mots reconnus : <em>selfie</em>, <em>de face</em>, <em>de dos</em>, <em>miroir</em>, <em>visage / portrait / sourire</em>, <em>tenue / robe / jupe / pyjama</em>, <em>lingerie / maillot</em>, <em>pieds</em>. Sans mot correspondant, l'IA répond honnêtement qu'elle n'a pas ce type de photo.</p>
       <div id="mc-list" class="row" style="gap:12px;flex-wrap:wrap;margin-top:12px"><p class="muted small">Chargement…</p></div>
     </section>
     <section class="panel" style="margin-top:16px" id="stars-panel"><p class="muted small">Chargement des offres Stars…</p></section>
@@ -1605,11 +1607,17 @@ async function viewPreviewSales(main){
       box.innerHTML=(items??[]).length?(items??[]).map(m=>`<figure style="margin:0;width:150px">
         ${m.url?`<img src="${esc(m.url)}" alt="" style="width:150px;height:150px;object-fit:cover;border-radius:10px">`:'<div class="muted small">Aperçu indisponible</div>'}
         <figcaption class="small">${m.tier==='paid'?'Payante':'Gratuite'} · envoyée ${Number(m.sent_count)||0} fois${m.caption?`<br>${esc(m.caption)}`:''}
+        <label class="small" style="display:block;margin-top:4px">Description interne<input data-mc-desc="${m.id}" maxlength="300" value="${esc(m.description||'')}" placeholder="ex. selfie de face" style="width:100%"></label>
+        <button class="btn-sm" data-mc-desc-save="${m.id}" type="button">Enregistrer la description</button>
         <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-mc-active="${m.id}" ${m.active?'checked':''}> Active</label>
         <button class="btn-sm btn-danger" data-mc-del="${m.id}" type="button">Retirer</button></figcaption></figure>`).join('')
         :'<p class="muted small">Aucun média : l\'IA dira simplement qu\'elle n\'a pas de photo à envoyer.</p>';
       box.querySelectorAll('[data-mc-active]').forEach(cb=>cb.addEventListener('change',async()=>{
         try{await q(sb.from('media_items').update({active:cb.checked}).eq('id',Number(cb.dataset.mcActive)));toast(cb.checked?'Média activé':'Média désactivé');}catch(err){fail(err);cb.checked=!cb.checked;}
+      }));
+      box.querySelectorAll('[data-mc-desc-save]').forEach(b=>b.addEventListener('click',async()=>{
+        const id=Number(b.dataset.mcDescSave);const input=box.querySelector(`[data-mc-desc="${id}"]`);b.disabled=true;
+        try{const r=await mediaCatalogCall({action:'describe',id,description:input.value.trim()});input.value=r.description||'';toast('Description enregistrée');}catch(err){fail(err);}finally{b.disabled=false;}
       }));
       box.querySelectorAll('[data-mc-del]').forEach(b=>b.addEventListener('click',async()=>{
         if(!confirm('Retirer ce média du catalogue ?'))return;
@@ -1628,7 +1636,7 @@ async function viewPreviewSales(main){
   $('#mc-upload').addEventListener('submit',async e=>{
     e.preventDefault();const file=$('#mc-file').files?.[0];if(!file)return;
     if(file.size>5242880)return toast('5 Mo maximum',true);
-    const form=new FormData();form.append('file',file);form.append('tier',$('#mc-tier').value);form.append('caption',$('#mc-caption').value.trim());
+    const form=new FormData();form.append('file',file);form.append('tier',$('#mc-tier').value);form.append('caption',$('#mc-caption').value.trim());form.append('description',$('#mc-description').value.trim());
     const btn=$('#mc-upload button');btn.disabled=true;
     try{await mediaCatalogCall(form);toast('Média ajouté');$('#mc-upload').reset();loadCatalog();}catch(err){fail(err);}finally{btn.disabled=false;}
   });

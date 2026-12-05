@@ -6,6 +6,8 @@ import { COMMERCIAL_INTENTS, type IntentResult, qualityFix } from "./v4.ts";
 import { ProviderUnavailable } from "./providers.ts";
 import { type CommercialState, detectRefusal, isAckOnly, nextStatus, offerAllowed, type Refusal, refusalAck } from "./commercial.ts";
 import { offerSellable, offerText, type PresentResult, type StarOffer } from "./stars.ts";
+import { conversationFacts, type Facts, finalCheck, matchSpec, SPEC_LABEL } from "./truth.ts";
+import type { PhotoSpec } from "./understand.ts";
 
 export type Context = "normal" | "flirt" | "media_request" | "commercial_interest" | "refusal" | "payment" | "after_sale" | "distress" | "end";
 
@@ -43,14 +45,24 @@ export type Plan = {
   fallback: keyof typeof FALLBACKS | null;
   wantsOffer: boolean;
   offerIntent: IntentResult | null;
-  freeMediaRule: "sent_new" | "daily_quota" | "all_seen" | null; // décision anti-répétition appliquée // intention transmise à la décision d'offre (pack après médias gratuits)
+  freeMediaRule: "sent_new" | "daily_quota" | "all_seen" | "spec_unavailable" | null; // décision anti-répétition appliquée // intention transmise à la décision d'offre (pack après médias gratuits)
   markDeclined: string | null;
   skip: string | null;
   refusal: Refusal;                 // refus commercial détecté dans ce lot
   statusEvent: StatusEvent | null;  // changement de statut client à enregistrer
   starsOffer: StarOffer | null;     // offre Stars à présenter (demande explicite uniquement)
   avoidedReason: string | null;     // pourquoi aucun appel IA n'est nécessaire
+  facts: Facts | null;              // ce qui a réellement été envoyé / demandé / signalé dans la discussion
+  photoTalk: boolean;               // la discussion porte sur une photo : « voilà », « tiens » sont des annonces
+  honestNotSent: boolean;           // le contact n'a rien reçu et rien n'est parti : on le reconnaît
 };
+
+const PARIS_HM = new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit" });
+function specUnavailable(unmet: PhotoSpec[], recentAi: string[]): string {
+  const label = SPEC_LABEL[unmet[0]] ?? "de ce genre";
+  const opts = [`Je n'ai pas de photo ${label} à t'envoyer pour l'instant, désolée.`, `Pas de photo ${label} de dispo pour l'instant.`, `Là je n'ai rien ${label} à te montrer, désolée.`, `Comme je te disais, je n'en ai pas ${label} pour l'instant.`];
+  return opts.find((o) => !recentAi.some((x) => x.includes(o))) ?? opts[opts.length - 1];
+}
 
 const END = /^(?:bonne nuit|bonne soir[ée]e|à (?:plus|demain|bient[ôo]t|\+)|a\+|bye|ciao|tchao|je (?:te )?laisse|je vais dormir|je dois y aller)\b/iu;
 
@@ -65,7 +77,7 @@ const SAFE: Record<string, string> = {
 
 export function decideTurn(s: TurnState): Plan {
   const a = analyzeBatch(s.batch, s.recent);
-  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null, refusal: null, statusEvent: null, starsOffer: null, avoidedReason: null };
+  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null, refusal: null, statusEvent: null, starsOffer: null, avoidedReason: null, facts: null, photoTalk: false, honestNotSent: false };
   const vctx = {
     paymentConfirmed: s.confirmedPayments.length > 0, confirmedPaymentIds: s.confirmedPayments.map((p) => p.id),
     safetyHigh: a.safety.level === "high", underage: s.underageHistory || a.safety.categories.includes("minor"),
@@ -119,8 +131,37 @@ export function decideTurn(s: TurnState): Plan {
   }
   if (END.test(a.text)) { plan.context = "end"; plan.guidance.push("La personne termine la conversation : réponds brièvement, sans question."); }
 
-  // 3. Message ambigu : courte clarification, sans appel au modèle.
-  if (a.ambiguous && a.clarification) { plan.fixedText = a.clarification; return plan; }
+  // 3 bis. Vérité de la conversation : ce qui est réellement parti, ce qui a été demandé et jamais envoyé, « je n'ai rien reçu ».
+  const facts = conversationFacts(s.recent);
+  plan.facts = facts;
+  const paymentTopic = intent === "purchase_claimed" || intent === "payment_problem" || s.confirmedPayments.length > 0;
+  const pendingFollowUp = a.followUp && !!facts.pendingRequest;
+  plan.photoTalk = a.media === "photo" || a.notReceived || pendingFollowUp || facts.falseClaims > 0 || !!facts.pendingRequest;
+  if (facts.falseClaims > 0) {
+    plan.guidance.push(`FAIT SYSTÈME : ${facts.falseClaims} de tes messages précédents annonçaient ou promettaient une photo (« voilà », « je te la renvoie »…), mais AUCUNE photo n'est partie. Ne dis jamais qu'une photo est partie ou a été reçue, ne dis pas de regarder plus haut, ne promets pas de l'envoyer ou de la renvoyer.`);
+  }
+  if (a.notReceived && !paymentTopic) {
+    plan.context = "media_request";
+    if (facts.nonReceiptCount >= 3) {
+      // Trois « je n'ai rien reçu » : plus aucune promesse, un humain vérifie.
+      plan.fixedText = pickFallback("not_received_handoff", recentAiTexts0);
+      add({ type: "HANDOFF_TO_HUMAN", reason: `Le contact signale ${facts.nonReceiptCount} fois ne pas avoir reçu la photo` });
+      return plan;
+    }
+    if (facts.hadRealMedia && !facts.pendingRequest && facts.falseClaims === 0) {
+      // Une photo est réellement partie (Telegram l'a acceptée) : on le dit simplement, sans renvoyer (anti-doublon).
+      const at = facts.lastRealMediaAt ? PARIS_HM.format(new Date(facts.lastRealMediaAt)) : null;
+      const when = at ? ` à ${at}` : "";
+      const opts = [`De mon côté elle est bien partie${when}. Elle n'apparaît pas dans la discussion ?`, `Elle est partie${when} de mon côté, c'est bizarre. Tu ne la vois toujours pas ?`];
+      plan.fixedText = opts.find((o) => !recentAiTexts0.includes(o)) ?? opts[0];
+      return plan;
+    }
+    // Rien n'est parti : on le reconnaît honnêtement, puis on envoie maintenant si c'est possible.
+    plan.honestNotSent = true;
+  }
+
+  // 3. Message ambigu : courte clarification, sans appel au modèle (sauf relance d'une demande de photo en attente).
+  if (a.ambiguous && a.clarification && !pendingFollowUp && !plan.honestNotSent) { plan.fixedText = a.clarification; return plan; }
 
   // 4. Plateformes externes et rencontres : jamais d'action inventée.
   if (a.whatsapp) {
@@ -179,26 +220,47 @@ export function decideTurn(s: TurnState): Plan {
     plan.guidance.push("Ne parle ni de prix, ni d'offre, ni de contenu payant : la personne n'a rien demandé d'explicite ou a refusé les propositions.");
   }
 
-  // 7. Médias gratuits : envoi direct quand la personne le demande explicitement (pas de « tu veux que je t'en envoie une ? »).
-  if (a.media && !plan.wantsOffer && !plan.starsOffer) {
+  // 7. Médias gratuits : envoi direct quand la personne le demande (ou relance une demande jamais satisfaite).
+  //    La photo choisie doit correspondre à la demande (face, dos, miroir…) ; sinon on le dit, sans photo sans rapport.
+  const wantKind: "photo" | "video" | null = a.media === "video" ? "video" : (a.media === "photo" || pendingFollowUp || plan.honestNotSent) ? "photo" : null;
+  if (wantKind && !plan.wantsOffer && !plan.starsOffer) {
     plan.context = "media_request";
-    const kind = a.media;
+    const kind = wantKind;
+    const spec = a.photoSpec.length ? a.photoSpec : facts.pendingRequest?.spec ?? [];
+    // Excuse dite une seule fois : la répéter à chaque message ressemble à une boucle.
+    const alreadySorry = s.recent.some((m) => m.role === "ai" && /n'(?:était|est) pas partie|rien n'est parti/u.test(m.text));
+    const sorry = (plan.honestNotSent || facts.falseClaims > 0) && !alreadySorry ? "Tu as raison, elle n'était pas partie, désolée. " : "";
     const st = s.freeMediaEnabled ? freeMediaStatus(s.catalog, s.deliveries, kind, s.now ?? Date.now()) : null;
     const recentAiTexts = s.recent.filter((m) => m.role === "ai").map((m) => m.text.trim());
-    if (st && st.available > 0 && !st.unseen.length) {
+    // Précision demandée (face, miroir…) absente de TOUT le catalogue gratuit : on le dit, quelle que soit l'histoire des envois.
+    const specAll = kind === "photo" && st ? matchSpec(s.catalog.filter((m) => m.tier === "free" && m.kind === "photo"), spec) : null;
+    if (st && st.available > 0 && specAll?.unmet.length) {
+      plan.fixedText = sorry + specUnavailable(specAll.unmet, recentAiTexts);
+      plan.freeMediaRule = "spec_unavailable";
+    } else if (st && st.available > 0 && !st.unseen.length) {
       // Toutes les photos gratuites ont déjà été vues par ce contact : aucune répétition, jamais.
-      plan.fixedText = pickFallback("all_seen", recentAiTexts);
+      plan.fixedText = sorry + pickFallback("all_seen", recentAiTexts);
       plan.freeMediaRule = "all_seen";
-      if (recentAiTexts.some((t) => FALLBACKS.all_seen.includes(t))) add({ type: "HANDOFF_TO_HUMAN", reason: "Toutes les photos gratuites déjà envoyées : le contact en redemande" });
+      if (recentAiTexts.some((t) => FALLBACKS.all_seen.some((f) => t.endsWith(f)))) add({ type: "HANDOFF_TO_HUMAN", reason: "Toutes les photos gratuites déjà envoyées : le contact en redemande" });
     } else if (st && st.unseen.length && st.sentToday) {
       // Quota du jour déjà utilisé : pas de nouvelle photo gratuite aujourd'hui.
-      plan.fixedText = pickFallback("daily_used", recentAiTexts);
+      plan.fixedText = sorry + pickFallback("daily_used", recentAiTexts);
       plan.freeMediaRule = "daily_quota";
     } else if (st && st.unseen.length) {
-      const item = pickFreeMedia(st.unseen, s.random ?? Math.random)!;
-      plan.freeMediaRule = "sent_new";
-      add({ type: kind === "photo" ? "SEND_FREE_PHOTO" : "SEND_FREE_VIDEO", media: item, caption: item.caption ?? null } as Action);
-      plan.guidance.push(`Une vraie ${kind === "photo" ? "photo" : "vidéo"} est jointe à ce message par le système : écris seulement une légende courte et naturelle (une phrase), sans la décrire en détail ni dire « je t'envoie ».`);
+      const m = kind === "photo" ? matchSpec(st.unseen, spec) : { items: st.unseen, unmet: [] as PhotoSpec[] };
+      if (!m.items.length) {
+        plan.fixedText = sorry + specUnavailable(m.unmet, recentAiTexts);
+        plan.freeMediaRule = "spec_unavailable";
+      } else {
+        const item = pickFreeMedia(m.items, s.random ?? Math.random)!;
+        plan.freeMediaRule = "sent_new";
+        add({ type: kind === "photo" ? "SEND_FREE_PHOTO" : "SEND_FREE_VIDEO", media: item, caption: item.caption ?? null } as Action);
+        plan.guidance.push(`Une vraie ${kind === "photo" ? "photo" : "vidéo"} est jointe à ce message par le système : écris seulement une légende courte et naturelle (une phrase), sans la décrire en détail ni dire « je t'envoie ».`);
+        if (sorry) plan.guidance.push("La photo précédente n'était jamais partie : reconnais-le en quelques mots (« celle-ci est bien partie, désolée pour tout à l'heure »), sans parler de réseau.");
+      }
+    } else if (kind === "photo" && (sorry || a.raw.length <= 140)) {
+      // Aucune photo ne peut partir : on le dit clairement, sans promesse.
+      plan.fixedText = sorry ? pickFallback("photo_not_sent", recentAiTexts) : pickFallback(facts.hadRealMedia ? "no_other_photo" : "no_free_photo", recentAiTexts);
     } else {
       plan.guidance.push(kind === "video" ? "Tu n'envoies pas de vidéo ici : dis-le simplement, sans promettre." : "Aucune photo ne peut être envoyée automatiquement ici : ne dis pas que tu en envoies une et ne promets rien.");
       plan.fallback ??= kind === "video" ? "no_video" : "no_free_photo";
@@ -207,7 +269,12 @@ export function decideTurn(s: TurnState): Plan {
     if (["compliment", "light_flirt"].includes(intent)) plan.context = "flirt";
   }
   if (plan.context === "flirt") plan.guidance.push("Ton léger et taquin possible, sans compliment tout fait ni question systématique.");
-  plan.guidance.push("N'affirme jamais avoir envoyé une photo, une vidéo, un lien, un message ailleurs, ni avoir reçu un paiement : seul le système le fait. N'invente aucun problème de réseau.");
+  plan.guidance.push("N'affirme jamais avoir envoyé une photo, une vidéo, un lien, un message ailleurs, ni avoir reçu un paiement : seul le système le fait. Ne promets jamais d'envoyer ou de renvoyer une photo. N'invente aucun problème de réseau.");
+  // Secours « elle n'est pas partie » seulement s'il est vrai : photo demandée ou annoncée, et aucun vrai envoi depuis.
+  if ((facts.pendingRequest || facts.falseClaims > 0 || plan.honestNotSent) && !plan.actions.some((x) => x.type === "SEND_FREE_PHOTO")) plan.fallback ??= facts.hadRealMedia && !facts.falseClaims ? "no_other_photo" : "photo_not_sent";
+  // Juste après une vraie photo, « voilà », « revoilà », « tiens » seraient lus comme un nouvel envoi : contexte photo.
+  const lastOutMsg = [...s.recent].reverse().find((m) => m.role !== "contact");
+  if (lastOutMsg && /^\[(?:Photo envoyée|Aperçu envoyé)\]|^\[photo\]$/iu.test(lastOutMsg.text.trim())) plan.photoTalk = true;
   return plan;
 }
 
@@ -333,17 +400,34 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
     text = generated;
   }
 
-  // Validateur d'affirmations : rien n'est affirmé sans preuve système.
+  // Validateur d'affirmations : rien n'est affirmé ni promis sans preuve système.
   if (text && !isOffer && !plan.fixedText) {
-    const v = validateClaims(text, {
+    const ctx = {
       photoAttached: !!media && media.media.kind === "photo" && s.mode === "auto",
       videoAttached: !!media && media.media.kind === "video" && s.mode === "auto",
       linkInThisMessage: false, paymentConfirmed: false, realSendFailure: false,
-    });
+      photoContext: plan.photoTalk || plan.context === "media_request", receiptConfirmed: plan.analysis.receivedConfirmed,
+      realMediaSent: !!plan.facts?.hadRealMedia && (plan.facts?.nonReceiptCount ?? 0) === 0,
+    };
+    const v = validateClaims(text, ctx);
     if (v.violations.length) {
       await d.track("claim_blocked", { violations: v.violations });
-      await d.log({ ...base, operation_id: null, action: "SEND_TEXT", status: "refused", error: `Affirmation non confirmée bloquée : ${v.violations.join(", ")}` });
-      text = v.text || (plan.fallback ? pickFallback(plan.fallback, recentAi) : media ? null : pickFallback("generic", recentAi));
+      await d.log({ ...base, operation_id: null, action: "SEND_TEXT", status: "refused", error: `Affirmation non confirmée bloquée : ${v.violations.join(", ")}`, detail: { blocked_text: text.slice(0, 300) } });
+      text = v.text || null;
+      if (!text && !media) {
+        // Une seule régénération avec la raison du refus ; jamais de formule creuse sans rapport.
+        const again = await d.llm([...plan.guidance, "Ta réponse précédente annonçait ou promettait un envoi (photo, lien…) qui n'a pas eu lieu. Réécris-la sans rien annoncer ni promettre : réponds simplement et honnêtement à la personne."]).catch(() => null);
+        const v2 = again ? validateClaims(qualityFix(again, recentAi, { maxEmojis: s.maxEmojis }).text ?? "", ctx) : null;
+        text = v2 && !v2.violations.length && v2.text ? v2.text : plan.fallback ? pickFallback(plan.fallback, recentAi) : null;
+      }
+    }
+  }
+  // Contrôle qualité final : pas de formule creuse ni de répétition exacte d'un message récent.
+  if (text && !isOffer && !plan.fixedText) {
+    const fc = finalCheck(text, recentAi);
+    if (fc.issues.length) {
+      await d.track("quality_fix", { issues: fc.issues });
+      text = fc.text ?? (plan.fallback ? pickFallback(plan.fallback, recentAi) : null);
     }
   }
   if (!text && !media) return { outcome: "nothing", text: null, plan, reason: "Aucune réponse utile" };
@@ -391,6 +475,12 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
     const second = await tryOnce(1);
     if (second === "sent") return { outcome: "sent", text, plan };
     await d.handoff("Envoi Telegram échoué deux fois");
+    // Le contact a lu « je réessaie » : on lui dit honnêtement que la photo n'est pas partie (aucune nouvelle promesse).
+    const final = pickFallback("photo_failed_final", recentAi);
+    try {
+      const r = await d.sendText(final);
+      await d.log({ ...base, operation_id: `${d.replyId}:SEND_TEXT:failed_final`, action: "SEND_TEXT", status: "executed", telegram_message_id: r.message_id, detail: { text: final } });
+    } catch (_) { /* l'humain est déjà prévenu */ }
     return { outcome: "failed", text: null, plan, reason: second === "duplicate" ? "duplicate" : second.message };
   }
 
