@@ -4,6 +4,19 @@ import { parseReplyId, retryBlockReason, sendValidatedDraft } from "../worker/se
 import { reconcileStars, sendTestOffer } from "../worker/stars_db.ts";
 import { saveStarsSettings, STARS_SETTINGS_COLUMNS } from "./stars_settings.ts";
 import { handleQuality } from "./quality.ts";
+import { PROFIT_COLUMNS, profitSummary, validateProfitSettings } from "./profit.ts";
+
+// Lecture paginée (les tables d'usage dépassent vite 1 000 lignes : un comptage tronqué fausserait les coûts).
+async function readAll<T>(build: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>, cap = 50_000): Promise<T[]> {
+  const out: T[] = [];
+  for (let from = 0; from < cap; from += 1000) {
+    const { data, error } = await build(from, from + 999);
+    if (error) throw new Error(error.message);
+    out.push(...(data ?? []));
+    if ((data ?? []).length < 1000) break;
+  }
+  return out;
+}
 
 const ALLOWED_UPDATES = [
   "message", "callback_query", "business_connection", "business_message",
@@ -140,7 +153,9 @@ Deno.serve(async (req) => {
         const chat = await ownChat(uid, body.chat_id);
         if (!chat) return json({ error: "Contact introuvable" }, 404);
         if (!chat.ai_suspended) return json({ ok: true, ai_suspended: false });
-        const { error } = await db.from("chats").update({ ai_suspended: false, ai_suspended_at: null, ai_suspended_reason: null, ai_suspended_source: null, resume_requested_at: null })
+        // Contact « À examiner » (budget) : la réactivation ouvre un nouveau budget (les appels passés ne comptent plus).
+        const fresh = chat.ai_suspended_source === "budget" ? { ai_budget_reset_at: new Date().toISOString() } : {};
+        const { error } = await db.from("chats").update({ ai_suspended: false, ai_suspended_at: null, ai_suspended_reason: null, ai_suspended_source: null, resume_requested_at: null, ...fresh })
           .eq("id", chat.id).eq("user_id", uid);
         if (error) throw new Error(error.message);
         await statusEvent(uid, chat, chat.contact_status, "IA réactivée par le propriétaire (la catégorie est conservée)");
@@ -216,6 +231,36 @@ Deno.serve(async (req) => {
           },
         }, uid, body);
         return r.status === 200 ? json({ ok: true, settings: r.settings }) : json({ error: r.error }, r.status);
+      }
+      // ----- Rentabilité : budget IA par contact et évocation des offres (administrateur uniquement) -----
+      case "profit_settings_save": {
+        if (!(await isAdmin(uid))) return json({ error: "Accès refusé : réservé aux administrateurs" }, 403);
+        let patch;
+        try { patch = validateProfitSettings(body); } catch (e) { return json({ error: (e as Error).message }, 400); }
+        const { data, error } = await db.from("bot_settings").update({ ...patch, updated_at: new Date().toISOString() }).eq("user_id", uid).select(PROFIT_COLUMNS).maybeSingle();
+        if (error) throw new Error(error.message);
+        if (!data) return json({ error: "Réglages introuvables pour ce compte" }, 404);
+        return json({ ok: true, settings: data });
+      }
+      // ----- Rentabilité : statistiques du compte connecté (ses propres contacts uniquement) -----
+      case "profit_stats": {
+        const days = Math.min(365, Math.max(1, Number(body.days) || 30));
+        const since = new Date(Date.now() - days * 864e5).toISOString();
+        const [chats, usage, events, orders, payments, manualSales] = await Promise.all([
+          readAll<any>((f, t) => db.from("chats").select("id,title,contact_status,ai_suspended,ai_suspended_source,do_not_contact").eq("user_id", uid).order("id").range(f, t)),
+          readAll<any>((f, t) => db.from("ai_usage").select("chat_id,estimated_usd,error_category").eq("user_id", uid).eq("outcome", "ok").gte("created_at", since).order("id").range(f, t)),
+          readAll<any>((f, t) => db.from("funnel_events").select("chat_id,kind").eq("user_id", uid).in("kind", ["offer_presented", "stars_offer_presented", "budget_would_suspend", "soft_offer_attempt"]).gte("created_at", since).order("id").range(f, t)),
+          readAll<any>((f, t) => db.from("star_orders").select("chat_id,status,star_count").eq("user_id", uid).gte("created_at", since).order("created_at").range(f, t)),
+          readAll<any>((f, t) => db.from("payments").select("chat_id,amount,currency").eq("user_id", uid).eq("status", "confirmed").gte("confirmed_at", since).order("id").range(f, t)),
+          readAll<any>((f, t) => db.from("crm_manual_sales").select("chat_id,amount_cents").eq("user_id", uid).gte("created_at", since).order("created_at").range(f, t)),
+        ]);
+        const ids = (k: string[]) => events.filter((e: any) => k.includes(e.kind) && e.chat_id !== null).map((e: any) => Number(e.chat_id));
+        return json({ ok: true, days, ...profitSummary({
+          chats, usage, orders, payments, manualSales,
+          offeredChatIds: ids(["offer_presented", "stars_offer_presented"]),
+          simulatedChatIds: ids(["budget_would_suspend"]),
+          softOfferChatIds: ids(["soft_offer_attempt"]),
+        }) });
       }
       // ----- Telegram Stars : vérification d'un achat auprès de l'historique officiel du bot -----
       case "stars_reconcile": {

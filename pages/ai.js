@@ -178,6 +178,9 @@ async function consumptionTab(body) {
       catch (err) { fail(err); }
     });
   });
+  const extra = document.createElement("div");
+  body.append(extra);
+  await profitSection(extra);
 }
 
 // ---------- Fiabilité ----------
@@ -345,6 +348,73 @@ export async function viewAutomations(main) {
     await busy(e.submitter, async () => {
       try { await previewSalesCall("configure_ladder", { enabled: $("#ladder-enabled").checked, link_10_id: selected(10), link_20_id: selected(20), link_50_id: selected(50) }); toast("Paliers enregistrés"); viewAutomations(main); }
       catch (err) { fail(err); }
+    });
+  });
+}
+
+// ---------- Rentabilité : budget IA par contact, première évocation des offres, statistiques ----------
+// Aucun chiffre inventé : seules les ventes confirmées sont des ventes ; Stars et autres devises ne sont jamais convertis.
+async function profitSection(box) {
+  const admin = isAdmin();
+  const [st, cur] = await Promise.all([
+    api("profit_stats", { days: 30 }).catch((e) => ({ error: e.message || String(e) })),
+    q(sb.from("bot_settings").select("contact_budget_mode,contact_max_calls,contact_max_usd,contact_interest_factor,soft_offer_enabled,soft_offer_after_messages").maybeSingle()).catch(() => null),
+  ]);
+  const usd = (v, d = 4) => (v === null || v === undefined ? "—" : `$${Number(v).toFixed(d)}`);
+  const s = cur || {};
+  const hasCols = cur && "contact_budget_mode" in cur;
+  const MODE = { off: "Désactivé", simulate: "Simulation (rien ne change pour les contacts)", on: "Actif (suspension « À examiner »)" };
+  const revenue = st && !st.error ? Object.entries(st.revenue_by_currency || {}).map(([c, v]) => `${nf.format(v)} ${c}`).join(" · ") : "";
+  box.innerHTML = `
+    <section class="panel" style="margin-top:16px"><div class="panel-head"><div><h2>Rentabilité des conversations (30 j)</h2>
+      <p>Ventes confirmées uniquement. Les intentions d'achat et les commandes non payées ne sont pas des ventes.</p></div></div>
+      ${!st || st.error ? alertBox("info", `Statistiques de rentabilité indisponibles${st?.error ? " : " + esc(st.error) : ""}.`) : `
+      <div class="stats-grid">
+        ${statCard({ label: "Conversations", value: nf.format(st.conversations), sub: `${nf.format(st.contacts_with_ai)} avec appels IA` })}
+        ${statCard({ label: "Coût IA total", value: usd(st.ai_cost_usd), sub: st.ai_unpriced_calls ? `${nf.format(st.ai_unpriced_calls)} appels sans tarif` : `${nf.format(st.ai_calls)} appels` })}
+        ${statCard({ label: "Coût IA par contact", value: usd(st.cost_per_contact_usd) })}
+        ${statCard({ label: "Contacts avec une offre", value: nf.format(st.contacts_offered), sub: `${nf.format(st.contacts_interested)} intéressés` })}
+        ${statCard({ label: "Refus de paiement", value: nf.format(st.contacts_refused), sub: `${nf.format(st.contacts_do_not_contact)} ne plus contacter` })}
+        ${statCard({ label: "Suspendus pour budget", value: nf.format(st.contacts_suspended_budget), sub: st.contacts_would_suspend ? `${nf.format(st.contacts_would_suspend)} en simulation` : "" })}
+        ${statCard({ label: "Ventes confirmées", value: nf.format(st.confirmed_sales), sub: `${nf.format(st.buyers)} acheteurs` })}
+        ${statCard({ label: "Chiffre d'affaires confirmé", value: revenue || (st.revenue_stars ? "—" : "0"), sub: st.revenue_stars ? `${nf.format(st.revenue_stars)} ⭐ (non converti)` : "" })}
+        ${statCard({ label: "Coût IA par vente", value: st.confirmed_sales ? usd(st.cost_per_sale_usd) : "aucune vente" })}
+        ${statCard({ label: "Marge après coût IA", value: st.margin_usd === null ? "non calculable" : `$${Number(st.margin_usd).toFixed(2)}`, sub: st.margin_usd === null ? "aucun revenu en $ confirmé" : "autres frais non déduits" })}
+      </div>
+      <p class="hint">Non déduits de la marge : ${st.unknown_costs.map(esc).join(" ; ")}.${st.unverified_manual_sales ? ` ${nf.format(st.unverified_manual_sales)} vente(s) saisie(s) à la main (${nf.format(st.unverified_manual_cents / 100)}), non vérifiées : exclues.` : ""}${st.contacts_soft_offer ? ` Offres évoquées une fois : ${nf.format(st.contacts_soft_offer)} contact(s).` : ""}</p>
+      <details class="advanced"><summary>Coût IA par contact (les plus coûteux)</summary><div class="adv-body">
+      ${dataTable({ caption: "Coût IA par contact", empty: "Aucun appel IA sur la période.", rows: st.contacts.filter((c) => c.calls > 0).slice(0, 20), columns: [
+        { label: "Contact", render: (c) => esc(c.title || "Sans nom") },
+        { label: "Appels IA", cls: "num", render: (c) => nf.format(c.calls) },
+        { label: "Coût", cls: "num", render: (c) => usd(c.usd) },
+        { label: "État", render: (c) => c.buyer ? badge("Acheteur", "ok") : c.suspended === "budget" ? badge("À examiner", "info") : c.suspended ? badge("IA suspendue", "warn") : c.offered ? badge("Offre présentée", "") : esc(c.status) },
+      ] })}</div></details>`}
+    </section>
+    <section class="panel" style="margin-top:16px"><div class="panel-head"><div><h2>Budget IA par contact et première offre</h2>
+      <p>Indépendant du plafond quotidien. Un client qui a payé n'a pas de limite ; un contact qui a montré un intérêt clair a une limite élargie. Un budget atteint place le contact « À examiner » : ce n'est jamais un « Pas payé ».</p></div>${admin ? "" : badge("Administrateur", "")}</div>
+      ${!hasCols ? alertBox("info", "Ces réglages apparaîtront après la mise à jour de la base (migration « budget IA par contact »).") : `
+      ${admin ? "" : alertBox("info", "Seul un administrateur peut modifier ces réglages.")}
+      <form id="profit"><fieldset style="border:0;padding:0;margin:0" ${admin ? "" : "disabled"}><div class="form-grid">
+        <div class="field"><label for="pf-mode">Budget par contact</label><select id="pf-mode">${Object.entries(MODE).map(([k, l]) => `<option value="${k}" ${s.contact_budget_mode === k ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
+          <p class="hint">Commence par la simulation : les contacts qui auraient été suspendus sont comptés ci-dessus, sans rien changer pour eux.</p></div>
+        <div class="field"><label for="pf-calls">Appels IA maximum sans achat</label><input id="pf-calls" type="number" min="1" step="1" placeholder="sans limite" value="${esc(String(s.contact_max_calls ?? ""))}"></div>
+        <div class="field"><label for="pf-usd">Budget IA maximum par contact ($)</label><input id="pf-usd" type="number" min="0.0001" step="0.001" placeholder="sans limite" value="${esc(String(s.contact_max_usd ?? ""))}"></div>
+        <div class="field"><label for="pf-factor">Multiplicateur si intérêt exprimé</label><input id="pf-factor" type="number" min="1" max="10" step="0.5" value="${esc(String(s.contact_interest_factor ?? 2))}"></div>
+        <div class="field"><label class="check"><input id="pf-soft" type="checkbox" ${s.soft_offer_enabled ? "checked" : ""}> Évoquer une fois les contenus payants</label>
+          <p class="hint">Une seule courte phrase, sans prix ni lien, dans une discussion ordinaire. Jamais après un refus, une demande d'arrêt, un achat, un indice de minorité ou une situation sensible. Les tarifs exacts ne partent que si le contact les demande.</p></div>
+        <div class="field"><label for="pf-after">Après combien de messages du contact</label><input id="pf-after" type="number" min="2" max="100" step="1" value="${esc(String(s.soft_offer_after_messages ?? 6))}"></div>
+      </div>
+      <div class="form-actions start"><button class="btn-primary" type="submit">Enregistrer</button></div></fieldset></form>`}
+    </section>`;
+  $("#profit")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const mode = $("#pf-mode").value;
+    if (mode === "on" && s.contact_budget_mode !== "on" && !(await confirmDialog({ title: "Activer le budget par contact ?", message: "Les contacts qui atteignent leur budget sans achat ni intérêt clair ne recevront plus de réponse automatique (catégorie « À examiner »). Leurs messages restent visibles et tu peux réactiver l'IA contact par contact.", confirmLabel: "Activer" }))) return;
+    await busy(e.submitter, async () => {
+      try {
+        await api("profit_settings_save", { contact_budget_mode: mode, contact_max_calls: $("#pf-calls").value, contact_max_usd: $("#pf-usd").value, contact_interest_factor: $("#pf-factor").value, soft_offer_enabled: $("#pf-soft").checked, soft_offer_after_messages: $("#pf-after").value });
+        toast("Réglages de rentabilité enregistrés"); profitSection(box);
+      } catch (err) { fail(err); }
     });
   });
 }

@@ -85,7 +85,7 @@ function threadHtml(msgs, actions, title) {
 }
 
 // ---------- Page Conversations ----------
-const FILTERS = [["toutes", "Toutes"], ["non-lues", "Non lues"], ["intervention", "Intervention"], ["erreurs", "Erreurs"], ["offres", "Ont demandé une offre"], ["pas-paye", "Pas payé"]];
+const FILTERS = [["toutes", "Toutes"], ["non-lues", "Non lues"], ["intervention", "Intervention"], ["erreurs", "Erreurs"], ["offres", "Ont demandé une offre"], ["pas-paye", "Pas payé"], ["a-examiner", "À examiner"]];
 const OFFER_STATUSES = ["INTERESTED", "OFFER_SENT", "OFFER_DECLINED", "CUSTOMER"];
 
 export async function viewConversations(main, tab) {
@@ -112,8 +112,9 @@ export async function viewConversations(main, tab) {
     unread: (c.unread ?? 0) > 0, handoff: !!c.handoff_open, error: errSet.has(String(c.id)),
     offer: offerSet.has(String(c.id)) || OFFER_STATUSES.includes(c.contact_status),
     notPaid: c.contact_status === "NOT_PAID",
+    review: !!c.ai_suspended && c.ai_suspended_source === "budget",
   });
-  const match = { toutes: () => true, "non-lues": (f) => f.unread, intervention: (f) => f.handoff, erreurs: (f) => f.error, offres: (f) => f.offer, "pas-paye": (f) => f.notPaid };
+  const match = { toutes: () => true, "non-lues": (f) => f.unread, intervention: (f) => f.handoff, erreurs: (f) => f.error, offres: (f) => f.offer, "pas-paye": (f) => f.notPaid, "a-examiner": (f) => f.review };
   let filter = FILTERS.some(([k]) => k === tab) ? tab : "toutes";
   const counts = Object.fromEntries(FILTERS.map(([k]) => [k, chats.filter((c) => match[k](flags(c))).length]));
   let cardOpen = window.matchMedia("(min-width: 1281px)").matches;
@@ -139,8 +140,8 @@ export async function viewConversations(main, tab) {
           ${avatar(c.title)}
           <div style="min-width:0"><div class="name">${c.pinned ? icon("pin") : ""}<span class="t">${esc(c.title)}</span></div>
             <div class="sub">${c.last_message_preview ? esc(c.last_message_preview) : esc(chatStatus(c, state.settings))}</div>
-            <div class="crm-card-meta">${roleBadge(c)}${c.contact_status && c.contact_status !== "ACTIVE" ? statusTag(c.contact_status) : ""}${c.ai_suspended ? badge("IA suspendue", "warn") : ""}${c.resume_requested_at ? badge("Demande de reprise", "info") : ""}</div>
-            ${f.notPaid ? notPaidMeta(c, lastOrder.get(String(c.id)), paidSet.has(String(c.id))) : ""}</div>
+            <div class="crm-card-meta">${roleBadge(c)}${c.contact_status && c.contact_status !== "ACTIVE" ? statusTag(c.contact_status) : ""}${c.ai_suspended ? badge(c.ai_suspended_source === "budget" ? "À examiner" : "IA suspendue", c.ai_suspended_source === "budget" ? "info" : "warn") : ""}${c.resume_requested_at ? badge("Demande de reprise", "info") : ""}</div>
+            ${f.notPaid ? notPaidMeta(c, lastOrder.get(String(c.id)), paidSet.has(String(c.id))) : f.review ? `<div class="np-meta small"><span class="np-reason">${esc(c.ai_suspended_reason || "Budget IA par contact atteint")}</span><span>${paidSet.has(String(c.id)) ? "Paiement confirmé" : "Aucun paiement confirmé"}</span></div>` : ""}</div>
           <div class="side"><span>${fmtDate(c.last_message_at)}</span>
             <span class="flags">${f.handoff ? '<span class="flag warn" title="Intervention nécessaire"></span>' : ""}${f.error ? '<span class="flag err" title="Erreur technique récente"></span>' : ""}</span>
             ${f.unread ? `<span class="unread" aria-label="${c.unread} non lus">${c.unread}</span>` : ""}</div></li>`;
@@ -235,7 +236,7 @@ async function showChat(c, ui) {
   const paused = c.paused_until && new Date(c.paused_until) > new Date();
   const effMode = c.mode_override ?? s.mode;
   const banners = [];
-  if (c.ai_suspended) banners.push(alertBox("warn", `<strong>IA suspendue${c.contact_status === "NOT_PAID" ? " · Pas payé" : ""}</strong> depuis ${esc(fmtDate(c.ai_suspended_at))}${c.ai_suspended_reason ? " — " + esc(c.ai_suspended_reason) : ""}. Les messages du contact continuent d'arriver ici ; aucune réponse automatique ne lui est envoyée.
+  if (c.ai_suspended) banners.push(alertBox("warn", `<strong>IA suspendue${c.ai_suspended_source === "budget" ? " · À examiner (budget IA atteint, ce n'est pas un refus)" : c.contact_status === "NOT_PAID" ? " · Pas payé" : ""}</strong> depuis ${esc(fmtDate(c.ai_suspended_at))}${c.ai_suspended_reason ? " — " + esc(c.ai_suspended_reason) : ""}. Les messages du contact continuent d'arriver ici ; aucune réponse automatique ne lui est envoyée.
     <span class="row" style="margin-top:6px;gap:6px"><button type="button" class="btn-sm" id="np-reply">${icon("send")}Répondre manuellement</button><button type="button" class="btn-sm" id="np-resume">${icon("play")}Réactiver l'IA</button></span>`, "pause"));
   if (c.ai_suspended && c.resume_requested_at) banners.push(alertBox("info", `Ce contact semble vouloir reprendre (${esc(fmtDate(c.resume_requested_at))}). L'IA reste suspendue tant que tu ne la réactives pas.`, "info"));
   if (c.ai_stopped) banners.push(alertBox("err", `Ce contact a écrit /stopai : l'IA est arrêtée et sa mémoire a été effacée. <button type="button" class="btn-sm" id="restart">Réactiver (s'il te l'a demandé)</button>`));
@@ -638,7 +639,7 @@ async function renderQualification(c, ui) {
   box.innerHTML = `
     <dl class="facts">
       <dt>Catégorie</dt><dd>${statusTag(c.contact_status)}</dd>
-      <dt>IA</dt><dd>${c.ai_suspended ? badge("Suspendue", "warn", true) + ` <span class="muted">${c.ai_suspended_source === "owner" ? "par toi" : "après un refus"}</span>` : badge("Active selon le mode", "ok", true)}</dd>
+      <dt>IA</dt><dd>${c.ai_suspended ? badge("Suspendue", "warn", true) + ` <span class="muted">${c.ai_suspended_source === "owner" ? "par toi" : c.ai_suspended_source === "budget" ? "budget IA atteint (À examiner)" : "après un refus"}</span>` : badge("Active selon le mode", "ok", true)}</dd>
     </dl>
     <details class="advanced"><summary>Voir le motif du classement</summary><div class="adv-body">
       ${c.ai_suspended_reason || c.commercial_optout_reason ? `<p class="small" style="margin:0 0 6px"><strong>Motif :</strong> ${esc(c.ai_suspended_reason || c.commercial_optout_reason)}</p>` : ""}
