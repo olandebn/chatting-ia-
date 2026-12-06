@@ -1,6 +1,7 @@
 // Relais IA V4 — registre d'actions typées, sélection des médias gratuits, validateur d'affirmations (pur).
 // Principe : le modèle de langage n'écrit que du texte. Toute action réelle (photo, lien, paiement…)
 // est décidée par le backend, validée ici, exécutée par l'exécuteur, puis prouvée (message_id Telegram).
+import { UB } from "./wordboundary.ts";
 
 export const ACTION_TYPES = [
   "SEND_FREE_PHOTO", "SEND_FREE_VIDEO", "SEND_PAID_MEDIA", "PRESENT_OFFER",
@@ -97,7 +98,6 @@ export function pickFreeMedia(unseen: MediaItem[], random: () => number = Math.r
 // Bloque toute phrase qui affirme une action non confirmée par le système.
 export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "photo_promise" | "receipt_assumed" | "preview_referenced" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting" | "call" | "human_claim";
 
-const UB = String.raw`(?:(?<![\p{L}\p{N}])(?=[\p{L}\p{N}])|(?<=[\p{L}\p{N}])(?![\p{L}\p{N}]))`;
 const r = (x: RegExp) => new RegExp(x.source.replaceAll(String.raw`\b`, UB), "iu");
 const CLAIMS: { kind: ClaimKind; re: RegExp }[] = [
   { kind: "whatsapp", re: r(/\b(whats ?app|snap(?:chat)?|signal|messenger|telegram perso|mon num[ée]ro|mon 0[67]|t['’]?ajoute(?:r)? sur|je t['’]?(?:ajoute|appelle|[ée]cris) sur)\b/) },

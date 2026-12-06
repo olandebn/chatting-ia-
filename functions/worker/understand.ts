@@ -3,9 +3,9 @@
 // - Regroupe les messages successifs et s'appuie sur le contexte récent (« oui vas-y » après une proposition de photo).
 // - Détecte en priorité les situations sensibles (menace, vengeance, violence, harcèlement, détresse, automutilation, minorité).
 // - Ne déduit JAMAIS un pouvoir d'achat d'une nationalité, d'un pays ou d'une origine : ces informations ne sont pas lues.
+import { UB } from "./wordboundary.ts";
 import { classifyIntent, type IntentResult } from "./v4.ts";
 
-const UB = String.raw`(?:(?<![\p{L}\p{N}])(?=[\p{L}\p{N}])|(?<=[\p{L}\p{N}])(?![\p{L}\p{N}]))`;
 const re = (r: RegExp) => new RegExp(r.source.replaceAll(String.raw`\b`, UB), "iu");
 
 // Remplacements mot à mot (après mise en minuscules). L'ordre compte : expressions d'abord.
@@ -41,10 +41,13 @@ const PHRASES: [RegExp, string][] = [
   [/\bprivee?s?\b|\bpriv[eé]e?s?\b/g, "privée"], [/\bgratos\b|\bgratuit[es]*\b/g, "gratuite"],
 ];
 
+// Compilées une seule fois au chargement du module (auparavant : recompilées à chaque appel).
+const PHRASES_U: [RegExp, string][] = PHRASES.map(([r, rep]) => [new RegExp(r.source.replaceAll(String.raw`\b`, UB), "giu"), rep]);
+
 export function normalizeFr(input: string): string {
   let t = ` ${String(input || "").toLowerCase().normalize("NFC")} `;
   t = t.replace(/[’`]/g, "'").replace(/(.)\1{3,}/g, "$1$1"); // « ouiiiii » → « ouii »
-  for (const [r, rep] of PHRASES) t = t.replace(new RegExp(r.source.replaceAll(String.raw`\b`, UB), "giu"), rep);
+  for (const [r, rep] of PHRASES_U) t = t.replace(r, rep);
   return t.replace(/\s+/g, " ").trim();
 }
 
