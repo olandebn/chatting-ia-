@@ -135,3 +135,26 @@ export async function sendValidatedDraft(
     return { ok: false, status, error: "Telegram n'a pas répondu : le message est peut-être arrivé. Vérifie la conversation avant de renvoyer." };
   }
 }
+
+// ---------- Reprise manuelle d'une réponse en échec (bouton « Réessayer ») ----------
+
+/** Identifiant de réponse valide (entier positif sûr), sinon null. */
+export function parseReplyId(v: unknown): number | null {
+  const n = typeof v === "string" && /^\d+$/.test(v) ? Number(v) : v;
+  return typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+/**
+ * Raison de refuser une reprise, ou null si elle est sans risque.
+ * - Échec ancien sans réponse de Telegram (avant les états explicites) : le message est peut-être arrivé.
+ * - Refus du fournisseur pour contenu impliquant des mineurs : jamais régénéré.
+ * - Contact désactivé ou bot bloqué : aucune chance d'aboutir.
+ */
+export function retryBlockReason(error: string | null): string | null {
+  const e = String(error ?? "");
+  if (/telegram/i.test(e) && /(pas de réponse|timed? ?out|délai|réponse illisible|\b5\d\d\b)/i.test(e))
+    return "Telegram n'avait pas répondu : le message est peut-être arrivé. Vérifie la conversation et réponds manuellement si besoin.";
+  if (/minor|mineur/i.test(e)) return "Réponse refusée pour un contenu interdit : elle ne sera pas régénérée.";
+  if (/forbidden|deactivated|blocked|bloqué/i.test(e)) return "Le contact n'est plus joignable par le bot.";
+  return null;
+}

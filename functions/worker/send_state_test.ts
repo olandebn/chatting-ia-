@@ -284,3 +284,35 @@ Deno.test("API resolve_unconfirmed : « arrivé » ne passe jamais en « sent »
   assert(/\.eq\("user_id", uid\)/.test(block), "réservé au propriétaire de la réponse");
   assert((block.match(/\.eq\("status", "unconfirmed"\)/g) ?? []).length >= 2, "écritures conditionnelles (un seul clic gagne)");
 });
+
+// ---------- Bouton « Réessayer » : jamais sur un envoi peut-être arrivé ni sur un contenu interdit ----------
+import { parseReplyId, retryBlockReason } from "./send_state.ts";
+
+Deno.test("reprise : identifiant de réponse validé (entier positif sûr uniquement)", () => {
+  assertEquals([parseReplyId(42), parseReplyId("42")], [42, 42]);
+  for (const bad of [0, -1, 1.5, "1; drop", "", null, undefined, {}, [], NaN, 2 ** 60, "1e3", true]) assertEquals(parseReplyId(bad), null, String(bad));
+});
+
+Deno.test("reprise : échec ancien sur délai Telegram → refusée (le message est peut-être arrivé)", () => {
+  assertEquals(retryBlockReason("Telegram sendMessage : pas de réponse (Signal timed out.)") !== null, true);
+  assertEquals(retryBlockReason("Telegram sendMessage : réponse illisible (502)") !== null, true);
+});
+
+Deno.test("reprise : contenu interdit ou contact injoignable → refusée", () => {
+  assertEquals(retryBlockReason("NoTrack 400 : Request refused: sexual content involving minors is not allowed") !== null, true);
+  assertEquals(retryBlockReason("Telegram sendMessage: Forbidden: user is deactivated") !== null, true);
+});
+
+Deno.test("reprise : panne de crédit IA ou non-réception confirmée par le propriétaire → autorisée", () => {
+  assertEquals(retryBlockReason("NoTrack 402 : No credit left on this account."), null);
+  assertEquals(retryBlockReason("Non reçu selon le propriétaire : rien n'a été renvoyé"), null);
+  assertEquals(retryBlockReason(null), null);
+});
+
+Deno.test("API : retry_failed valide l'identifiant et applique retryBlockReason avant schedule_reply", async () => {
+  const src = await Deno.readTextFile(new URL("../api/index.ts", import.meta.url));
+  const block = src.slice(src.indexOf('case "retry_failed"'), src.indexOf('case "discard_draft"'));
+  const order = ["parseReplyId(body.reply_id)", 'eq("user_id", uid)', "retryBlockReason(r.error)", 'rpc("schedule_reply"'].map((k) => block.indexOf(k));
+  assertEquals(order.every((i) => i > 0), true, JSON.stringify(order));
+  assertEquals([...order].sort((a, b) => a - b), order);
+});

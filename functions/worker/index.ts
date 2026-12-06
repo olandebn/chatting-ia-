@@ -1,5 +1,6 @@
 // Relais IA — traite les réponses arrivées à échéance (appelé chaque minute par pg_cron)
-import { cfg, db, processReply, reconcileStaleSends } from "./core.ts";
+import { cfg, db, processReply, queueSnapshot, reconcileStaleSends } from "./core.ts";
+import { queueMetrics } from "./queue_metrics.ts";
 
 Deno.serve(async (req) => {
   const secret = await cfg("cron_secret");
@@ -25,5 +26,12 @@ Deno.serve(async (req) => {
       handled++;
     }
   }
-  return new Response(JSON.stringify(results), { headers: { "Content-Type": "application/json" } });
+  // Mesures de file (sans texte ni identifiant) : retard qui s'accumule malgré le plafond, envois bloqués ou incertains.
+  const sample = await queueSnapshot().catch(() => null);
+  const queue = sample ? queueMetrics(sample, Date.now()) : null;
+  if (queue) {
+    console.log(JSON.stringify({ queue, handled, ms: Date.now() - started }));
+    if (queue.alert) console.warn(queue.alert);
+  }
+  return new Response(JSON.stringify({ ...results, queue }), { headers: { "Content-Type": "application/json" } });
 });

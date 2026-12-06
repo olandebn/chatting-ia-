@@ -1,6 +1,6 @@
 // Relais IA — actions du tableau de bord qui passent par Telegram ou le service role
 import { authUser, CORS, db, draftStore, json, loadAccount, sendBusiness, tg, cfg, setCfg, SUPABASE_URL } from "./core.ts";
-import { sendValidatedDraft } from "../worker/send_state.ts";
+import { parseReplyId, retryBlockReason, sendValidatedDraft } from "../worker/send_state.ts";
 import { reconcileStars, sendTestOffer } from "../worker/stars_db.ts";
 import { saveStarsSettings, STARS_SETTINGS_COLUMNS } from "./stars_settings.ts";
 
@@ -44,7 +44,9 @@ Deno.serve(async (req) => {
     switch (action) {
       // ----- Brouillons -----
       case "send_draft": {
-        const { data: r } = await db.from("replies").select("*").eq("id", body.reply_id).eq("user_id", uid).maybeSingle();
+        const draftId = parseReplyId(body.reply_id);
+        if (!draftId) return json({ error: "reply_id invalide" }, 400);
+        const { data: r } = await db.from("replies").select("*").eq("id", draftId).eq("user_id", uid).maybeSingle();
         if (!r || r.status !== "draft") return json({ error: "Brouillon introuvable" }, 404);
         const text = String(body.text ?? r.draft_text ?? "").trim();
         if (!text) return json({ error: "Message vide" }, 400);
@@ -70,8 +72,8 @@ Deno.serve(async (req) => {
         // « Arrivé » : la réponse reste « unconfirmed », marquée comme vérifiée par le propriétaire (sans preuve).
         // « Pas arrivé » : échec confirmé par le propriétaire (« failed »), rien n'est renvoyé automatiquement.
         // Mises à jour conditionnelles (comparer-et-écrire sur statut + motif lus) : deux clics simultanés → une seule décision.
-        const id = Number(body.reply_id);
-        if (!Number.isSafeInteger(id)) return json({ error: "Réponse invalide" }, 400);
+        const id = parseReplyId(body.reply_id);
+        if (!id) return json({ error: "Réponse invalide" }, 400);
         if (typeof body.delivered !== "boolean") return json({ error: "Indique si le message est arrivé (delivered: true ou false)" }, 400);
         const { data: r } = await db.from("replies").select("id,chat_id,status,error").eq("id", id).eq("user_id", uid).maybeSingle();
         if (!r || r.status !== "unconfirmed" || String(r.error ?? "").startsWith(MANUAL_CHECK)) return json({ error: "Aucun envoi incertain à vérifier pour cette réponse" }, 404);
@@ -96,8 +98,12 @@ Deno.serve(async (req) => {
       }
       // ----- Nouvelle tentative d'une réponse en échec (bouton « Réessayer ») -----
       case "retry_failed": {
-        const { data: r } = await db.from("replies").select("id,chat_id,status").eq("id", body.reply_id).eq("user_id", uid).maybeSingle();
+        const replyId = parseReplyId(body.reply_id);
+        if (!replyId) return json({ error: "reply_id invalide" }, 400);
+        const { data: r } = await db.from("replies").select("id,chat_id,status,error").eq("id", replyId).eq("user_id", uid).maybeSingle();
         if (!r || r.status !== "failed") return json({ error: "Aucune réponse en échec à reprogrammer" }, 404);
+        const blocked = retryBlockReason(r.error);
+        if (blocked) return json({ error: blocked }, 409);
         // schedule_reply refuse les contacts suspendus (Pas payé, /stopai) et respecte l'unicité de la réponse ouverte.
         const { data: id, error } = await db.rpc("schedule_reply", { p_user: uid, p_chat: r.chat_id, p_due: new Date().toISOString() });
         if (error) return json({ error: error.message }, 500);
@@ -106,7 +112,9 @@ Deno.serve(async (req) => {
         return json({ ok: true, reply_id: id });
       }
       case "discard_draft": {
-        await db.from("replies").update({ status: "cancelled" }).eq("id", body.reply_id).eq("user_id", uid).eq("status", "draft");
+        const draftId = parseReplyId(body.reply_id);
+        if (!draftId) return json({ error: "reply_id invalide" }, 400);
+        await db.from("replies").update({ status: "cancelled" }).eq("id", draftId).eq("user_id", uid).eq("status", "draft");
         return json({ ok: true });
       }
 

@@ -13,6 +13,7 @@ import { nextStatus, type ContactStatus } from "./commercial.ts";
 import { isAuthorizedTestChat, presentStarsOffer, type StarOffer, starsActiveFor } from "./stars.ts";
 import { annotateForModel } from "./truth.ts";
 import { abortError, isAbort, reconcileStale, STALE_SENDING_MS, telegramCall } from "./send_state.ts";
+import type { QueueSample } from "./queue_metrics.ts";
 
 export const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -507,6 +508,22 @@ async function planOffer(a: Account, chat: any, mode: string, intent: IntentResu
 // ---------- Réconciliation des envois interrompus ----------
 // Réponse restée « sending » : son worker s'est arrêté pendant l'envoi (dépassement CPU, redémarrage).
 // Jamais renvoyée : « sent » si notre journal a la preuve Telegram, sinon « unconfirmed » + vérification manuelle.
+/** État de la file après une exécution : réponses dues, retard de la plus ancienne, envois en cours ou incertains. */
+export async function queueSnapshot(now = Date.now()): Promise<QueueSample | null> {
+  const nowIso = new Date(now).toISOString();
+  const [due, sending, unconfirmed] = await Promise.all([
+    db.from("replies").select("due_at", { count: "exact" }).eq("status", "scheduled").lte("due_at", nowIso).order("due_at").limit(1),
+    db.from("replies").select("id", { count: "exact", head: true }).eq("status", "sending"),
+    db.from("replies").select("id", { count: "exact", head: true }).eq("status", "unconfirmed"),
+  ]);
+  const err = due.error ?? sending.error ?? unconfirmed.error;
+  if (err) { console.error("queueSnapshot", err.message); return null; }
+  return {
+    dueCount: due.count ?? 0, oldestDueAt: (due.data?.[0] as { due_at?: string } | undefined)?.due_at ?? null,
+    sending: sending.count ?? 0, unconfirmed: unconfirmed.count ?? 0,
+  };
+}
+
 export async function reconcileStaleSends(now = Date.now()): Promise<number> {
   const { data: stale, error } = await db.from("replies").select("id,user_id,chat_id").eq("status", "sending")
     .lt("claimed_at", new Date(now - STALE_SENDING_MS).toISOString()).limit(20);

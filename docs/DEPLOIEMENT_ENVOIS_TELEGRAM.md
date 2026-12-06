@@ -4,6 +4,7 @@ Branche `fix/telegram-unconfirmed`. **Rien n'est déployé sans autorisation exp
 Aucun secret dans ce document : les commandes utilisent la session CLI déjà connectée.
 
 Versions en production avant le déploiement : worker **v39** (commit `57018df`), API **v18**, webhook **v16**.
+État au 6 décembre 2026, 02:05 UTC : migration appliquée, worker **v40** déployé (commit `12c2a87`), API et webhook non déployés.
 
 ## Principe
 
@@ -64,6 +65,21 @@ Versions en production avant le déploiement : worker **v39** (commit `57018df`)
 
 - **Pré-requis :** étape 4 faite. Sinon, les boutons « Il est bien arrivé », « Il n'est pas arrivé » et « Réessayer » appelleraient des actions absentes.
 - **Contrôle après :** la page Conversations s'affiche et les compteurs d'erreurs incluent `unconfirmed`.
+
+### Ajouts du commit de stabilisation (worker et API, aucune migration)
+
+- **Worker :** une ligne de mesure par exécution, sans texte ni identifiant de contact :
+  `{"queue":{"due":…,"lag_s":…,"sending":…,"unconfirmed":…,"alert":…},"handled":…,"ms":…}`.
+  Alerte `file en retard` si la plus ancienne réponse due attend plus de 180 s.
+  Coût : 3 lectures indexées par minute.
+- **Worker :** les formules courtes (« oui », « merci », « bonne nuit ») ne sont plus bloquées par l'anti-répétition.
+  Avant, un « oui » déjà dit dans les 6 dernières réponses était supprimé et l'IA se taisait.
+- **API :** `retry_failed` refuse :
+  - un échec ancien sur délai Telegram (message peut-être arrivé) ;
+  - un contenu refusé pour mineurs ;
+  - un contact désactivé.
+  Les identifiants `reply_id` sont validés (entier positif) dans `send_draft`, `discard_draft`, `retry_failed` et `resolve_unconfirmed`.
+- **Contrôle après déploiement du worker :** les journaux montrent la ligne `queue` à chaque minute, avec `lag_s` proche de 0 hors pic.
 
 ## Retour arrière
 

@@ -5,6 +5,7 @@
 import { UB } from "./wordboundary.ts";
 import { isSystemFallback, type MediaItem, photoClaimKinds } from "./actions.ts";
 import { analyzeBatch, type Msg, type PhotoSpec, SPEC_RE } from "./understand.ts";
+import { isShortReply } from "./v4.ts";
 
 // Un média réellement parti : enregistré par le système (« [Photo envoyée] légende ») ou envoyé à la main par le propriétaire (« [photo] »).
 // Un « [photo] » écrit par l'IA n'est JAMAIS un vrai média.
@@ -105,6 +106,7 @@ export function finalCheck(text: string | null, recentAi: string[]): FinalCheck 
   const issues: string[] = [];
   const t = text.trim();
   if (FILLER.test(t.replace(/[’`]/g, "'"))) issues.push("filler");
-  if (recentAi.slice(0, 6).some((x) => x.trim().toLowerCase() === t.toLowerCase())) issues.push("exact_repeat");
+  // Une formule courte (« oui », « merci », « bonne nuit ») peut être redite : la bloquer ferait taire l'IA.
+  if (!isShortReply(t) && recentAi.slice(0, 6).some((x) => x.trim().toLowerCase() === t.toLowerCase())) issues.push("exact_repeat");
   return { text: issues.length ? null : text, issues };
 }
