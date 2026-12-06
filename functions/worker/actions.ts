@@ -96,7 +96,7 @@ export function pickFreeMedia(unseen: MediaItem[], random: () => number = Math.r
 
 // ---------- Validateur d'affirmations avant envoi ----------
 // Bloque toute phrase qui affirme une action non confirmée par le système.
-export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "photo_promise" | "receipt_assumed" | "preview_referenced" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting" | "call" | "human_claim";
+export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "photo_promise" | "receipt_assumed" | "preview_referenced" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting" | "call" | "human_claim" | "voice_sent";
 
 const r = (x: RegExp) => new RegExp(x.source.replaceAll(String.raw`\b`, UB), "iu");
 const CLAIMS: { kind: ClaimKind; re: RegExp }[] = [
@@ -151,6 +151,40 @@ export function photoClaimKinds(text: string, photoContext: boolean): ClaimKind[
   return [...out];
 }
 
+// ---------- Messages vocaux ----------
+// Le système n'envoie JAMAIS de vocal ni d'audio (aucun envoi sendVoice / sendAudio / video_note) : toute annonce,
+// promesse ou référence à un vocal envoyé par le personnage est fausse par construction. Parler d'un vocal sans
+// l'annoncer (« je n'envoie pas de vocaux », « ta voix est douce », « tu m'envoies un vocal ? ») reste permis.
+const VOICE_NOUN = String.raw`(?:messages? vocal|messages vocaux|notes? vocales?|vocal|vocale|vocaux|audios?|enregistrements?|ma voix)`;
+const VOICE_DET = String.raw`(?:un |une |le |la |mon |ma |ce |cet |cette |des |mes |les |l')(?:petit |petite |autre |nouveau |p'tit |vrai )?`;
+const VOICE_CLAIM = r(new RegExp(String.raw`\b(?:je (?:viens de |vais |t'ai |te l'ai |vais te |te |t')?(?:te |t')?(?:r?envoie|r?envoyer|r?envoy[ée]e?|enregistre|enregistrer|enregistr[ée]e?|fais|faire|fait|laisse|laisser|laiss[ée]|pr[ée]pare|pr[ée]parer)\s+${VOICE_DET}${VOICE_NOUN}|j'(?:r?envoie|enregistre|ai (?:r?envoy[ée]|enregistr[ée]|fait|laiss[ée]|pr[ée]par[ée]))\s+${VOICE_DET}${VOICE_NOUN}|(?:voil[àa]|voici|tiens)\b[^.!?\n]{0,25}\b${VOICE_NOUN}|(?:[ée]coute|tu as [ée]cout[ée]|t'as [ée]cout[ée]|tu as entendu|t'as entendu|tu as (?:bien )?re[çc]u|t'as re[çc]u)\s+(?:mon|le|ce|mes|les|ma)\s+(?:petit |petite |dernier )?(?:vocal|vocaux|audio|message vocal|note vocale|enregistrement|voix)|entends ma voix|(?:tu (?:trouves|aimes|as aim[ée]|entends)|si tu entends|tu l'entends)(?: bien)? ma voix|ti mando (?:un|il) (?:vocale|audio)|eccoti (?:il|un) vocale|te (?:mando|env[ií]o) un (?:audio|vocal)|here(?:'s| is) (?:a|my) voice|(?:i'll|i will|let me) send (?:you )?a voice|sending (?:you )?a voice)\b`, ""));
+// Micro, casque ou haut-parleur présentés comme un envoi (« Tiens 🎤 », « écoute 🎧 », « rien que pour toi 🎙️ »).
+const VOICE_EMOJI_CLAIM = new RegExp(String.raw`(?:^|[\s,])(?:tiens|voil[àa]|voici|[ée]coute(?: [çc]a| bien| ceci)?|pour toi|rien que pour toi|c'est parti|j'enregistre)\b[^.!?\n]{0,25}[🎤🎙🎧🔊📢]`, "iu");
+// Un message qui n'est qu'un micro (« 🎤 ») : tout le message, pas une phrase (« Je t'écoute. 🎧 » reste permis).
+const MIC_ONLY = /^[\s🎤🎙️]+$/u;
+// « Écoute ça 😘 » tout seul est une annonce ; « écoute ça : hier j'ai… » est une histoire.
+const LISTEN_ALONE = /^(?:alors |bon |ok |allez |tiens,? )?[ée]coute(?:[- ]moi)? (?:[çc]a|ceci|bien [çc]a)[\s!.…😘🤭😉😊🥰💕❤️🎶🎵]*$/iu;
+// Dans une conversation où la personne demande un vocal : « voilà », « tiens », « c'est en route », « je te l'envoie » l'annoncent.
+const VOICE_DEICTIC = r(/(?:^(?:re)?voil[àa]\b|^voici\b|^tiens\b|^[ée]coute (?:[çc]a|bien|ceci)\b|\bc'est (?:en route|parti)\b|\bje (?:te |t')(?:l'|le |la )?(?:r?envoie|enregistre|fais)\b|\bje (?:l'|le )(?:enregistre|r?envoie)\b|\btu (?:l'|le )as (?:bien )?(?:re[çc]u|entendu|[ée]cout[ée])\b|[🎤🎙🎧])/);
+// La personne parle d'un vocal (le demande, en parle, en a envoyé un) — « ta voix » seule (compliment) ne suffit pas.
+const VOICE_TALK = r(/(?:\b(?:vocal|vocale|vocaux|audio|audios|note vocale|message vocal)\b|\b(?:entendre|[ée]couter) ta voix\b|^\[(?:message vocal|audio)\]$)/);
+/** La conversation porte sur un vocal (textes du contact). */
+export function voiceTalk(texts: string[]): boolean {
+  return texts.some((t) => VOICE_TALK.test(String(t || "").replace(/[’`]/g, "'").trim()));
+}
+/** Annonce, promesse ou référence à un vocal envoyé par le personnage (toujours faux : aucun vocal ne part). */
+export function voiceClaim(text: string, voiceContext: boolean): boolean {
+  if (MIC_ONLY.test(String(text || ""))) return true;
+  for (const s of sentences(String(text || "").replace(/[’`]/g, "'"))) {
+    const low = s.toLowerCase();
+    if (VOICE_CLAIM.test(low) || VOICE_EMOJI_CLAIM.test(low) || LISTEN_ALONE.test(low)) return true;
+    if (voiceContext && VOICE_DEICTIC.test(low)) return true;
+  }
+  return false;
+}
+// Vidéo annoncée avec un émoji (« Tiens 🎥 ») ou promise (« je te fais une petite vidéo ») : vraie seulement si une vidéo part.
+const VIDEO_CLAIM = new RegExp(String.raw`^(?:alors |bon |et |allez )?(?:tiens|voil[àa]|voici|regarde|pour toi|rien que pour toi)\b[^.!?\n]{0,15}[🎥📹🎬📽]|\bje (?:te |t')(?:fais|filme|tourne|enregistre|pr[ée]pare) (?:une |un |ma )?(?:petite |petit )?(?:vid[ée]o|clip)|\bje vais (?:te |t')?(?:faire|filmer|tourner|enregistrer|pr[ée]parer) (?:une |un )?(?:petite |petit )?(?:vid[ée]o|clip)|\bj'(?:enregistre|filme|tourne) (?:une |un )?(?:petite |petit )?(?:vid[ée]o|clip)`, "iu");
+
 export type ClaimContext = {
   photoAttached: boolean;     // le texte part comme légende d'une photo réellement envoyée
   videoAttached: boolean;
@@ -161,6 +195,7 @@ export type ClaimContext = {
   receiptConfirmed?: boolean; // la personne vient de confirmer avoir reçu la photo
   realMediaSent?: boolean;    // un média est réellement parti (confirmé par Telegram) et la personne n'a pas dit ne rien avoir reçu
   callContext?: boolean;      // la personne demande un appel / une rencontre : toute acceptation ou excuse est fausse
+  voiceContext?: boolean;     // la personne parle d'un vocal : « voilà », « tiens », « je te l'envoie » l'annoncent
 };
 // Réponses vues en production à « je peux t'appeler ? » : « Pourquoi pas, ça me va », « on peut faire un appel vocal ici »,
 // « je n'ai pas entendu », « j'étais pas branchée », « pas de caméra… juste des voix ». Le personnage n'appelle jamais.
@@ -183,12 +218,17 @@ export function validateClaims(text: string, c: ClaimContext): ClaimResult {
   let src = String(text || "");
   const stripped = src.replace(/\[\s*(?:photo|image|selfie|vid[eé]o|video|picture|pic|aper[çc]u)[^\]]{0,40}\]|<\s*(?:photo|image|selfie|vid[eé]o)\s*\/?>|!\[[^\]]*\]\([^)]*\)/giu, "");
   if (stripped !== src) { violations.add("photo_sent"); src = stripped; }
+  // « [message vocal] », « [audio] » recopiés : jamais un vrai vocal.
+  const noVoiceTag = src.replace(/\[\s*(?:message vocal|vocal|audio|note vocale)[^\]]{0,40}\]/giu, "");
+  if (noVoiceTag !== src) { violations.add("voice_sent"); src = noVoiceTag; }
   const kept = sentences(src).filter((s) => {
     let ok = true;
     for (const cl of CLAIMS) if (cl.re.test(s) && !allowed(cl.kind)) { violations.add(cl.kind); ok = false; }
     for (const k of photoClaimKinds(s, !!c.photoContext)) if (!allowed(k)) { violations.add(k); ok = false; }
     if (CONTACT_DETAILS.test(s.replace(/https?:\/\/\S+/g, ""))) { violations.add("contact_details"); ok = false; }
     if (c.callContext && CALL_ACCEPT.test(s.replace(/[’`]/g, "'"))) { violations.add("call"); ok = false; }
+    if (voiceClaim(s, !!c.voiceContext)) { violations.add("voice_sent"); ok = false; }
+    if (!c.videoAttached && VIDEO_CLAIM.test(s.replace(/[’`]/g, "'"))) { violations.add("video_sent"); ok = false; }
     // « délivré / débloqué » n'est jamais affirmé par l'IA : la livraison est un fait système.
     return ok;
   });
@@ -202,6 +242,7 @@ export const FALLBACKS: Record<string, string[]> = {
   call: ["Je ne fais pas d'appels, je reste ici par message.", "Pas d'appel de mon côté, je préfère qu'on s'écrive ici.", "Je ne peux pas appeler, mais je suis là pour discuter ici."],
   meeting: ["Je ne fais pas de rencontres, mes échanges restent en ligne, ici.", "Pas de rendez-vous en vrai pour moi, mais on peut continuer à discuter ici.", "Je reste en ligne, je ne rencontre personne en personne."],
   no_free_photo: ["Je n'ai pas de photo à t'envoyer pour l'instant, désolée.", "Là je ne peux pas t'envoyer de photo, désolée.", "Pas de photo de dispo pour l'instant."],
+  no_voice: ["Je n'envoie pas de vocal, je reste à l'écrit ici 🙂", "Pas de vocal de mon côté, je préfère t'écrire.", "Je ne fais pas de vocaux, mais je suis là pour discuter par message."],
   no_video: ["Je n'envoie pas de vidéo ici.", "Pas de vidéo de mon côté sur Telegram.", "Les vidéos, je n'en partage pas ici."],
   identity: ["Je suis une créatrice virtuelle, et je me fais aider par une IA pour te répondre 🙂", "Pour être transparente : je suis une créatrice virtuelle, mes réponses sont écrites avec l'aide d'une IA.", "Je suis un personnage virtuel, avec une IA qui m'aide à répondre. Ça ne m'empêche pas d'aimer discuter avec toi 🙂"],
   generic: ["Je ne suis pas sûre de t'avoir bien compris, tu parles de quoi ?"],
