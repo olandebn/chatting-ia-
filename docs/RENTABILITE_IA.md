@@ -1,7 +1,14 @@
 # Relais IA V6 — Rentabilité des conversations
 
-Branche : `feat/ai-commercial-budget`. **Rien n'est déployé.** La migration, le worker, le webhook et l'API
-doivent être déployés ensemble, avec ton autorisation explicite.
+Branche : `feat/ai-commercial-budget`.
+
+**État au 6 décembre 2026, 17 h 23 UTC (déployé avec ton accord, en simulation) :**
+migration `contact_ai_budget` appliquée (mode `simulate`, 15 appels, 0,03 $, ×2, évocation désactivée) ;
+worker **v43** et webhook **v19** déployés depuis `b7f840a` ; API **v22** déployée depuis `b7f840a` + le commit
+`44fc879` (centre Qualité IA, déjà en production en v21 ; seul conflit : les imports de `api/index.ts`).
+Retour arrière : worker v42, webhook v18, API v21 (les nouvelles colonnes peuvent rester, l'ancien code les ignore).
+Le tableau de bord (réglages, rentabilité, filtre « À examiner ») n'est **pas encore publié** : il faut fusionner
+cette branche dans `main`.
 
 ## Ce qui change
 
