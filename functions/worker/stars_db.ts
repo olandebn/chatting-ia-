@@ -13,7 +13,7 @@ async function track(user_id: string, chat_id: number | null, kind: string, deta
 async function ownerChat(user_id: string): Promise<number | null> {
   const { data: link } = await db.from("telegram_links").select("telegram_user_id").eq("user_id", user_id).maybeSingle();
   if (!link?.telegram_user_id) return null;
-  const { data: bc } = await db.from("business_connections").select("user_chat_id").eq("telegram_user_id", link.telegram_user_id).maybeSingle();
+  const { data: bc } = await db.from("business_connections").select("user_chat_id").eq("telegram_user_id", link.telegram_user_id).eq("is_enabled", true).maybeSingle();
   return bc?.user_chat_id ?? null;
 }
 
@@ -145,7 +145,7 @@ export async function reconcileStars(user_id: string) {
   const botBalance = await tg("getMyStarBalance", {}).then((r: any) => r?.amount ?? null).catch(() => null);
   let businessBalance: number | string | null = null;
   const { data: link } = await db.from("telegram_links").select("telegram_user_id").eq("user_id", user_id).maybeSingle();
-  const { data: bc } = link?.telegram_user_id ? await db.from("business_connections").select("id").eq("telegram_user_id", link.telegram_user_id).maybeSingle() : { data: null };
+  const { data: bc } = link?.telegram_user_id ? await db.from("business_connections").select("id").eq("telegram_user_id", link.telegram_user_id).eq("is_enabled", true).maybeSingle() : { data: null };
   if (bc?.id) businessBalance = await tg("getBusinessAccountStarBalance", { business_connection_id: bc.id }).then((r: any) => r?.amount ?? null)
     .catch((e: Error) => `indisponible (${String(e.message).slice(0, 120)})`);
   const { data: recent } = await db.from("star_payment_events").select("kind,detail,created_at").eq("user_id", user_id)

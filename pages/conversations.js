@@ -404,9 +404,10 @@ async function loadCommercialBox(c) {
         : `<p class="muted" style="margin:0">Aucune offre Stars présentée à ce contact.</p>`}
       ${events.length ? `<p class="small muted" style="margin:0">Historique : ${events.map((e) => `${esc(CONTACT_STATUSES[e.to_status]?.[0] || e.to_status)} (${esc(e.reason || e.source)}, ${fmtDate(e.created_at)})`).join(" · ")}</p>` : ""}`;
     $("#v5-optout").addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget; // lu avant la confirmation (null après un await)
       const next = !optout;
       if (!next && !(await confirmDialog({ title: "Rétablir les propositions commerciales ?", message: "Fais-le uniquement si ce contact l'a demandé.", confirmLabel: "Rétablir" }))) return;
-      await busy(ev.currentTarget, async () => {
+      await busy(btn, async () => {
         try { const st = await q(sb.rpc("set_commercial_optout", { p_chat: c.id, p_optout: next })); Object.assign(c, { commercial_optout: next, contact_status: st }); toast(next ? "Sollicitations coupées pour ce contact" : "Propositions rétablies"); loadCommercialBox(c); }
         catch (e) { fail(e); }
       });
@@ -418,10 +419,11 @@ async function loadCommercialBox(c) {
       catch (e) { fail(e); }
     });
     $("#v5-send-offer")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget; // à lire avant tout await : currentTarget vaut null une fois l'événement terminé
       const offer = testOffers.find((o) => String(o.id) === $("#v5-test-offer").value);
       if (!offer) return;
       if (!(await confirmDialog({ title: `Envoyer « ${offer.title} » (${offer.star_count} ⭐) ?`, message: `Destinataire : ${c.title || "ce compte"} (compte de test uniquement).\nTelegram affichera la photo floutée avec un bouton de paiement ; rien n'est débité tant que tu ne paies pas toi-même.`, confirmLabel: "Envoyer sur Telegram" }))) return;
-      const btn = ev.currentTarget; btn.disabled = true; const out = $("#v5-send-result"); out.textContent = "Envoi via Telegram Business…";
+      btn.disabled = true; const out = $("#v5-send-result"); out.textContent = "Envoi via Telegram Business…";
       try {
         const r = await api("stars_send_test_offer", { chat_id: c.id, offer_id: offer.id });
         out.innerHTML = `<p style="margin:6px 0"><strong>Offre envoyée</strong> le ${fmtDate(r.sent_at)} par <code>${esc(r.method)}</code> · message Telegram n° <strong>${esc(String(r.telegram_message_id))}</strong> · commande ${esc(String(r.order_id).slice(0, 8))} (en attente de paiement)</p>

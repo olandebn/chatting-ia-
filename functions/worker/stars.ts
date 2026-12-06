@@ -5,7 +5,10 @@
 //   C'est Telegram qui débloque : aucun contenu n'est livré avant paiement, par construction.
 //   L'achat est signalé par la mise à jour purchased_paid_media (avec notre payload).
 // - sendInvoice n'accepte PAS business_connection_id : pour un pack livré après paiement, on crée un lien
-//   createInvoiceLink (XTR) envoyé dans la discussion ; la livraison n'a lieu qu'après successful_payment.
+//   createInvoiceLink (XTR) AU NOM DU BOT, envoyé dans la discussion ; la livraison n'a lieu qu'après successful_payment.
+// - Test réel du 6 déc. 2026 : un média payant envoyé via la connexion Business n'a produit aucune mise à jour
+//   pour le bot ni aucune transaction du bot ; la vente n'est donc pas vérifiable par le serveur. Le lien de facture
+//   du bot est la seule livraison dont le paiement est confirmé par Telegram au bot.
 // - Aucune logique ici ne crédite, ne débloque ni ne livre sur une simple déclaration du contact.
 // Tout est injecté (Telegram, base) : les tests utilisent des simulations, aucun achat réel.
 
@@ -75,8 +78,11 @@ export async function presentStarsOffer(d: PresentDeps, offer: StarOffer, termsL
       await d.setOrderMessage(order.id, res.message_id, null);
       return { ok: true, orderId: order.id, messageId: res.message_id, text };
     }
+    // Pas de business_connection_id ici : le lien est créé au nom du BOT, donc les Stars sont créditées au bot
+    // et Telegram envoie au bot la pré-validation puis successful_payment (preuve vérifiable côté serveur).
+    // Créé au nom du compte Business, le paiement échapperait au bot (aucune mise à jour, rien dans getStarTransactions).
     const link: string = await d.tg("createInvoiceLink", {
-      business_connection_id: d.connectionId, title: offer.title, description: offer.description,
+      title: offer.title, description: offer.description,
       payload: order.payload, currency: "XTR", prices: [{ label: offer.title, amount: offer.star_count }],
     });
     const res = await d.tg("sendMessage", {
