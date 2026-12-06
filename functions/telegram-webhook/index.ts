@@ -1,5 +1,6 @@
 // Relais IA — webhook Telegram (Business + messages privés au bot)
-import { cfg, db, effectiveMode, loadAccount, sendBusiness, tg } from "./core.ts";
+import { cfg, db, draftStore, effectiveMode, loadAccount, sendBusiness, tg } from "./core.ts";
+import { sendValidatedDraft } from "../worker/send_state.ts";
 import { detectResumeRequest } from "../worker/nopay.ts";
 import { handleStarsUpdate, logPaymentDiagnostics } from "../worker/stars_db.ts";
 
@@ -110,14 +111,18 @@ async function handleCallback(q: any) {
     return answer("IA suspendue : brouillon annulé");
   }
   if (a.quota_used >= a.plan.msg_quota) return answer("Quota de messages atteint");
-  try {
-    await sendBusiness(a, chat, r.draft_text, r.id);
+  // Double clic ou deux appareils : un seul envoi (réservation atomique du brouillon).
+  const res = await sendValidatedDraft(draftStore(a, chat), r.id, r.draft_text, () => sendBusiness(a, chat, r.draft_text, r.id));
+  if (res.ok) {
     await editMsg(`✅ Envoyé à ${chat.title ?? "ton contact"} :\n\n${r.draft_text}`);
     return answer("Envoyé");
-  } catch (e) {
-    await db.from("replies").update({ error: String((e as Error).message) }).eq("id", r.id);
-    return answer("Échec de l'envoi : " + String((e as Error).message).slice(0, 150));
   }
+  if (res.status === "busy") return answer("Ce brouillon est déjà en cours d'envoi");
+  if (res.status === "unconfirmed") {
+    await editMsg(`⚠️ Envoi non confirmé à ${chat.title ?? "ton contact"} : Telegram n'a pas répondu à temps. Vérifie la conversation avant de renvoyer quoi que ce soit.\n\n${r.draft_text}`);
+    return answer("Envoi non confirmé : vérifie la conversation");
+  }
+  return answer("Échec de l'envoi : " + res.error.slice(0, 150));
 }
 
 // ---------- Connexion Business ----------
@@ -182,8 +187,9 @@ async function handleBusinessMessage(m: any) {
       last_message_preview: text.slice(0, 120),
       unread: 0,
     }).eq("id", chat.id);
+    // « generating » aussi : le worker vérifie l'annulation juste avant l'envoi (aucune réponse IA concurrente).
     await db.from("replies").update({ status: "cancelled", error: "Vous avez répondu vous-même" })
-      .eq("chat_id", chat.id).in("status", ["scheduled", "draft"]);
+      .eq("chat_id", chat.id).in("status", ["scheduled", "generating", "draft"]);
     await db.from("events").insert({ user_id: uid, chat_id: chat.id, kind: "owner" });
     if (m.text && (before ?? []).length && !m.text.startsWith("/")) {
       await db.from("examples").insert({

@@ -63,7 +63,7 @@ window.relaisRender = render;
 async function refreshCounts() {
   const [handoff, errors] = await Promise.all([
     sb.from("chats").select("id", { count: "exact", head: true }).eq("handoff_open", true),
-    sb.from("replies").select("id", { count: "exact", head: true }).eq("status", "failed").gte("created_at", new Date(Date.now() - 864e5).toISOString()),
+    sb.from("replies").select("id", { count: "exact", head: true }).in("status", ["failed", "unconfirmed"]).gte("created_at", new Date(Date.now() - 864e5).toISOString()),
   ]).catch(() => [{}, {}]);
   state.counts = { handoff: handoff?.count ?? 0, errors: errors?.count ?? 0 };
 }

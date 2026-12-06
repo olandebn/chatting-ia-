@@ -9,6 +9,8 @@ import { classifyNoPay } from "./nopay.ts";
 import { offerSellable, offerText, type PresentResult, type StarOffer } from "./stars.ts";
 import { conversationFacts, type Facts, finalCheck, matchSpec, SPEC_LABEL } from "./truth.ts";
 import type { PhotoSpec } from "./understand.ts";
+import { isAbort, TelegramSendError } from "./send_state.ts";
+export { TelegramSendError } from "./send_state.ts";
 
 export type Context = "normal" | "flirt" | "media_request" | "commercial_interest" | "refusal" | "payment" | "after_sale" | "distress" | "end";
 
@@ -315,10 +317,6 @@ export function decideTurn(s: TurnState): Plan {
 }
 
 // ---------- Exécution ----------
-export class TelegramSendError extends Error {
-  constructor(message: string, public definite: boolean) { super(message); this.name = "TelegramSendError"; }
-}
-
 export type ActionLog = {
   operation_id: string | null; action: string; status: "proposed" | "executed" | "refused" | "failed" | "unconfirmed" | "skipped";
   context: Context; intent: string; media_ref?: string | null; telegram_message_id?: number | null; error?: string | null; detail?: Record<string, unknown>;
@@ -328,7 +326,8 @@ export interface Deps {
   replyId: number;
   llm(guidance: string[]): Promise<string | null>;
   offer(intent: IntentResult): Promise<{ text: string; linkIds: number[] } | null>;
-  sendText(text: string): Promise<{ message_id: number }>;
+  /** operationId : intention d'envoi déjà réservée (le texte exact y est enregistré avant l'appel Telegram). */
+  sendText(text: string, operationId?: string): Promise<{ message_id: number }>;
   sendMedia(kind: "photo" | "video", item: MediaItem, caption: string | null): Promise<{ message_id: number }>;
   reserve(operationId: string): Promise<boolean>;
   log(entry: ActionLog): Promise<void>;
@@ -353,6 +352,9 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
   const plan = decideTurn(s);
   const base = { context: plan.context, intent: plan.analysis.intent.intent };
   const recentAi = s.recent.filter((m) => m.role === "ai").map((m) => m.text).slice(-8).reverse();
+  // Anti-répétition : toutes les réponses de l'historique chargé (≈ 20 dernières), pas seulement les 8 dernières.
+  // En production, les phrases répétées l'étaient 10 à 24 réponses plus tard (conversations rapides).
+  const recentAiWide = s.recent.filter((m) => m.role === "ai").map((m) => m.text).reverse();
   for (const r of plan.refused) await d.log({ ...base, operation_id: null, action: r.action.type, status: "refused", error: r.reason });
   if (plan.skip) {
     if (plan.avoidedReason) await d.track("ai_call_avoided", { reason: plan.avoidedReason });
@@ -424,11 +426,11 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
     try {
       generated = await d.llm(plan.guidance);
       if (generated) {
-        let q = qualityFix(generated, recentAi, { maxEmojis: s.maxEmojis });
+        let q = qualityFix(generated, recentAiWide, { maxEmojis: s.maxEmojis });
         if (!q.text && (q.issues.includes("near_duplicate") || q.issues.includes("empty_after_fix"))) {
           // Une seule régénération, avec la consigne d'éviter la tournure répétée (pas de phrase toute faite à la place).
           const again = await d.llm([...plan.guidance, `Ta réponse ressemblait trop à un message déjà envoyé (« ${recentAi[0]?.slice(0, 80) ?? ""} »). Formule autrement, avec une autre ouverture.`]);
-          q = again ? qualityFix(again, recentAi, { maxEmojis: s.maxEmojis }) : q;
+          q = again ? qualityFix(again, recentAiWide, { maxEmojis: s.maxEmojis }) : q;
         }
         if (q.issues.length) await d.track("quality_fix", { issues: q.issues });
         generated = q.text;
@@ -498,7 +500,7 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
         return "sent";
       } catch (e) {
         // IA suspendue entre la décision et l'envoi : on arrête tout, sans nouvel essai ni message d'excuse.
-        if ((e as { suspended?: boolean })?.suspended) throw e;
+        if (isAbort(e)) throw e;
         const err = e instanceof TelegramSendError ? e : new TelegramSendError(String((e as Error)?.message ?? e), false);
         await d.log({ ...base, operation_id: op, action: media.type, status: err.definite ? "failed" : "unconfirmed", media_ref: media.media.ref, error: err.message });
         return err;
@@ -531,7 +533,23 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
     return { outcome: "failed", text: null, plan, reason: second === "duplicate" ? "duplicate" : second.message };
   }
 
-  const res = await d.sendText(text!);
-  await d.log({ ...base, operation_id: `${d.replyId}:${isOffer ? "PRESENT_OFFER" : "SEND_TEXT"}`, action: isOffer ? "PRESENT_OFFER" : "SEND_TEXT", status: "executed", telegram_message_id: res.message_id });
-  return { outcome: "sent", text, plan };
+  // Texte : intention réservée avant l'appel (identifiant unique par réponse). Une reprise de la même réponse
+  // retrouve la réservation et n'envoie rien une seconde fois.
+  const action = isOffer ? "PRESENT_OFFER" : "SEND_TEXT";
+  const op = `${d.replyId}:${action}`;
+  if (!(await d.reserve(op))) {
+    return { outcome: "unconfirmed", text: null, plan, reason: "Envoi déjà tenté pour cette réponse (reprise) : aucun nouvel essai pour éviter un doublon" };
+  }
+  try {
+    const res = await d.sendText(text!, op);
+    await d.log({ ...base, operation_id: op, action, status: "executed", telegram_message_id: res.message_id });
+    return { outcome: "sent", text, plan };
+  } catch (e) {
+    // Arrêt volontaire (suspension, intervention du propriétaire) : rien n'est parti, on remonte tel quel.
+    if (isAbort(e)) throw e;
+    // Refus explicite de Telegram : échec certain. Pas de réponse (délai, coupure) : résultat incertain, jamais réessayé.
+    const err = e instanceof TelegramSendError ? e : new TelegramSendError(String((e as Error)?.message ?? e), false);
+    await d.log({ ...base, operation_id: op, action, status: err.definite ? "failed" : "unconfirmed", error: err.message });
+    return { outcome: err.definite ? "failed" : "unconfirmed", text: null, plan, reason: err.message };
+  }
 }

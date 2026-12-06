@@ -12,6 +12,8 @@ import { type Reservation, reserveCall, settleReservation, type UsageStore } fro
 import { nextStatus, type ContactStatus } from "./commercial.ts";
 import { isAuthorizedTestChat, presentStarsOffer, type StarOffer, starsActiveFor } from "./stars.ts";
 import { annotateForModel } from "./truth.ts";
+import { abortError, isAbort, reconcileStale, STALE_SENDING_MS, telegramCall } from "./send_state.ts";
+import type { QueueSample } from "./queue_metrics.ts";
 
 export const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -441,6 +443,11 @@ async function pendingBatch(chat: any): Promise<{ text: string; count: number; f
   return { text: texts.join("\n").slice(0, 2000), count: texts.length, first: !lastOut };
 }
 
+// Résultat incertain : le propriétaire vérifie lui-même (Telegram ne permet pas de relire la conversation).
+async function notifyUnconfirmed(a: Account, chat: any) {
+  await notifyOwner(a, `⚠️ Envoi non confirmé — ${chat.title ?? "un contact"}\nTelegram n'a pas répondu à temps : la réponse de l'IA est peut-être arrivée, peut-être pas. Aucun nouvel essai automatique (pour éviter un doublon).\n\nVérifie la conversation, puis indique le résultat dans Relais (Conversations).`);
+}
+
 async function notifyOwner(a: Account, text: string) {
   if (!a.connection?.user_chat_id) return false;
   try { await tg("sendMessage", { chat_id: a.connection.user_chat_id, text: text.slice(0, 4000) }); return true; }
@@ -498,6 +505,50 @@ async function planOffer(a: Account, chat: any, mode: string, intent: IntentResu
   return { text: offerMessage(items, intent.intent, transparency), linkIds: decision.links.map((l) => l.id), intent };
 }
 
+// ---------- Réconciliation des envois interrompus ----------
+// Réponse restée « sending » : son worker s'est arrêté pendant l'envoi (dépassement CPU, redémarrage).
+// Jamais renvoyée : « sent » si notre journal a la preuve Telegram, sinon « unconfirmed » + vérification manuelle.
+/** État de la file après une exécution : réponses dues, retard de la plus ancienne, envois en cours ou incertains. */
+export async function queueSnapshot(now = Date.now()): Promise<QueueSample | null> {
+  const nowIso = new Date(now).toISOString();
+  const [due, sending, unconfirmed] = await Promise.all([
+    db.from("replies").select("due_at", { count: "exact" }).eq("status", "scheduled").lte("due_at", nowIso).order("due_at").limit(1),
+    db.from("replies").select("id", { count: "exact", head: true }).eq("status", "sending"),
+    db.from("replies").select("id", { count: "exact", head: true }).eq("status", "unconfirmed"),
+  ]);
+  const err = due.error ?? sending.error ?? unconfirmed.error;
+  if (err) { console.error("queueSnapshot", err.message); return null; }
+  return {
+    dueCount: due.count ?? 0, oldestDueAt: (due.data?.[0] as { due_at?: string } | undefined)?.due_at ?? null,
+    sending: sending.count ?? 0, unconfirmed: unconfirmed.count ?? 0,
+  };
+}
+
+export async function reconcileStaleSends(now = Date.now()): Promise<number> {
+  const { data: stale, error } = await db.from("replies").select("id,user_id,chat_id").eq("status", "sending")
+    .lt("claimed_at", new Date(now - STALE_SENDING_MS).toISOString()).limit(20);
+  if (error) { console.error("reconcileStaleSends", error.message); return 0; }
+  let n = 0;
+  for (const r of stale ?? []) {
+    const { data: acts } = await db.from("conversation_actions").select("status,telegram_message_id,detail").eq("reply_id", r.id);
+    const d = reconcileStale({ replyId: r.id, actions: (acts ?? []) as any[] });
+    if (d.to === "sent") {
+      const text = (acts ?? []).find((x: any) => x.status === "executed" && x.telegram_message_id)?.detail?.text ?? null;
+      await db.from("replies").update({ status: "sent", sent_at: new Date(now).toISOString(), sent_text: text, error: null }).eq("id", r.id).eq("status", "sending");
+    } else {
+      const { data: moved } = await db.from("replies").update({ status: "unconfirmed", error: "Worker interrompu pendant l'envoi : résultat inconnu, vérifier la conversation (aucun nouvel essai)" })
+        .eq("id", r.id).eq("status", "sending").select("id");
+      if (moved?.length) {
+        const a = await loadAccount(r.user_id);
+        const { data: chat } = await db.from("chats").select("id,title").eq("id", r.chat_id).maybeSingle();
+        if (a && chat) await notifyUnconfirmed(a, chat);
+      }
+    }
+    n++;
+  }
+  return n;
+}
+
 // ---------- Traiter une réponse due ----------
 export async function processReply(reply: any): Promise<string> {
   const { data: chat } = await db.from("chats").select("*").eq("id", reply.chat_id).maybeSingle();
@@ -506,13 +557,14 @@ export async function processReply(reply: any): Promise<string> {
   if (!a) return "no-account";
   const mode = effectiveMode(chat, a.settings);
 
+  // Conditionnelle : une réponse annulée entre-temps (propriétaire, suspension) n'est jamais réécrite.
   const finish = (status: string, error?: string) =>
-    db.from("replies").update({ status, error: error ?? null }).eq("id", reply.id);
+    db.from("replies").update({ status, error: error ?? null }).eq("id", reply.id).in("status", ["generating", "sending"]);
 
   if (chat.ai_suspended) { await finish("cancelled", `${SUSPENDED_MARKER} (Pas payé) : aucune réponse automatique`); return "suspended"; }
   if (mode === "off" || mode === "observation") { await finish("skipped", "Mode observation / IA arrêtée"); return "skipped"; }
   if (chat.paused_until && new Date(chat.paused_until).getTime() > Date.now()) {
-    await db.from("replies").update({ status: "scheduled", due_at: chat.paused_until }).eq("id", reply.id);
+    await db.from("replies").update({ status: "scheduled", due_at: chat.paused_until }).eq("id", reply.id).eq("status", "generating");
     return "paused";
   }
   const block = accountBlockReason(a);
@@ -555,15 +607,18 @@ export async function processReply(reply: any): Promise<string> {
   // ---------- Moteur V4 : décision typée, exécution prouvée ----------
   const state = await loadTurnState(a, chat, mode as "auto" | "validation");
   const debounce = Number(a.settings?.debounce_seconds ?? 4);
-  const deps = buildDeps(a, chat, mode, reply.id);
+  const deps = buildDeps(a, chat, mode, reply);
   let result;
   try {
     result = await runTurn(deps, state);
   } catch (e) {
-    if ((e as { suspended?: boolean })?.suspended) { await finish("cancelled", (e as Error).message); return "suspended"; }
+    if (isAbort(e)) { await finish("cancelled", (e as Error).message); return (e as { takenOver?: boolean }).takenOver ? "cancelled" : "suspended"; }
     console.error("runTurn", (e as Error).message);
-    await finish("failed", String((e as Error).message ?? e).slice(0, 300));
-    return "failed";
+    // Une erreur levée pendant l'envoi lui-même ne prouve pas que rien n'est parti.
+    const uncertain = e instanceof TelegramSendError && !e.definite;
+    await finish(uncertain ? "unconfirmed" : "failed", String((e as Error).message ?? e).slice(0, 300));
+    if (uncertain) await notifyUnconfirmed(a, chat);
+    return uncertain ? "unconfirmed" : "failed";
   }
 
   // Mémoire structurée (V6) : mise à jour après chaque tour, à partir de l'historique et des preuves système.
@@ -579,19 +634,22 @@ export async function processReply(reply: any): Promise<string> {
     case "requeue": {
       // Réponse devenue obsolète : nouvelle génération avec tous les messages, après l'anti-rebond.
       await db.from("replies").update({ status: "scheduled", due_at: new Date(Date.now() + debounce * 1000).toISOString(), claimed_at: null, error: "Nouveaux messages reçus pendant la génération : réponse recalculée" })
-        .eq("id", reply.id).eq("status", "generating");
+        .eq("id", reply.id).in("status", ["generating", "sending"]);
       return "requeue";
     }
     case "unconfirmed":
-      await finish("failed", "Envoi Telegram non confirmé : vérifier la conversation (aucun nouvel essai pour éviter un doublon)");
-      return "failed";
+      await finish("unconfirmed", `Envoi Telegram non confirmé : vérifier la conversation (aucun nouvel essai pour éviter un doublon). ${String(result.reason ?? "").slice(0, 160)}`.trim());
+      await notifyUnconfirmed(a, chat);
+      return "unconfirmed";
     case "failed":
       await finish("failed", `Envoi Telegram échoué : ${String(result.reason ?? "").slice(0, 200)}`);
       return "failed";
     case "draft": {
       if (await isSuspended(chat.id)) { await finish("cancelled", `${SUSPENDED_MARKER} : brouillon abandonné`); return "suspended"; }
       const text = result.text!;
-      await db.from("replies").update({ status: "draft", draft_text: text, error: null }).eq("id", reply.id);
+      // Conditionnelle : une réponse annulée pendant la génération (message du propriétaire) ne redevient pas brouillon.
+      const { data: drafted } = await db.from("replies").update({ status: "draft", draft_text: text, error: null }).eq("id", reply.id).eq("status", "generating").select("id");
+      if (!drafted?.length) return "cancelled";
       await db.from("events").insert({ user_id: a.user_id, chat_id: chat.id, kind: "draft" });
       if (a.connection?.user_chat_id) {
         try {
@@ -611,7 +669,7 @@ export async function processReply(reply: any): Promise<string> {
 
   // Envoyé (texte ou média prouvé par un message_id Telegram).
   const now = new Date().toISOString();
-  await db.from("replies").update({ status: "sent", sent_text: result.text ?? "[média]", sent_at: now, error: null }).eq("id", reply.id);
+  await db.from("replies").update({ status: "sent", sent_text: result.text ?? "[média]", sent_at: now, error: null }).eq("id", reply.id).in("status", ["generating", "sending"]);
   if (result.plan.wantsOffer && result.plan.actions.some((x) => x.type === "PRESENT_OFFER") && result.text && /\/functions\/v1\/go\?c=|dropp\.fans/.test(result.text)) {
     await track(a.user_id, chat.id, "offer_presented", { intent: result.plan.analysis.intent.intent, confidence: result.plan.analysis.intent.confidence });
     await db.from("preview_automation_state").upsert({ chat_id: chat.id, user_id: a.user_id, stage: "offer_sent", last_reason: "Offre V4 sur demande explicite", updated_at: now }, { onConflict: "chat_id" });
@@ -741,17 +799,7 @@ async function setContactStatus(a: Account, chat: any, ev: Parameters<typeof nex
 async function tgStrict(method: string, body: Record<string, unknown>) {
   const t = await cfg("telegram_bot_token");
   if (!t) throw new TelegramSendError("Token Telegram non configuré", true);
-  let r: Response;
-  try {
-    r = await fetch(`https://api.telegram.org/bot${t}/${method}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(30_000) });
-  } catch (e) {
-    // Pas de réponse : Telegram a peut-être reçu la demande. Résultat incertain.
-    throw new TelegramSendError(`Telegram ${method} : pas de réponse (${(e as Error).message})`, false);
-  }
-  const j = await r.json().catch(() => null);
-  if (!j) throw new TelegramSendError(`Telegram ${method} : réponse illisible (${r.status})`, r.status >= 400 && r.status < 500);
-  if (!j.ok) throw new TelegramSendError(`Telegram ${method} : ${j.description ?? r.status}`, true);
-  return j.result;
+  return await telegramCall(t, method, body);
 }
 
 const PAYMENT_PRESSURE_OUT = autoPaymentPressure;
@@ -766,14 +814,21 @@ async function isSuspended(chatId: number): Promise<boolean> {
   if (error) throw new Error("Contrôle de suspension impossible : " + error.message); // dans le doute, aucun envoi
   return !!data?.ai_suspended || !!data?.ai_stopped;
 }
-function suspendedError(): Error {
-  const e = new TelegramSendError(`${SUSPENDED_MARKER} : envoi bloqué`, true) as TelegramSendError & { suspended: boolean };
-  e.suspended = true;
-  return e;
-}
-
-function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
-  const guard = async () => { if (await isSuspended(chat.id)) throw suspendedError(); };
+function buildDeps(a: Account, chat: any, mode: string, reply: { id: number; created_at: string }): Deps {
+  const replyId = reply.id;
+  // Contrôles juste avant chaque envoi : IA suspendue, propriétaire intervenu pendant la génération, puis passage
+  // atomique « generating → sending ». Si la réponse a été annulée entre-temps (message manuel, suspension), rien ne part.
+  const guard = async () => {
+    if (await isSuspended(chat.id)) throw abortError(`${SUSPENDED_MARKER} : envoi bloqué`);
+    const { data: owner, error: oe } = await db.from("messages").select("id").eq("chat_id", chat.id).eq("role", "owner")
+      .gt("created_at", reply.created_at).limit(1).maybeSingle();
+    if (oe) throw new TelegramSendError("Contrôle d'intervention impossible : " + oe.message, true); // dans le doute, aucun envoi
+    if (owner) throw Object.assign(abortError("Le propriétaire a répondu pendant la génération : réponse IA annulée"), { takenOver: true });
+    const { data: moved, error: se } = await db.from("replies").update({ status: "sending", claimed_at: new Date().toISOString() })
+      .eq("id", replyId).in("status", ["generating", "sending"]).select("id");
+    if (se) throw new TelegramSendError("Passage en envoi impossible : " + se.message, true);
+    if (!moved?.length) throw Object.assign(abortError("Réponse annulée pendant la génération : aucun envoi"), { takenOver: true });
+  };
   const base = { user_id: a.user_id, chat_id: chat.id, reply_id: replyId };
   let noticeDone = !!chat.notice_sent;
   const withNotice = (text: string) => {
@@ -782,7 +837,9 @@ function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
   };
   const recordOut = async (tgId: number, text: string, preview: string) => {
     const now = new Date().toISOString();
-    await db.from("messages").insert({ user_id: a.user_id, chat_id: chat.id, tg_message_id: tgId, role: "ai", text });
+    // Déjà enregistré (reprise après interruption) : pas de doublon dans l'historique.
+    const { data: known } = tgId ? await db.from("messages").select("id").eq("chat_id", chat.id).eq("tg_message_id", tgId).limit(1).maybeSingle() : { data: null };
+    if (!known) await db.from("messages").insert({ user_id: a.user_id, chat_id: chat.id, tg_message_id: tgId, role: "ai", text });
     await db.from("chats").update({ last_message_at: now, last_message_preview: preview.slice(0, 120), unread: 0, notice_sent: true }).eq("id", chat.id);
     await db.from("events").insert({ user_id: a.user_id, chat_id: chat.id, kind: "ai_sent" });
   };
@@ -839,10 +896,16 @@ function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
       const o = await planOffer(a, chat, mode, intent).catch((e) => { console.error("planOffer", (e as Error).message); return null; });
       return o ? { text: o.text, linkIds: o.linkIds } : null;
     },
-    async sendText(text) {
+    async sendText(text, operationId) {
       if (!a.connection) throw new TelegramSendError("Pas de connexion Business", true);
       await guard();
       const out = withNotice(text);
+      // Intention d'envoi : texte exact enregistré AVANT l'appel (preuve de ce qui devait partir, vérification manuelle).
+      if (operationId) {
+        const { error: ie } = await db.from("conversation_actions").update({ detail: { text: out.slice(0, 4000) }, updated_at: new Date().toISOString() })
+          .eq("operation_id", operationId).eq("status", "reserved");
+        if (ie) throw new TelegramSendError("Intention d'envoi non enregistrée : " + ie.message, true); // rien n'est parti
+      }
       const res = await tgStrict("sendMessage", { business_connection_id: a.connection.id, chat_id: chat.tg_chat_id, text: out.slice(0, 4000) });
       await recordOut(res.message_id, out, out);
       const { data: links } = await db.from("links").select("url").eq("user_id", a.user_id);

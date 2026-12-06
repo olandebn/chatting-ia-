@@ -133,6 +133,14 @@ const EMOJI = /\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic
 export function normalizeForCompare(s: string): string {
   return s.toLowerCase().replace(EMOJI, "").replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
 }
+/** Au-delà de ce nombre de mots, une réponse n'est plus une simple formule (« oui », « merci », « bonne nuit toi »). */
+export const SHORT_REPLY_WORDS = 3;
+function wordCount(s: string): number {
+  return normalizeForCompare(s).split(" ").filter(Boolean).length;
+}
+export function isShortReply(s: string): boolean {
+  return wordCount(s) <= SHORT_REPLY_WORDS;
+}
 function bigrams(s: string): Set<string> {
   const w = normalizeForCompare(s).split(" ").filter(Boolean);
   const out = new Set<string>();
@@ -166,7 +174,13 @@ export function qualityFix(input: string, recentAi: string[], opts: { maxEmojis?
   parts = cleaned.filter(Boolean);
 
   // Phrase déjà dite mot pour mot récemment → retirée.
-  const recentSents = new Set(recentAi.flatMap(sentences).map(normalizeForCompare).filter((s) => s.length > 12));
+  // Les formules courtes (« oui », « merci beaucoup », « bonne nuit ») ne sont jamais retirées : les redire est naturel.
+  // Une phrase de 4 à 6 mots n'est retirée que si elle figure dans les 3 dernières réponses ; au-delà, fenêtre large.
+  const sentenceKeys = (msgs: string[]) => msgs.flatMap(sentences).map(normalizeForCompare).filter((s) => s.length > 12 && !isShortReply(s));
+  const recentSents = new Set([
+    ...sentenceKeys(recentAi).filter((s) => wordCount(s) > 6),
+    ...sentenceKeys(recentAi.slice(0, 3)),
+  ]);
   const b2 = parts.length;
   parts = parts.filter((s) => !recentSents.has(normalizeForCompare(s)));
   if (parts.length < b2) issues.push("repeated_sentence");
@@ -194,7 +208,11 @@ export function qualityFix(input: string, recentAi: string[], opts: { maxEmojis?
 
   if (!text || text.length < 2) return { text: null, issues: [...issues, "empty_after_fix"] };
   // Réponse quasi identique à une réponse récente → ne pas envoyer.
-  if (recentAi.some((r) => similarity(r, text) >= 0.8)) return { text: null, issues: [...issues, "near_duplicate"] };
+  // Réponse courte : comparée seulement aux 3 dernières réponses, et une formule de 3 mots ou moins n'est jamais bloquée.
+  // Fenêtre large (tout l'historique chargé) pour les réponses plus longues.
+  const words = wordCount(text);
+  const window = words <= SHORT_REPLY_WORDS ? [] : words <= 6 ? recentAi.slice(0, 3) : recentAi;
+  if (window.some((r) => similarity(r, text) >= 0.8)) return { text: null, issues: [...issues, "near_duplicate"] };
   return { text, issues };
 }
 
