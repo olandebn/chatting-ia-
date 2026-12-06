@@ -1,5 +1,5 @@
 // Relais IA — traite les réponses arrivées à échéance (appelé chaque minute par pg_cron)
-import { cfg, db, processReply } from "./core.ts";
+import { cfg, db, processReply, reconcileStaleSends } from "./core.ts";
 
 Deno.serve(async (req) => {
   const secret = await cfg("cron_secret");
@@ -7,15 +7,22 @@ Deno.serve(async (req) => {
 
   const started = Date.now();
   const results: Record<string, number> = {};
+  // Envois interrompus par un arrêt du worker : clos sans jamais renvoyer.
+  const reconciled = await reconcileStaleSends().catch((e) => { console.error("reconcileStaleSends", e); return 0; });
+  if (reconciled) results.reconciled = reconciled;
   // Processus séquentiel pour respecter la limite de 2 requêtes simultanées NoTrack.
   // Fenêtre courte : permet de laisser finir une requête de 40 s avant le prochain cron d'une minute.
-  while (Date.now() - started < 12_000) {
+  // Plafond par exécution : borne le temps total même si chaque réponse est rapide (le cron suivant prend le relais).
+  const MAX_REPLIES_PER_RUN = 8;
+  let handled = 0;
+  while (Date.now() - started < 12_000 && handled < MAX_REPLIES_PER_RUN) {
     const { data, error } = await db.rpc("claim_due_replies", { p_limit: 1 });
     if (error) { console.error(error); break; }
     if (!data?.length) break;
     for (const r of data) {
       const outcome = await processReply(r).catch((e) => { console.error(e); return "error"; });
       results[outcome] = (results[outcome] ?? 0) + 1;
+      handled++;
     }
   }
   return new Response(JSON.stringify(results), { headers: { "Content-Type": "application/json" } });

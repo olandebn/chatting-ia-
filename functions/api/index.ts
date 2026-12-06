@@ -1,5 +1,6 @@
 // Relais IA — actions du tableau de bord qui passent par Telegram ou le service role
-import { authUser, CORS, db, json, loadAccount, sendBusiness, tg, cfg, setCfg, SUPABASE_URL } from "./core.ts";
+import { authUser, CORS, db, draftStore, json, loadAccount, sendBusiness, tg, cfg, setCfg, SUPABASE_URL } from "./core.ts";
+import { sendValidatedDraft } from "../worker/send_state.ts";
 import { reconcileStars, sendTestOffer } from "../worker/stars_db.ts";
 import { saveStarsSettings, STARS_SETTINGS_COLUMNS } from "./stars_settings.ts";
 
@@ -53,8 +54,50 @@ Deno.serve(async (req) => {
         }
         if (a.quota_used >= a.plan.msg_quota) return json({ error: "Quota de messages atteint" }, 402);
         if (!a.connection?.can_reply) return json({ error: "Telegram Business non connecté ou sans droit de réponse" }, 400);
-        await sendBusiness(a, chat, text, r.id);
-        return json({ ok: true });
+        // Double clic ou deux onglets : un seul envoi (réservation atomique du brouillon).
+        const res = await sendValidatedDraft(draftStore(a, chat), r.id, text, () => sendBusiness(a, chat, text, r.id));
+        if (res.ok) return json({ ok: true });
+        if (res.status === "busy") return json({ error: res.error }, 409);
+        if (res.status === "unconfirmed") return json({ error: res.error, unconfirmed: true }, 504);
+        return json({ error: "Échec de l'envoi : " + res.error.slice(0, 200) }, 502);
+      }
+      // ----- Vérification manuelle d'un envoi incertain (Telegram ne permet pas de relire la conversation) -----
+      case "resolve_unconfirmed": {
+        const { data: r } = await db.from("replies").select("id,chat_id,status").eq("id", body.reply_id).eq("user_id", uid).maybeSingle();
+        if (!r || r.status !== "unconfirmed") return json({ error: "Aucun envoi incertain pour cette réponse" }, 404);
+        const { data: acts } = await db.from("conversation_actions").select("operation_id,detail").eq("reply_id", r.id).in("status", ["reserved", "unconfirmed"]).order("created_at", { ascending: false }).limit(1);
+        const act = acts?.[0];
+        const text = typeof act?.detail?.text === "string" ? act.detail.text : null;
+        const now = new Date().toISOString();
+        if (body.delivered === true) {
+          // Le propriétaire a vu le message dans Telegram : envoi confirmé (sans message_id, inconnu).
+          const { data: done } = await db.from("replies").update({ status: "sent", sent_text: text, sent_at: now, error: "Confirmé manuellement par le propriétaire" })
+            .eq("id", r.id).eq("status", "unconfirmed").select("id");
+          if (!done?.length) return json({ error: "Déjà traité" }, 409);
+          if (act) await db.from("conversation_actions").update({ status: "executed", error: "Confirmé manuellement", updated_at: now }).eq("operation_id", act.operation_id);
+          if (text) await db.from("messages").insert({ user_id: uid, chat_id: r.chat_id, tg_message_id: null, role: "ai", text });
+          return json({ ok: true, status: "sent" });
+        }
+        if (body.delivered === false) {
+          // Non reçu : échec confirmé par le propriétaire. Rien n'est renvoyé automatiquement.
+          const { data: done } = await db.from("replies").update({ status: "failed", error: "Non reçu selon le propriétaire : rien n'a été renvoyé" })
+            .eq("id", r.id).eq("status", "unconfirmed").select("id");
+          if (!done?.length) return json({ error: "Déjà traité" }, 409);
+          if (act) await db.from("conversation_actions").update({ status: "failed", error: "Non reçu selon le propriétaire", updated_at: now }).eq("operation_id", act.operation_id);
+          return json({ ok: true, status: "failed" });
+        }
+        return json({ error: "Indique si le message est arrivé (delivered: true ou false)" }, 400);
+      }
+      // ----- Nouvelle tentative d'une réponse en échec (bouton « Réessayer ») -----
+      case "retry_failed": {
+        const { data: r } = await db.from("replies").select("id,chat_id,status").eq("id", body.reply_id).eq("user_id", uid).maybeSingle();
+        if (!r || r.status !== "failed") return json({ error: "Aucune réponse en échec à reprogrammer" }, 404);
+        // schedule_reply refuse les contacts suspendus (Pas payé, /stopai) et respecte l'unicité de la réponse ouverte.
+        const { data: id, error } = await db.rpc("schedule_reply", { p_user: uid, p_chat: r.chat_id, p_due: new Date().toISOString() });
+        if (error) return json({ error: error.message }, 500);
+        if (!id) return json({ error: "IA suspendue ou réponse déjà en cours pour ce contact" }, 409);
+        await db.from("replies").update({ error: "Reprogrammée par le propriétaire" }).eq("id", r.id).eq("status", "failed");
+        return json({ ok: true, reply_id: id });
       }
       case "discard_draft": {
         await db.from("replies").update({ status: "cancelled" }).eq("id", body.reply_id).eq("user_id", uid).eq("status", "draft");
@@ -130,7 +173,8 @@ Deno.serve(async (req) => {
         await db.from("messages").insert({ user_id: uid, chat_id: chat.id, tg_message_id: sent.message_id, role: "owner", text });
         // Comme une réponse depuis Telegram : l'IA marque une pause ; une suspension « Pas payé » reste en place.
         await db.from("chats").update({ last_message_at: now.toISOString(), last_message_preview: text.slice(0, 120), unread: 0, paused_until: new Date(now.getTime() + resume * 60_000).toISOString() }).eq("id", chat.id);
-        await db.from("replies").update({ status: "cancelled", error: "Vous avez répondu vous-même" }).eq("chat_id", chat.id).in("status", ["scheduled", "draft"]);
+        // « generating » aussi : le worker vérifie l'annulation juste avant l'envoi (aucune réponse IA concurrente).
+        await db.from("replies").update({ status: "cancelled", error: "Vous avez répondu vous-même" }).eq("chat_id", chat.id).in("status", ["scheduled", "generating", "draft"]);
         await db.from("events").insert({ user_id: uid, chat_id: chat.id, kind: "owner" });
         return json({ ok: true, message_id: sent.message_id, ai_suspended: !!chat.ai_suspended });
       }

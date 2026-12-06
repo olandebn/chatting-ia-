@@ -1,5 +1,6 @@
 // Relais IA — code partagé entre les fonctions
 import { createClient, SupabaseClient } from "npm:@supabase/supabase-js@2";
+import { type DraftSendStore, telegramCall, TelegramSendError } from "../worker/send_state.ts";
 
 export const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -44,6 +45,7 @@ export async function tg(method: string, body: Record<string, unknown>, token?: 
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000), // jamais d'attente illimitée de Telegram
   });
   const j = await r.json();
   if (!j.ok) throw new Error(`Telegram ${method}: ${j.description ?? r.status}`);
@@ -118,8 +120,11 @@ export function randomDelaySeconds(settings: any) {
 
 // ---------- Envoi via Telegram Business ----------
 export async function sendBusiness(a: Account, chat: any, text: string, replyId?: number) {
-  if (!a.connection) throw new Error("Pas de connexion Business");
-  const res = await tg("sendMessage", {
+  if (!a.connection) throw new TelegramSendError("Pas de connexion Business", true);
+  const token = await cfg("telegram_bot_token");
+  if (!token) throw new TelegramSendError("Token Telegram non configuré", true);
+  // Délai borné et résultat classé : refus explicite (rien n'est parti) ou pas de réponse (résultat incertain).
+  const res = await telegramCall(token, "sendMessage", {
     business_connection_id: a.connection.id,
     chat_id: chat.tg_chat_id,
     text: text.slice(0, 4000),
@@ -131,8 +136,34 @@ export async function sendBusiness(a: Account, chat: any, text: string, replyId?
   const { data: links } = await db.from("links").select("url").eq("user_id", a.user_id);
   if ((links ?? []).some((l: any) => text.includes(l.url))) evs.push({ user_id: a.user_id, chat_id: chat.id, kind: "link_sent" });
   await db.from("events").insert(evs);
-  if (replyId) await db.from("replies").update({ status: "sent", sent_text: text, sent_at: now, error: null }).eq("id", replyId);
+  // Conditionnelle : une réponse annulée ou déjà close n'est jamais réécrite.
+  if (replyId) await db.from("replies").update({ status: "sent", sent_text: text, sent_at: now, error: null }).eq("id", replyId).in("status", ["sending", "generating", "unconfirmed"]);
   return res;
+}
+
+/** Stockage réel des envois de brouillons validés (voir sendValidatedDraft). */
+export function draftStore(a: Account, chat: any): DraftSendStore {
+  return {
+    async claimDraft(replyId) {
+      const { data, error } = await db.from("replies").update({ status: "sending", claimed_at: new Date().toISOString(), error: null })
+        .eq("id", replyId).eq("user_id", a.user_id).eq("status", "draft").select("id");
+      if (error) throw new Error(error.message);
+      return !!data?.length;
+    },
+    async recordIntent(operationId, text) {
+      const { error } = await db.from("conversation_actions").insert({ user_id: a.user_id, chat_id: chat.id, reply_id: Number(operationId.split(":")[0]),
+        operation_id: operationId, action: "SEND_TEXT", status: "reserved", context: "manual", intent: "validated_draft", detail: { text: text.slice(0, 4000) } });
+      if (error) throw new Error(error.message);
+    },
+    async settleIntent(operationId, status, telegramMessageId, err) {
+      const { error } = await db.from("conversation_actions").update({ status, telegram_message_id: telegramMessageId, error: err?.slice(0, 500) ?? null, updated_at: new Date().toISOString() })
+        .eq("operation_id", operationId).in("status", ["reserved", "unconfirmed"]);
+      if (error) console.error("settleIntent", error.message);
+    },
+    async setReply(replyId, status, err) {
+      await db.from("replies").update({ status, error: err.slice(0, 300) }).eq("id", replyId).eq("status", "sending");
+    },
+  };
 }
 
 // ---------- Génération IA (Claude ou OpenAI) ----------

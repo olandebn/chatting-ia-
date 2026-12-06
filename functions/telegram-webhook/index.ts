@@ -1,5 +1,6 @@
 // Relais IA — webhook Telegram (Business + messages privés au bot)
-import { cfg, db, effectiveMode, loadAccount, sendBusiness, tg } from "./core.ts";
+import { cfg, db, draftStore, effectiveMode, loadAccount, sendBusiness, tg } from "./core.ts";
+import { matchEcho, sendValidatedDraft } from "../worker/send_state.ts";
 import { detectResumeRequest } from "../worker/nopay.ts";
 import { handleStarsUpdate, logPaymentDiagnostics } from "../worker/stars_db.ts";
 
@@ -110,14 +111,51 @@ async function handleCallback(q: any) {
     return answer("IA suspendue : brouillon annulé");
   }
   if (a.quota_used >= a.plan.msg_quota) return answer("Quota de messages atteint");
-  try {
-    await sendBusiness(a, chat, r.draft_text, r.id);
+  // Double clic ou deux appareils : un seul envoi (réservation atomique du brouillon).
+  const res = await sendValidatedDraft(draftStore(a, chat), r.id, r.draft_text, () => sendBusiness(a, chat, r.draft_text, r.id));
+  if (res.ok) {
     await editMsg(`✅ Envoyé à ${chat.title ?? "ton contact"} :\n\n${r.draft_text}`);
     return answer("Envoyé");
-  } catch (e) {
-    await db.from("replies").update({ error: String((e as Error).message) }).eq("id", r.id);
-    return answer("Échec de l'envoi : " + String((e as Error).message).slice(0, 150));
   }
+  if (res.status === "busy") return answer("Ce brouillon est déjà en cours d'envoi");
+  if (res.status === "unconfirmed") {
+    await editMsg(`⚠️ Envoi non confirmé à ${chat.title ?? "ton contact"} : Telegram n'a pas répondu à temps. Vérifie la conversation avant de renvoyer quoi que ce soit.\n\n${r.draft_text}`);
+    return answer("Envoi non confirmé : vérifie la conversation");
+  }
+  return answer("Échec de l'envoi : " + res.error.slice(0, 150));
+}
+
+// ---------- Écho d'un message envoyé par le bot : réconciliation des envois incertains ----------
+// Telegram renvoie au webhook les messages envoyés par le bot au nom du compte Business (sender_business_bot).
+// Si l'un correspond exactement à une intention d'envoi restée sans preuve, l'envoi est confirmé avec son message_id.
+async function reconcileEcho(m: any) {
+  const { data: bc } = await db.from("business_connections").select("telegram_user_id").eq("id", m.business_connection_id).maybeSingle();
+  if (!bc) return;
+  const uid = await userByTelegramId(bc.telegram_user_id);
+  if (!uid) return;
+  const { data: chat } = await db.from("chats").select("id").eq("user_id", uid).eq("tg_chat_id", m.chat?.id).maybeSingle();
+  if (!chat) return;
+  const since = new Date(Date.now() - 3600_000).toISOString();
+  const { data: acts } = await db.from("conversation_actions").select("operation_id,reply_id,detail,created_at,status")
+    .eq("chat_id", chat.id).in("status", ["reserved", "unconfirmed"]).eq("action", "SEND_TEXT").gte("created_at", since).limit(20);
+  const pending = (acts ?? []).filter((x: any) => typeof x.detail?.text === "string")
+    .map((x: any) => ({ operationId: x.operation_id, replyId: x.reply_id, text: x.detail.text, at: x.created_at }));
+  const hit = matchEcho(pending, msgText(m), new Date((m.date ?? Date.now() / 1000) * 1000));
+  if (!hit) return;
+  const { data: moved } = await db.from("conversation_actions").update({ status: "executed", telegram_message_id: m.message_id, error: null, updated_at: new Date().toISOString() })
+    .eq("operation_id", hit.operationId).in("status", ["reserved", "unconfirmed"]).select("id");
+  if (!moved?.length) return;
+  // Réponse déjà déclarée incertaine : on la confirme et on complète l'historique. Encore « sending » : le worker
+  // qui attend Telegram retrouvera la preuve lui-même (pas de doublon dans l'historique).
+  if (hit.replyId) {
+    const { data: done } = await db.from("replies").update({ status: "sent", sent_text: hit.text, sent_at: new Date().toISOString(), error: null })
+      .eq("id", hit.replyId).eq("status", "unconfirmed").select("id");
+    if (done?.length) {
+      const { data: known } = await db.from("messages").select("id").eq("chat_id", chat.id).eq("tg_message_id", m.message_id).limit(1).maybeSingle();
+      if (!known) await db.from("messages").insert({ user_id: uid, chat_id: chat.id, tg_message_id: m.message_id, role: "ai", text: hit.text });
+    }
+  }
+  await db.from("events").insert({ user_id: uid, chat_id: chat.id, kind: "send_reconciled" });
 }
 
 // ---------- Connexion Business ----------
@@ -145,7 +183,7 @@ async function handleConnection(bc: any) {
 
 // ---------- Messages Business ----------
 async function handleBusinessMessage(m: any) {
-  if (m.sender_business_bot) return; // envoyé par un bot (nous-mêmes)
+  if (m.sender_business_bot) return await reconcileEcho(m).catch((e) => console.error("reconcileEcho", (e as Error).message)); // envoyé par le bot (nous-mêmes)
   const { data: bc } = await db.from("business_connections").select("*").eq("id", m.business_connection_id).maybeSingle();
   if (!bc) return;
   const uid = await userByTelegramId(bc.telegram_user_id);
@@ -182,8 +220,9 @@ async function handleBusinessMessage(m: any) {
       last_message_preview: text.slice(0, 120),
       unread: 0,
     }).eq("id", chat.id);
+    // « generating » aussi : le worker vérifie l'annulation juste avant l'envoi (aucune réponse IA concurrente).
     await db.from("replies").update({ status: "cancelled", error: "Vous avez répondu vous-même" })
-      .eq("chat_id", chat.id).in("status", ["scheduled", "draft"]);
+      .eq("chat_id", chat.id).in("status", ["scheduled", "generating", "draft"]);
     await db.from("events").insert({ user_id: uid, chat_id: chat.id, kind: "owner" });
     if (m.text && (before ?? []).length && !m.text.startsWith("/")) {
       await db.from("examples").insert({
