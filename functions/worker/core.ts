@@ -7,7 +7,7 @@ import { generateWithFallback, ProviderUnavailable } from "./providers.ts";
 import type { Delivery, MediaItem } from "./actions.ts";
 import type { Msg } from "./understand.ts";
 import { memoryPromptLines, memoryRow, parseMemory, sameMemory, updateMemory } from "./memory.ts";
-import { budgetAllows, circuitAfter, circuitAllows, costUsd, MAX_QUEUE_HOURS, parsePrice, type ProviderState, usageRow } from "./budget.ts";
+import { budgetAllows, circuitAfter, circuitAllows, dayStartUtc, MAX_QUEUE_HOURS, parsePrice, type ProviderState, quotaByRank, quotaWithoutReservation, usageRow } from "./budget.ts";
 import { nextStatus, type ContactStatus } from "./commercial.ts";
 import { isAuthorizedTestChat, presentStarsOffer, type StarOffer, starsActiveFor } from "./stars.ts";
 import { annotateForModel } from "./truth.ts";
@@ -147,7 +147,7 @@ export async function sendBusiness(a: Account, chat: any, text: string, replyId?
 }
 
 // ---------- Génération IA (Claude ou OpenAI) ----------
-export async function generateReply(a: Account, chat: any, noSalesLinks = false, opts: { provider?: string; guidance?: string[] } = {}): Promise<string | null> {
+export async function generateReply(a: Account, chat: any, noSalesLinks = false, opts: { provider?: string; guidance?: string[]; usageId?: number | null } = {}): Promise<string | null> {
   const provider = opts.provider || (await cfg("ai_provider")) || "anthropic";
   if (!["anthropic", "openai", "notrack"].includes(provider))
     throw new Error("Fournisseur IA invalide dans la configuration");
@@ -267,7 +267,7 @@ export async function generateReply(a: Account, chat: any, noSalesLinks = false,
       const detail = String(data?.error?.message || data?.message || "Requête refusée").slice(0, 180);
       throw new Error(`NoTrack ${response.status} : ${detail}`);
     }
-    await logUsage(a, chat, "notrack", "notrack-uncensored", data?.usage?.prompt_tokens, data?.usage?.completion_tokens);
+    await logUsage(a, chat, "notrack", "notrack-uncensored", data?.usage?.prompt_tokens, data?.usage?.completion_tokens, opts.usageId);
     const replyText = data?.choices?.[0]?.message?.content;
     const text = (typeof replyText === "string" ? replyText : "").trim();
     if (!text || text.includes("[SKIP]")) return null;
@@ -308,7 +308,7 @@ export async function generateReply(a: Account, chat: any, noSalesLinks = false,
     const j = await r.json().catch(() => ({}));
     if (!r.ok)
       throw new Error(`OpenAI ${r.status} : ${String(j?.error?.message || "Échec de génération").slice(0, 200)}`);
-    await logUsage(a, chat, "openai", model, j?.usage?.input_tokens, j?.usage?.output_tokens);
+    await logUsage(a, chat, "openai", model, j?.usage?.input_tokens, j?.usage?.output_tokens, opts.usageId);
     // Avec l'API REST, output_text n'est pas garanti : lire toutes les sorties textuelles.
     const output = Array.isArray(j.output) ? j.output : [];
     const text = output
@@ -331,7 +331,7 @@ export async function generateReply(a: Account, chat: any, noSalesLinks = false,
   });
   const j = await r.json();
   if (!r.ok) throw new Error(`Claude: ${j?.error?.message ?? r.status}`);
-  await logUsage(a, chat, "anthropic", model, j?.usage?.input_tokens, j?.usage?.output_tokens);
+  await logUsage(a, chat, "anthropic", model, j?.usage?.input_tokens, j?.usage?.output_tokens, opts.usageId);
   const text = (j.content ?? []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("").trim();
   if (!text || text.includes("[SKIP]")) return null;
   return text;
@@ -355,13 +355,77 @@ async function track(user_id: string, chat_id: number | null, kind: string, extr
   if (error) console.error("funnel_events", kind, error.message); // l'instrumentation ne bloque jamais l'envoi
 }
 
-async function logUsage(a: Account, chat: any, provider: string, model: string, tin: unknown, tout: unknown) {
+async function logUsage(a: Account, chat: any, provider: string, model: string, tin: unknown, tout: unknown, usageId?: number | null) {
   const tokens_in = tin !== null && tin !== undefined && Number.isFinite(Number(tin)) ? Number(tin) : null;
   const tokens_out = tout !== null && tout !== undefined && Number.isFinite(Number(tout)) ? Number(tout) : null;
   // Coût calculé uniquement avec un tarif configuré (« entrée/sortie » USD par million de tokens) : aucun tarif inventé.
   const price = parsePrice(a.settings?.ai_price_per_mtok ?? (await cfg(`ai_price_${provider}`)));
-  const { error } = await db.from("ai_usage").insert(usageRow({ user_id: a.user_id, chat_id: chat.id, provider, model }, tokens_in, tokens_out, price));
+  const row = usageRow({ user_id: a.user_id, chat_id: chat.id, provider, model }, tokens_in, tokens_out, price);
+  if (usageId) {
+    // La réservation faite avant l'appel devient la ligne de l'appel (un appel = une ligne, jamais deux).
+    const { error } = await db.from("ai_usage").update(row).eq("id", usageId);
+    if (!error) return;
+    console.error("ai_usage update", error.message);
+  }
+  const { error } = await db.from("ai_usage").insert(row);
   if (error) console.error("ai_usage", error.message);
+}
+
+type Reservation = { ok: boolean; reason: string | null; retry: boolean; until: string | null; usageId: number | null };
+
+/** Somme du coût estimé du jour, paginée (l'API renvoie au plus 1 000 lignes par requête). null si la lecture échoue. */
+async function usdToday(userId: string, dayStart: string): Promise<number | null> {
+  let total = 0;
+  for (let from = 0; from < 50_000; from += 1000) {
+    const { data, error } = await db.from("ai_usage").select("estimated_usd").eq("user_id", userId).eq("outcome", "ok")
+      .gte("created_at", dayStart).order("id").range(from, from + 999);
+    if (error) return null;
+    for (const r of data ?? []) total += Number((r as any).estimated_usd ?? 0);
+    if ((data ?? []).length < 1000) return total;
+  }
+  return total;
+}
+
+/** Réserve un appel IA avant de le faire : budget en dollars (si tarif et budget configurés), puis plafond d'appels par rang.
+ *  Corrige deux défauts du V5 : comptage tronqué à 1 000 lignes (un plafond de 1 500 ne se déclenchait jamais)
+ *  et appels simultanés qui passaient tous le contrôle. */
+async function reserveAiCall(a: Account, chat: any, replyId: number, provider: string): Promise<Reservation> {
+  const maxCalls = a.settings?.ai_daily_max_calls ?? null, maxUsdRaw = a.settings?.ai_daily_budget_usd ?? null;
+  const max = maxCalls === null ? null : Number(maxCalls), maxUsd = maxUsdRaw === null ? null : Number(maxUsdRaw);
+  const dayStart = dayStartUtc(Date.now());
+  const tomorrow = new Date(new Date(dayStart).getTime() + 864e5).toISOString();
+  const soon = new Date(Date.now() + 5 * 60_000).toISOString();
+  if (maxUsd !== null && maxUsd >= 0 && parsePrice(a.settings?.ai_price_per_mtok ?? (await cfg(`ai_price_${provider}`)))) {
+    const usd = await usdToday(a.user_id, dayStart);
+    if (usd === null) return { ok: false, reason: "Comptage du coût IA indisponible : réponse différée de quelques minutes", retry: true, until: soon, usageId: null };
+    const b = budgetAllows({ calls: 0, usd }, { maxCalls: null, maxUsd });
+    if (!b.ok) return { ok: false, reason: b.reason, retry: false, until: tomorrow, usageId: null };
+  }
+  const counted = (upTo?: number) => {
+    let q = db.from("ai_usage").select("id", { count: "exact", head: true }).eq("user_id", a.user_id).in("outcome", ["ok", "reserved"]).gte("created_at", dayStart);
+    if (upTo) q = q.lte("id", upTo);
+    return q;
+  };
+  const { data: res, error } = await db.from("ai_usage").insert({ user_id: a.user_id, chat_id: chat.id, reply_id: replyId, provider, model: "", outcome: "reserved" }).select("id").single();
+  if (error || !res) {
+    console.error("ai_usage reserve", error?.message);
+    const { count, error: cErr } = await counted();
+    const d = quotaWithoutReservation(cErr ? null : (count ?? 0), max);
+    return { ok: d.ok, reason: d.reason, retry: d.retry, until: d.ok ? null : soon, usageId: null };
+  }
+  const id = Number((res as any).id);
+  if (max === null || max < 0) return { ok: true, reason: null, retry: false, until: null, usageId: id };
+  const { count, error: cErr } = await counted(id);
+  if (cErr || count === null) {
+    await db.from("ai_usage").update({ outcome: "released", error_category: "count_failed" }).eq("id", id);
+    return { ok: false, reason: "Comptage des appels IA indisponible : réponse différée de quelques minutes", retry: true, until: soon, usageId: null };
+  }
+  const d = quotaByRank(count, max);
+  if (!d.ok) {
+    await db.from("ai_usage").update({ outcome: "refused", error_category: "daily_cap" }).eq("id", id);
+    return { ok: false, reason: d.reason, retry: false, until: tomorrow, usageId: null };
+  }
+  return { ok: true, reason: null, retry: false, until: null, usageId: id };
 }
 
 // Messages du contact arrivés depuis la dernière réponse (IA ou propriétaire) : traités en un seul lot.
@@ -421,7 +485,15 @@ async function planOffer(a: Account, chat: any, mode: string, intent: IntentResu
     }
     items.push({ title: l.title, price_label: l.price_label, href });
   }
-  return { text: offerMessage(items, intent.intent, s.offer_transparency_line ?? null), linkIds: decision.links.map((l) => l.id), intent };
+  // Mention de transparence : une seule fois par contact (V6). Elle reste visible dans l'historique et dans les conditions
+  // d'achat ; la répéter à chaque lien la rendait mécanique. Une question directe reçoit toujours une réponse honnête.
+  const line = String(s.offer_transparency_line ?? "").trim();
+  let transparency: string | null = line || null;
+  if (line) {
+    const { data: seen, error } = await db.from("messages").select("id").eq("chat_id", chat.id).eq("role", "ai").ilike("text", `%${line.slice(0, 60).replace(/[%_]/g, "")}%`).limit(1).maybeSingle();
+    if (!error && seen) transparency = null; // en cas d'erreur de lecture, on garde la mention (prudence)
+  }
+  return { text: offerMessage(items, intent.intent, transparency), linkIds: decision.links.map((l) => l.id), intent };
 }
 
 // ---------- Traiter une réponse due ----------
@@ -720,40 +792,39 @@ function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
       const { data: pst } = await db.from("ai_provider_state").select("open_until,consecutive_failures,last_category").eq("provider", primaryName).maybeSingle();
       const gate = circuitAllows(pst as ProviderState | null, Date.now());
       if (!gate.ok) throw new ProviderUnavailable((pst?.last_category ?? "no_credit") as any, `Fournisseur ${primaryName} en pause jusqu'à ${gate.until}`, [], "circuit", gate.until);
-      // Plafonds quotidiens configurables (appels, coût estimé).
-      const maxCalls = a.settings?.ai_daily_max_calls ?? null, maxUsd = a.settings?.ai_daily_budget_usd ?? null;
-      if (maxCalls !== null || maxUsd !== null) {
-        const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
-        const { data: used } = await db.from("ai_usage").select("estimated_usd").eq("user_id", a.user_id).eq("outcome", "ok").gte("created_at", dayStart.toISOString()).limit(10000);
-        const usd = (used ?? []).reduce((t: number, u: any) => t + Number(u.estimated_usd ?? 0), 0);
-        const b = budgetAllows({ calls: (used ?? []).length, usd: (used ?? []).some((u: any) => u.estimated_usd !== null) ? usd : null }, { maxCalls: maxCalls === null ? null : Number(maxCalls), maxUsd: maxUsd === null ? null : Number(maxUsd) });
-        if (!b.ok) {
-          const tomorrow = new Date(dayStart.getTime() + 864e5).toISOString();
-          throw new ProviderUnavailable("provider_error", b.reason!, [], "budget", tomorrow);
-        }
-      }
+      // Plafonds quotidiens (appels, coût estimé) : réservation avant tout appel facturable.
+      const q = await reserveAiCall(a, chat, replyId, primaryName);
+      if (!q.ok) throw new ProviderUnavailable("provider_error", q.reason!, [], q.retry ? "telemetry" : "budget", q.until);
+      const usageId = q.usageId;
       const backupName = (await cfg("ai_fallback_provider")) || "";
       const dailyMax = Number((await cfg("ai_fallback_daily_max")) || 100);
       const { data: lastContact } = await db.from("messages").select("text").eq("chat_id", chat.id).eq("role", "contact").order("created_at", { ascending: false }).limit(1).maybeSingle();
-      const call = (p: string) => () => generateReply(a, chat, true, { provider: p, guidance });
-      const r = await generateWithFallback(
-        { name: primaryName, call: call(primaryName) },
-        backupName && ["anthropic", "openai", "notrack"].includes(backupName) ? { name: backupName, call: call(backupName) } : null,
-        {
-          backupAllowed: async () => {
-            const { count } = await db.from("ai_usage").select("id", { count: "exact", head: true }).eq("provider", backupName)
-              .gte("created_at", new Date(Date.now() - 864e5).toISOString());
-            return (count ?? 0) < dailyMax;
+      const call = (p: string) => () => generateReply(a, chat, true, { provider: p, guidance, usageId });
+      let r: Awaited<ReturnType<typeof generateWithFallback>>;
+      try {
+        r = await generateWithFallback(
+          { name: primaryName, call: call(primaryName) },
+          backupName && ["anthropic", "openai", "notrack"].includes(backupName) ? { name: backupName, call: call(backupName) } : null,
+          {
+            backupAllowed: async () => {
+              const { count } = await db.from("ai_usage").select("id", { count: "exact", head: true }).eq("provider", backupName)
+                .gte("created_at", new Date(Date.now() - 864e5).toISOString());
+              return (count ?? 0) < dailyMax;
+            },
+            onFailure: async (p, category, message) => {
+              await track(a.user_id, chat.id, "ai_failure", { detail: { provider: p, category, message: message.slice(0, 160) } });
+              await db.from("ai_usage").insert({ user_id: a.user_id, chat_id: chat.id, provider: p, model: "", reply_id: replyId, outcome: "error", error_category: category });
+              const { data: cur } = await db.from("ai_provider_state").select("open_until,consecutive_failures,last_category").eq("provider", p).maybeSingle();
+              const next = circuitAfter(cur as ProviderState | null, category, Date.now());
+              await db.from("ai_provider_state").upsert({ provider: p, ...next, updated_at: new Date().toISOString() });
+            },
           },
-          onFailure: async (p, category, message) => {
-            await track(a.user_id, chat.id, "ai_failure", { detail: { provider: p, category, message: message.slice(0, 160) } });
-            await db.from("ai_usage").insert({ user_id: a.user_id, chat_id: chat.id, provider: p, model: "", reply_id: replyId, outcome: "error", error_category: category });
-            const { data: cur } = await db.from("ai_provider_state").select("open_until,consecutive_failures,last_category").eq("provider", p).maybeSingle();
-            const next = circuitAfter(cur as ProviderState | null, category, Date.now());
-            await db.from("ai_provider_state").upsert({ provider: p, ...next, updated_at: new Date().toISOString() });
-          },
-        },
-      );
+        );
+      } catch (e) {
+        // Aucun appel abouti : la réservation est libérée (les échecs du fournisseur ont leur propre ligne « error »).
+        if (usageId) await db.from("ai_usage").update({ outcome: "released", error_category: "call_failed" }).eq("id", usageId).eq("outcome", "reserved");
+        throw e;
+      }
       if (pst?.consecutive_failures) await db.from("ai_provider_state").upsert({ provider: r.provider, ...circuitAfter(null, "ok", Date.now()), updated_at: new Date().toISOString() });
       if (r.usedFallback) await track(a.user_id, chat.id, "ai_fallback_used", { detail: { provider: r.provider } });
       return stripPressure(r.text, String(lastContact?.text ?? ""));
@@ -888,13 +959,13 @@ async function handleProviderFailure(a: Account, chat: any, reply: any, err: Pro
   const retries = Number(reply.retry_count ?? 0);
   if (err.skipped) {
     // Aucun appel n'a été fait (disjoncteur ouvert / budget atteint) : la réponse attend, sans consommer de nouvelle tentative.
-    await track(a.user_id, chat.id, err.skipped === "budget" ? "ai_budget_reached" : "ai_call_avoided", { detail: { reason: err.skipped === "budget" ? err.detail : "circuit_open", until: err.until } });
+    await track(a.user_id, chat.id, err.skipped === "budget" ? "ai_budget_reached" : "ai_call_avoided", { detail: { reason: err.skipped === "budget" ? err.detail : err.skipped === "telemetry" ? "usage_count_unavailable" : "circuit_open", until: err.until } });
     if (err.skipped === "budget") {
       const { data: recent } = await db.from("funnel_events").select("id").eq("user_id", a.user_id).eq("kind", "ai_budget_reached").gte("created_at", new Date(Date.now() - 6 * 3600_000).toISOString()).limit(2);
       if ((recent ?? []).length <= 1) await notifyOwner(a, `💸 Relais IA : ${err.detail}. Les réponses IA reprendront demain (messages conservés). Tu peux relever la limite dans Aperçus & ventes.`);
     }
     const due = err.until ? new Date(Math.max(new Date(err.until).getTime(), Date.now() + 60_000)) : new Date(Date.now() + 30 * 60_000);
-    const { error } = await db.from("replies").update({ status: "scheduled", due_at: due.toISOString(), claimed_at: null, error: `IA en pause (${err.skipped === "budget" ? "budget" : "crédit/clé"}) : réponse différée, aucun appel facturé.` })
+    const { error } = await db.from("replies").update({ status: "scheduled", due_at: due.toISOString(), claimed_at: null, error: `IA en pause (${err.skipped === "budget" ? "budget" : err.skipped === "telemetry" ? "comptage indisponible" : "crédit/clé"}) : réponse différée, aucun appel facturé.` })
       .eq("id", reply.id).eq("status", "generating");
     return error ? "failed" : "deferred";
   }

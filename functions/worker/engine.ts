@@ -1,7 +1,7 @@
 // Relais IA V4 — moteur de tour de conversation : décision (pure) + exécution (dépendances injectées).
 // Aucune dépendance réseau ici : core.ts fournit Telegram, la base et les fournisseurs IA ; les tests fournissent des mocks.
 import { type Action, type Delivery, freeMediaStatus, type MediaItem, operationId, pickFallback, pickFreeMedia, validateAction, validateClaims, FALLBACKS } from "./actions.ts";
-import { analyzeBatch, type Analysis, type Msg } from "./understand.ts";
+import { analyzeBatch, type Analysis, isIdentityQuestion, type Msg } from "./understand.ts";
 import { COMMERCIAL_INTENTS, type IntentResult, qualityFix } from "./v4.ts";
 import { ProviderUnavailable } from "./providers.ts";
 import { type CommercialState, detectRefusal, isAckOnly, nextStatus, offerAllowed, type Refusal, refusalAck } from "./commercial.ts";
@@ -144,6 +144,17 @@ export function decideTurn(s: TurnState): Plan {
       plan.guidance.push("La personne a refusé une offre : accepte-le simplement, sans insister, sans reparler d'achat, de prix ni de contenu payant. Réponds seulement au reste de son message.");
     }
     return plan;
+  }
+
+  // 3 ter. Question directe sur l'identité : réponse transparente (créatrice virtuelle aidée par une IA), jamais « je suis réelle ».
+  if (isIdentityQuestion(a.raw)) {
+    plan.fallback = "identity";
+    if (a.raw.replace(/\s+/g, " ").trim().length <= 90) {
+      plan.fixedText = pickFallback("identity", recentAiTexts0);
+      plan.avoidedReason = "identity_answer";
+      return plan;
+    }
+    plan.guidance.push("La personne demande si tu es une IA ou une vraie personne : réponds honnêtement que tu es une créatrice virtuelle et qu'une IA t'aide à répondre, puis réponds au reste de son message. Ne prétends jamais être une personne réelle.");
   }
   if (END.test(a.text)) { plan.context = "end"; plan.guidance.push("La personne termine la conversation : réponds brièvement, sans question."); }
 

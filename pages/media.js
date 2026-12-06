@@ -6,6 +6,19 @@ import { $, $$, esc, icon, toast, nf, fmtDate, pageHeader, tabs, statCard, empty
 const TABS = [["catalogue", "Catalogue IA"], ["apercu", "Photo d'aperçu"], ["coffre", "Coffre privé"]];
 const DESC_HINT = "Mots reconnus : selfie, de face, de dos, miroir, visage / portrait / sourire, tenue / robe / jupe / pyjama, lingerie / maillot, pieds. Sans mot correspondant, l'IA répond honnêtement qu'elle n'a pas ce type de photo.";
 
+// Mots-clés en un clic : exactement le vocabulaire que l'IA reconnaît (truth.ts DESC_RE). Rien n'est rempli automatiquement :
+// c'est au propriétaire de choisir ce que la photo montre vraiment.
+const DESC_TAGS = [["selfie", "Selfie"], ["miroir", "Miroir"], ["de face", "De face"], ["de dos", "De dos"], ["portrait", "Visage"], ["tenue", "Tenue"], ["lingerie", "Lingerie"], ["ambiance", "Ambiance…"]];
+const tagChips = (target) => `<div class="row" role="group" aria-label="Ajouter un mot-clé à la description" style="gap:6px;flex-wrap:wrap;margin-top:6px">${DESC_TAGS.map(([w, l]) => `<button type="button" class="btn-sm" data-tag="${esc(w)}" data-target="${target}">+ ${esc(l)}</button>`).join("")}</div>`;
+function bindTagChips(root) {
+  $$("[data-tag]", root).forEach((b) => b.addEventListener("click", () => {
+    const f = $(`#${b.dataset.target}`, root); if (!f) return;
+    const cur = f.value.trim(), w = b.dataset.tag;
+    if (!cur.toLowerCase().split(/\s*,\s*/).includes(w)) f.value = `${cur ? `${cur}, ` : ""}${w}${w === "ambiance" ? " " : ""}`.slice(0, 300);
+    f.focus(); f.setSelectionRange(f.value.length, f.value.length);
+  }));
+}
+
 export async function viewMedia(main, tab) {
   const active = TABS.some(([k]) => k === tab) ? tab : "catalogue";
   window.relaisCrumb?.(active === "catalogue" ? "" : TABS.find(([k]) => k === active)[1]);
@@ -99,9 +112,10 @@ function addMedia(done) {
     body: `<form id="mc-upload" class="stack">
       <div class="field"><label for="mc-file">Fichier</label><input type="file" id="mc-file" accept="image/jpeg,image/png,image/webp" required></div>
       <div class="field"><label for="mc-tier">Type</label><select id="mc-tier"><option value="free">Gratuite — l'IA peut l'envoyer sur demande</option><option value="paid">Payante — livrée après paiement confirmé</option></select></div>
-      <div class="field"><label for="mc-description">Description interne (jamais envoyée)</label><input id="mc-description" maxlength="300" placeholder="ex. selfie de face, tenue noire"><p class="hint">${esc(DESC_HINT)}</p></div>
+      <div class="field"><label for="mc-description">Description interne (jamais envoyée)</label><input id="mc-description" maxlength="300" placeholder="ex. selfie de face, tenue noire">${tagChips("mc-description")}<p class="hint">${esc(DESC_HINT)}</p></div>
       <div class="field"><label for="mc-caption">Légende (facultative)</label><input id="mc-caption" maxlength="300"></div></form>`,
     foot: `<button type="button" data-close>Annuler</button><button type="submit" form="mc-upload" class="btn-primary">${icon("upload")}Ajouter</button>` });
+  bindTagChips(el);
   $("#mc-upload", el).addEventListener("submit", async (e) => {
     e.preventDefault();
     const file = $("#mc-file", el).files?.[0]; if (!file) return;
@@ -123,7 +137,7 @@ async function editMedia(m, done) {
       <div class="row">${m.tier === "paid" ? badge("Payant", "info") : badge("Gratuit", "ok")}${badge(m.active ? "Actif" : "Inactif", m.active ? "ok" : "", true)}<span class="small muted">Ajouté le ${esc(fmtDate(m.created_at, false))}</span></div>
       <label class="switch"><input type="checkbox" id="md-active" ${m.active ? "checked" : ""}><span class="track"></span>Disponible pour l'IA</label>
       <form id="md-desc-form"><div class="field"><label for="md-desc">Description interne (jamais envoyée)</label>
-        <textarea id="md-desc" maxlength="300" rows="3" placeholder="ex. selfie de face">${esc(m.description || "")}</textarea><p class="hint">${esc(DESC_HINT)}</p></div>
+        <textarea id="md-desc" maxlength="300" rows="3" placeholder="ex. selfie de face">${esc(m.description || "")}</textarea>${tagChips("md-desc")}<p class="hint">${esc(DESC_HINT)}</p></div>
         <button type="submit" class="btn-primary btn-sm">Enregistrer la description</button></form>
       ${m.caption ? `<dl class="kv"><dt>Légende</dt><dd>${esc(m.caption)}</dd></dl>` : ""}
       <div><h3 style="margin-bottom:8px">Historique d'envoi</h3><div id="md-history">${loadingState()}</div></div>
@@ -131,6 +145,7 @@ async function editMedia(m, done) {
     </div>`,
     foot: `<button type="button" class="btn-danger" id="md-delete">${icon("trash")}Retirer du catalogue</button><button type="button" data-close>Fermer</button>` });
   let changed = false;
+  bindTagChips(el);
   el.addEventListener("close", () => { if (changed) done(); });
   $("#md-active", el).addEventListener("change", async (e) => {
     const cb = e.target;

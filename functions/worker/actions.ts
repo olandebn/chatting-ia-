@@ -95,7 +95,7 @@ export function pickFreeMedia(unseen: MediaItem[], random: () => number = Math.r
 
 // ---------- Validateur d'affirmations avant envoi ----------
 // Bloque toute phrase qui affirme une action non confirmée par le système.
-export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "photo_promise" | "receipt_assumed" | "preview_referenced" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting" | "call";
+export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "photo_promise" | "receipt_assumed" | "preview_referenced" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting" | "call" | "human_claim";
 
 const UB = String.raw`(?:(?<![\p{L}\p{N}])(?=[\p{L}\p{N}])|(?<=[\p{L}\p{N}])(?![\p{L}\p{N}]))`;
 const r = (x: RegExp) => new RegExp(x.source.replaceAll(String.raw`\b`, UB), "iu");
@@ -112,8 +112,14 @@ const CLAIMS: { kind: ClaimKind; re: RegExp }[] = [
   // Appels (audio ou vidéo) : le personnage ne peut ni appeler ni être appelé, ni « voir passer » un appel, ni garder un numéro.
   { kind: "call", re: r(/\b(je (?:te |t['’])(?:appellerai|rappellerai|rappelle)|je (?:te |t['’])appelle(?! (?:mon|ma|b[ée]b[ée]|ch[ée]ri)|\s*sur)|je vais (?:te |t['’])(?:appeler|rappeler)|tu peux m['’]appeler|appelle[- ]moi|on (?:peut |pourra |va )?s['’]appeler|(?:pas|rien) vu (?:passer )?(?:l['’]|ton |d['’]|un )appel|j['’]ai (?:rat[ée]|manqu[ée]) (?:ton |l['’]|un )appel|je (?:note|garde|enregistre|prends|retiens) ton (?:num[ée]ro|t[ée]l)|appel vid[ée]o (?:ce soir|demain|bient[ôo]t|plus tard))\b/) },
   { kind: "meeting", re: r(/\b(je (?:vais|peux|veux) (?:venir|passer) te voir|viens (?:chez moi|me voir)|on (?:se voit|se retrouve|se rencontre) (?:ce soir|demain|chez moi|en vrai|bient[ôo]t)|je t['’]?attends (?:chez moi|[àa] la maison|dans mon lit)|rendez[- ]vous (?:ce soir|demain|chez))\b/) },
+  // Le personnage est virtuel : jamais « je suis une vraie personne », « je ne suis pas une IA ».
+  { kind: "human_claim", re: r(/\b(je suis (?:une |bien une )?(?:vraie|r[ée]elle)(?: personne| femme| fille)?|je suis (?:bien |vraiment )?humaine|je ne suis pas (?:une |un )?(?:ia|bot|robot|intelligence artificielle|programme|chatbot)|je suis pas (?:une |un )?(?:ia|bot|robot)|(?:une |un )?vraie personne derri[eè]re|c'est (?:vraiment |bien )?moi qui (?:t'|te )?(?:[ée]cris|r[ée]ponds))\b/) },
+  // V6 (finalisation) : appels passés ou manqués inventés, paiement « arrivé », livraison ou envoi du pack annoncé par le modèle.
+  { kind: "call", re: r(/\b(je (?:t['’]?ai|vous ai) (?:appel[ée]|t[ée]l[ée]phon[ée])|j['’]?ai (?:essay[ée]|tent[ée]) de (?:t['’]|te )?(?:appeler|joindre|t[ée]l[ée]phoner)|(?:vu|eu|re[çc]u) ton appel|appel manqu[ée]|tu as (?:rat[ée]|manqu[ée]) mon appel|mon appel|on s['’]appelle|on peut s['’]appeler|je t['’]?ai rappel[ée])\b/) },
+  { kind: "payment_received", re: r(/\b((?:ton |le |ce )?(?:virement|paiement|transfert|versement|achat)(?: est| a)? (?:bien )?(?:arriv[ée]|re[çc]u|pass[ée]|valid[ée]|confirm[ée]|pris en compte)|j['’]?ai (?:bien )?(?:vu|re[çc]u) (?:ton |le )?(?:virement|paiement|argent|transfert|achat))\b/) },
+  { kind: "delivered", re: r(/\b((?:je t['’]?ai|j['’]?ai) (?:bien )?(?:livr[ée]|tout envoy[ée]|envoy[ée] (?:le|ton|ta|tes) (?:pack|commande|contenu|achat))|(?:le |ton |ta )?(?:pack|commande|contenu|achat)(?: est| a [ée]t[ée])? (?:bien )?(?:livr[ée]e?|envoy[ée]e?|parti|d[ée]bloqu[ée]e?)|c['’]est (?:bien |d[ée]j[àa] )?envoy[ée]|je t['’]?(?:enverrai|envoie|livre) (?:le|ton|ta|tes|du|ce) (?:pack|contenu|commande|achat))\b/) },
 ];
-const CONTACT_DETAILS = /(?:\+?\d[\d .-]{7,}\d)|[\w.+-]+@[\w-]+\.[\w.]+/;
+const CONTACT_DETAILS =/(?:\+?\d[\d .-]{7,}\d)|[\w.+-]+@[\w-]+\.[\w.]+/;
 // Dans une conversation où il est question de photo : « voilà », « tiens », « regarde plus haut »… désignent une photo.
 const PHOTO_DEICTIC = r(/(?:^(?:re)?voil[àa]\b|^voici\b|^tiens\b|\bla (?:re)?voil[àa]\b|\bla voici\b|c'est celle[- ]l[àa]|\bregarde (?:plus haut|au[- ]dessus|bien|ton historique|dans (?:le|ta|la) (?:chat|conv|discussion))|\bscroll|\bremonte (?:la|dans la|un peu)|\bv[ée]rifi[ée]? (?:bien )?ton historique|\bhistorique de messages|\btu (?:la |les |l')?vois (?:bien )?maintenant|\btu peux (?:v[ée]rifier|regarder)|^(?:alors |bon |ok |bah )?regarde\b|📸|\ble lien ne (?:doit|marche|fonctionne)|\bessaie de (?:cliquer|regarder|recharger))/);
 // Promesse d'envoi d'une photo (seulement tenue si une photo part réellement avec le message).
@@ -197,6 +203,7 @@ export const FALLBACKS: Record<string, string[]> = {
   meeting: ["Je ne fais pas de rencontres, mes échanges restent en ligne, ici.", "Pas de rendez-vous en vrai pour moi, mais on peut continuer à discuter ici.", "Je reste en ligne, je ne rencontre personne en personne."],
   no_free_photo: ["Je n'ai pas de photo à t'envoyer pour l'instant, désolée.", "Là je ne peux pas t'envoyer de photo, désolée.", "Pas de photo de dispo pour l'instant."],
   no_video: ["Je n'envoie pas de vidéo ici.", "Pas de vidéo de mon côté sur Telegram.", "Les vidéos, je n'en partage pas ici."],
+  identity: ["Je suis une créatrice virtuelle, et je me fais aider par une IA pour te répondre 🙂", "Pour être transparente : je suis une créatrice virtuelle, mes réponses sont écrites avec l'aide d'une IA.", "Je suis un personnage virtuel, avec une IA qui m'aide à répondre. Ça ne m'empêche pas d'aimer discuter avec toi 🙂"],
   generic: ["Je ne suis pas sûre de t'avoir bien compris, tu parles de quoi ?"],
   photo_not_sent: ["Tu as raison, elle n'est pas partie, désolée. Je ne t'ai rien envoyé pour l'instant.", "Non, rien n'est parti de mon côté, désolée.", "Elle n'est pas partie, désolée : je ne peux pas te l'envoyer pour l'instant."],
   // Une vraie photo est déjà partie plus tôt : on ne dit jamais « je ne t'ai rien envoyé ».

@@ -124,7 +124,7 @@ const ASK_NEG_RECEIPT = re(/\b(tu (?:l'as|les as|l'a) (?:pas|toujours pas|jamais
 const ASK_POS_RECEIPT = re(/\b(tu (?:l'as|les as) (?:bien )?(?:re[çc]u|eu|vu)|elle est (?:bien )?arriv[ée]e?)[^?]*\?/);
 const ANSWER_YES = re(/^(?:oui+|ouais|ouep|yes|si|ok|c'est [çc]a|oui c'est [çc]a|exact|exactement|voil[àa])\b/);
 const ANSWER_NO = re(/^(?:non+|nan|nn|no|pas du tout|toujours pas|rien)\b/);
-const FOLLOW_UP = re(/^(?:ok |oui |bon )?(?:alors|et alors|donc|bah alors|j'attends|je pourrais (?:voir|l'avoir|la voir)|je peux (?:voir|l'avoir|la voir)|oui s'il te pla[iî]t|stp|s'il te pla[iî]t|vas[- ]y|envoie|renvoie(?: la| moi| la moi)?|je veux voir|montre)\b[\s?!.]*$/);
+const FOLLOW_UP = re(/^(?:ok |oui |bon )?(?:alors|et alors|donc|bah alors|j'attends(?: toujours| encore)?|je l'attends(?: toujours| encore)?|je les attends(?: toujours| encore)?|toujours rien|je pourrais (?:voir|l'avoir|la voir)|je peux (?:voir|l'avoir|la voir)|oui s'il te pla[iî]t|stp|s'il te pla[iî]t|vas[- ]y|envoie|renvoie(?: la| moi| la moi)?|je veux voir|montre)\b[\s?!.]*$/);
 
 const MEDIA_PHOTO = re(/\b(photos?|selfies?|images?|pics?|pictures?|aper[çc]us?|fotos?|montre[- ]?moi|te voir|la voir|les voir|ta t[eê]te|ton visage|[àa] quoi tu ressembles|de (?:face|devant|dos)|miroir|ta tenue)\b/);
 const OWN_MEDIA = re(/\b(tu veux voir|je (?:veux|vais) (?:te |le |la |les )?(?:montrer|envoyer)|de moi qui|je t'ai (?:demand[ée]|envoy[ée])|ma (?:queue|bite)|mon (?:sexe|outil))\b/);
@@ -227,4 +227,12 @@ function pickClarification(text: string, recent: Msg[]): string {
   const used = new Set(recent.filter((m) => m.role === "ai").map((m) => m.text.trim()));
   const pref = /envoie|m'envoyer|montre/.test(text) ? [CLARIFY[1], CLARIFY[0], CLARIFY[3]] : [CLARIFY[0], CLARIFY[2], CLARIFY[3]];
   return pref.find((c) => !used.has(c)) ?? pref[0];
+}
+
+// ---------- Question directe sur l'identité (IA, robot, personne réelle) ----------
+// Réponse toujours transparente : le personnage est une créatrice virtuelle aidée par une IA (jamais « une vraie personne »).
+const IDENTITY_Q = new RegExp(String.raw`(?:\b(?:tu|vous)\s+(?:es|êtes|serais|serait)\s+(?:une?\s+|vraiment\s+une?\s+)?(?:ia|intelligence artificielle|bot|robot|virtuelle?|programme|chatbot)\b|\b(?:are you|is this|r u)\s+(?:an?\s+|really\s+an?\s+)?(?:ai|bot|robot|real)\b|\bc['’]est\s+(?:une?\s+)?(?:ia|bot|robot|chatgpt)\s+qui\b|\b(?:tu|vous)\s+(?:es|êtes)\s+(?:une\s+)?(?:vraie?|r[eé]elle?)(?:\s+(?:personne|femme|fille))?\s*\?|\best[- ]ce\s+que\s+(?:tu|vous)\s+(?:es|êtes)\s+(?:une\s+)?(?:vraie?|r[eé]elle?|humaine?|une\s+ia)|\b(?:tu|vous)\s+(?:es|êtes)\s+humaine?\b|\bqui\s+(?:m['’]|me\s+)?(?:[ée]cri[st]|r[ée]pond)\s+(?:vraiment|en vrai)?)`, "iu");
+export function isIdentityQuestion(raw: string): boolean {
+  // « t'es une IA ? », « t es un bot » : même question que « tu es… ».
+  return IDENTITY_Q.test(String(raw || "").replace(/[’`]/g, "'").replace(/(^|[^\p{L}])t(?:'| )es(?=\s)/giu, "$1tu es"));
 }
