@@ -12,7 +12,7 @@ import { type Reservation, reserveCall, settleReservation, type UsageStore } fro
 import { nextStatus, type ContactStatus } from "./commercial.ts";
 import { isAuthorizedTestChat, presentStarsOffer, type StarOffer, starsActiveFor } from "./stars.ts";
 import { annotateForModel } from "./truth.ts";
-import { abortError, isAbort, reconcileStale, STALE_SENDING_MS, telegramCall } from "./send_state.ts";
+import { abortError, deferWhileSending, isAbort, outboundBoundary, reconcileStale, STALE_SENDING_MS, telegramCall, type UncertainSend } from "./send_state.ts";
 import type { QueueSample } from "./queue_metrics.ts";
 
 export const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -433,14 +433,29 @@ async function reserveAiCall(a: Account, chat: any, replyId: number, provider: s
 }
 
 // Messages du contact arrivés depuis la dernière réponse (IA ou propriétaire) : traités en un seul lot.
-async function pendingBatch(chat: any): Promise<{ text: string; count: number; first: boolean }> {
+async function pendingBatch(chat: any, uncertain: UncertainSend | null = null): Promise<{ text: string; count: number; first: boolean }> {
   const { data: lastOut } = await db.from("messages").select("created_at").eq("chat_id", chat.id)
     .in("role", ["ai", "owner"]).order("created_at", { ascending: false }).limit(1).maybeSingle();
   let q = db.from("messages").select("text").eq("chat_id", chat.id).eq("role", "contact").order("created_at", { ascending: true });
-  if (lastOut) q = q.gt("created_at", lastOut.created_at);
+  // Un envoi incertain compte comme une réponse : les messages qu'il couvrait ne sont pas traités deux fois.
+  const since = outboundBoundary(lastOut?.created_at ?? null, uncertain).at;
+  if (since) q = q.gt("created_at", since);
   const { data } = await q.limit(20);
   const texts = (data ?? []).map((m: any) => String(m.text || "")).filter((t) => t && !t.startsWith("["));
   return { text: texts.join("\n").slice(0, 2000), count: texts.length, first: !lastOut };
+}
+
+/** Dernier envoi incertain de la discussion (jamais renvoyé) : texte et heure de l'intention d'envoi. */
+async function uncertainSend(chat: any): Promise<UncertainSend | null> {
+  const { data: r, error } = await db.from("replies").select("id,claimed_at,error").eq("chat_id", chat.id).eq("status", "unconfirmed")
+    .order("claimed_at", { ascending: false }).limit(1).maybeSingle();
+  if (error) throw error;
+  if (!r) return null;
+  const { data: act } = await db.from("conversation_actions").select("created_at,detail").eq("reply_id", r.id)
+    .order("created_at", { ascending: false }).limit(1).maybeSingle();
+  const at = (act?.created_at ?? r.claimed_at) as string | null;
+  if (!at) return null;
+  return { at, text: typeof act?.detail?.text === "string" ? act.detail.text : null, verifiedByOwner: String(r.error ?? "").startsWith("Vérifié manuellement") };
 }
 
 // Résultat incertain : le propriétaire vérifie lui-même (Telegram ne permet pas de relire la conversation).
@@ -583,8 +598,19 @@ export async function processReply(reply: any): Promise<string> {
     return "cancelled";
   }
 
+  // Envoi précédent encore en cours pour ce contact : attendre son résultat avant de répondre au nouveau message
+  // (sinon la réponse serait générée sans voir la précédente). La réponse reste en file, aucun message n'est perdu.
+  const { data: sendingNow, error: sendingErr } = await db.from("replies").select("id,status").eq("chat_id", chat.id).eq("status", "sending").neq("id", reply.id).limit(5);
+  if (sendingErr) throw sendingErr;
+  const deferTo = deferWhileSending(reply.id, sendingNow ?? [], Date.now());
+  if (deferTo) {
+    await db.from("replies").update({ status: "scheduled", due_at: deferTo }).eq("id", reply.id).eq("status", "generating");
+    return "deferred";
+  }
+  const uncertain = await uncertainSend(chat);
+
   // V4 : un seul lot de messages entrants → une intention typée, enregistrée.
-  const batch = await pendingBatch(chat);
+  const batch = await pendingBatch(chat, uncertain);
   // Aucun message reçu = aucune génération IA (jamais de relance « parce qu'un délai est écoulé »).
   if (!batch.count) {
     await track(a.user_id, chat.id, "ai_call_avoided", { detail: { reason: "no_inbound_message" } });
@@ -605,7 +631,7 @@ export async function processReply(reply: any): Promise<string> {
   }
 
   // ---------- Moteur V4 : décision typée, exécution prouvée ----------
-  const state = await loadTurnState(a, chat, mode as "auto" | "validation");
+  const state = await loadTurnState(a, chat, mode as "auto" | "validation", uncertain);
   const debounce = Number(a.settings?.debounce_seconds ?? 4);
   const deps = buildDeps(a, chat, mode, reply);
   let result;
@@ -705,7 +731,7 @@ async function refreshMemory(a: Account, chat: any, recent: Msg[]) {
 }
 
 // ---------- Moteur V4 : chargement de l'état d'un tour ----------
-async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation"): Promise<TurnState> {
+async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation", uncertain: UncertainSend | null = null): Promise<TurnState> {
   const since30 = new Date(Date.now() - 30 * 864e5).toISOString();
   const [{ data: hist }, { data: lastOut }, { data: setup }, { data: items }, { data: hist2 }, { data: globalSent }, { data: stage }, { data: declinedEv }, { data: pays }, { data: manual }] = await Promise.all([
     db.from("messages").select("role,text,created_at").eq("chat_id", chat.id).gte("created_at", since30).order("created_at", { ascending: false }).limit(40),
@@ -722,7 +748,13 @@ async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation")
     db.from("crm_manual_sales").select("id,created_at").eq("chat_id", chat.id).gte("created_at", since30),
   ]);
   const recent: Msg[] = (hist ?? []).reverse().map((m: any) => ({ role: m.role, text: String(m.text ?? ""), at: m.created_at }));
-  const batch = recent.filter((m) => m.role === "contact" && (!lastOut || m.at! > lastOut.created_at));
+  // Envoi incertain : son texte entre dans l'historique (l'IA ne le répète pas) et il borne le lot à traiter.
+  const boundary = outboundBoundary(lastOut?.created_at ?? null, uncertain);
+  if (boundary.virtualAi) {
+    const i = recent.findIndex((m) => Date.parse(m.at!) > Date.parse(boundary.virtualAi!.at));
+    recent.splice(i < 0 ? recent.length : i, 0, boundary.virtualAi);
+  }
+  const batch = recent.filter((m) => m.role === "contact" && (!boundary.at || Date.parse(m.at!) > Date.parse(boundary.at)));
   const deliveries: Delivery[] = (hist2 ?? []).map((x: any) => ({
     media_ref: x.media_ref, action: x.kind === "free_preview" ? "SEND_FREE_PHOTO" : "SEND_PAID_MEDIA", status: x.delivery_status, at: x.sent_at,
   }));
@@ -835,11 +867,17 @@ function buildDeps(a: Account, chat: any, mode: string, reply: { id: number; cre
     if (!noticeDone && a.settings?.ai_notice_enabled && a.settings?.ai_notice_text) { noticeDone = true; return `${text}\n\n${a.settings.ai_notice_text}`; }
     return text;
   };
+  // Heure du dernier contrôle « nouveaux messages du contact ? » avant l'envoi : le lot répondu s'arrête là.
+  // Le message de l'IA est daté de cet instant (et non de la réponse de Telegram) : un message du contact arrivé
+  // pendant l'envoi reste après lui, donc à traiter par la réponse suivante — jamais considéré comme déjà répondu.
+  let answeredUpTo: number | null = null;
+  let outSeq = 0;
   const recordOut = async (tgId: number, text: string, preview: string) => {
     const now = new Date().toISOString();
+    const at = answeredUpTo !== null ? new Date(Math.min(Date.now(), answeredUpTo + outSeq++)).toISOString() : now;
     // Déjà enregistré (reprise après interruption) : pas de doublon dans l'historique.
     const { data: known } = tgId ? await db.from("messages").select("id").eq("chat_id", chat.id).eq("tg_message_id", tgId).limit(1).maybeSingle() : { data: null };
-    if (!known) await db.from("messages").insert({ user_id: a.user_id, chat_id: chat.id, tg_message_id: tgId, role: "ai", text });
+    if (!known) await db.from("messages").insert({ user_id: a.user_id, chat_id: chat.id, tg_message_id: tgId, role: "ai", text, created_at: at });
     await db.from("chats").update({ last_message_at: now, last_message_preview: preview.slice(0, 120), unread: 0, notice_sent: true }).eq("id", chat.id);
     await db.from("events").insert({ user_id: a.user_id, chat_id: chat.id, kind: "ai_sent" });
   };
@@ -957,6 +995,7 @@ function buildDeps(a: Account, chat: any, mode: string, reply: { id: number; cre
       if (error) console.error("conversation_actions", error.message); // le journal ne bloque jamais l'envoi
     },
     async newContactMessagesSince(iso) {
+      answeredUpTo = Date.now();
       if (!iso) return 0;
       const { count } = await db.from("messages").select("id", { count: "exact", head: true }).eq("chat_id", chat.id).eq("role", "contact").gt("created_at", iso);
       return count ?? 0;

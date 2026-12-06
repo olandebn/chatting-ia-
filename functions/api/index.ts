@@ -78,7 +78,7 @@ Deno.serve(async (req) => {
         const { data: r } = await db.from("replies").select("id,chat_id,status,error").eq("id", id).eq("user_id", uid).maybeSingle();
         if (!r || r.status !== "unconfirmed" || String(r.error ?? "").startsWith(MANUAL_CHECK)) return json({ error: "Aucun envoi incertain à vérifier pour cette réponse" }, 404);
         const now = new Date().toISOString();
-        const { data: acts } = await db.from("conversation_actions").select("operation_id,detail").eq("reply_id", r.id).in("status", ["reserved", "unconfirmed"]).order("created_at", { ascending: false }).limit(1);
+        const { data: acts } = await db.from("conversation_actions").select("operation_id,detail,created_at").eq("reply_id", r.id).in("status", ["reserved", "unconfirmed"]).order("created_at", { ascending: false }).limit(1);
         const act = acts?.[0];
         const text = typeof act?.detail?.text === "string" ? act.detail.text : null;
         if (body.delivered) {
@@ -86,8 +86,9 @@ Deno.serve(async (req) => {
             .eq("id", r.id).eq("user_id", uid).eq("status", "unconfirmed").filter("error", r.error == null ? "is" : "eq", r.error ?? null).select("id");
           if (!done?.length) return json({ error: "Déjà vérifié" }, 409);
           if (act) await db.from("conversation_actions").update({ status: "unconfirmed", error: "Vérifié manuellement : arrivé selon le propriétaire (sans preuve Telegram)", detail: { ...(act.detail ?? {}), manual_check: { delivered: true, at: now } }, updated_at: now }).eq("operation_id", act.operation_id);
-          // Historique de la conversation (contexte de l'IA) : le texte vu par le propriétaire, sans identifiant Telegram.
-          if (text) await db.from("messages").insert({ user_id: uid, chat_id: r.chat_id, tg_message_id: null, role: "ai", text });
+          // Historique de la conversation (contexte de l'IA) : le texte vu par le propriétaire, sans identifiant Telegram,
+          // daté de l'envoi et non de la vérification : les messages du contact arrivés depuis restent à traiter.
+          if (text) await db.from("messages").insert({ user_id: uid, chat_id: r.chat_id, tg_message_id: null, role: "ai", text, created_at: act?.created_at ?? now });
           return json({ ok: true, status: "unconfirmed", verified: "delivered_by_owner" });
         }
         const { data: done } = await db.from("replies").update({ status: "failed", error: "Non reçu selon le propriétaire : rien n'a été renvoyé" })
