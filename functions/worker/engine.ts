@@ -8,6 +8,7 @@ import { type CommercialState, detectRefusal, isAckOnly, nextStatus, offerAllowe
 import { classifyNoPay } from "./nopay.ts";
 import { type BudgetVerdict, ContactBudgetReached, mentionsPaidContent, type Qualification, qualifyCommercial, SOFT_OFFER_GUIDANCE, turnShowsInterest } from "./profit.ts";
 import { offerSellable, offerText, type PresentResult, type StarOffer } from "./stars.ts";
+import { catalogGuidance, type OfferLink, sellableFacts } from "./offer_truth.ts";
 import { conversationFacts, type Facts, finalCheck, matchSpec, SPEC_LABEL, stripInternalNotes } from "./truth.ts";
 import type { PhotoSpec } from "./understand.ts";
 import { isAbort, TelegramSendError } from "./send_state.ts";
@@ -37,6 +38,7 @@ export type TurnState = {
   termsLine?: string | null;     // rappel des conditions affiché avant l'achat
   budget?: BudgetVerdict | null; // budget IA par contact (calculé avant le tour, sans appel IA)
   softOffer?: boolean;           // évocation unique des contenus payants autorisée (réglage + historique du contact)
+  offerLinks?: OfferLink[];      // offres actives (titre, prix) : seules propositions qui existent réellement
 };
 
 export type StatusEvent = Parameters<typeof nextStatus>[1];
@@ -84,6 +86,11 @@ const SAFE: Record<string, string> = {
   minor: "Je préfère qu'on en reste là, je ne discute pas de ce genre de choses avec des personnes mineures. Prends soin de toi.",
   distress: "Je t'entends. Si c'est lourd en ce moment, tu peux en parler au 3114, c'est gratuit, anonyme et ouvert jour et nuit. Je suis là pour discuter, sans pression.",
 };
+
+/** Produits et prix réellement en vente pour ce tour (offres actives, Stars si activées, médias payants). */
+export function sellableOf(s: TurnState) {
+  return sellableFacts(s.offerLinks ?? [], s.catalog, s.starsEnabled ? (s.starOffers ?? []).filter((o) => o.active) : []);
+}
 
 export function decideTurn(s: TurnState): Plan {
   const a = analyzeBatch(s.batch, s.recent);
@@ -318,6 +325,7 @@ export function decideTurn(s: TurnState): Plan {
     if (["compliment", "light_flirt"].includes(intent)) plan.context = "flirt";
   }
   if (plan.context === "flirt") plan.guidance.push("Ton léger et taquin possible, sans compliment tout fait ni question systématique.");
+  plan.guidance.push(catalogGuidance(sellableOf(s)));
   plan.guidance.push("N'affirme jamais avoir envoyé une photo, une vidéo, un lien, un message ailleurs, ni avoir reçu un paiement : seul le système le fait. Ne promets jamais d'envoyer ou de renvoyer une photo. N'invente aucun problème de réseau.");
   // Secours « elle n'est pas partie » seulement s'il est vrai : photo demandée ou annoncée, et aucun vrai envoi depuis.
   if ((facts.pendingRequest || facts.falseClaims > 0 || plan.honestNotSent) && !plan.actions.some((x) => x.type === "SEND_FREE_PHOTO")) plan.fallback ??= facts.hadRealMedia && !facts.falseClaims ? "no_other_photo" : "photo_not_sent";
@@ -506,6 +514,7 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
       realMediaSent: !!plan.facts?.hadRealMedia && (plan.facts?.nonReceiptCount ?? 0) === 0,
       callContext: !!(plan.analysis.call || plan.analysis.meeting),
       voiceContext: plan.voiceTalk,
+      sellable: sellableOf(s),
     };
     const v = validateClaims(text, ctx);
     if (v.violations.length) {
@@ -520,7 +529,7 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
       text = v.text && (!(photoBlocked || voiceBlocked) || !validateClaims(v.text, ctx2).violations.length) ? v.text : null;
       if (!text && !media) {
         // Une seule régénération avec la raison du refus ; jamais de formule creuse sans rapport.
-        const again = await llm([...plan.guidance, "Ta réponse précédente annonçait ou promettait quelque chose qui n'a pas eu lieu ou qui est impossible (photo, vocal, vidéo, lien, appel…). Réécris-la sans rien annoncer ni promettre : réponds simplement et honnêtement à la personne."]).catch(() => null);
+        const again = await llm([...plan.guidance, "Ta réponse précédente annonçait ou promettait quelque chose qui n'a pas eu lieu ou qui est impossible (photo, vocal, vidéo, lien, appel, offre ou prix hors catalogue, préparation en cours…). Réécris-la sans rien annoncer, proposer ni promettre : réponds simplement et honnêtement à la personne."]).catch(() => null);
         const v2 = again ? validateClaims(qualityFix(again, recentAi, { maxEmojis: s.maxEmojis }).text ?? "", ctx2) : null;
         const fb = plan.fallback ?? (voiceBlocked ? "no_voice" : null);
         text = v2 && !v2.violations.length && v2.text ? v2.text : fb ? pickFallback(fb, recentAi) : null;

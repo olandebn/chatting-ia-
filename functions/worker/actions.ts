@@ -2,6 +2,7 @@
 // Principe : le modèle de langage n'écrit que du texte. Toute action réelle (photo, lien, paiement…)
 // est décidée par le backend, validée ici, exécutée par l'exécuteur, puis prouvée (message_id Telegram).
 import { UB } from "./wordboundary.ts";
+import { inventedOffer, preparationClaim, type Sellable } from "./offer_truth.ts";
 
 export const ACTION_TYPES = [
   "SEND_FREE_PHOTO", "SEND_FREE_VIDEO", "SEND_PAID_MEDIA", "PRESENT_OFFER",
@@ -96,7 +97,7 @@ export function pickFreeMedia(unseen: MediaItem[], random: () => number = Math.r
 
 // ---------- Validateur d'affirmations avant envoi ----------
 // Bloque toute phrase qui affirme une action non confirmée par le système.
-export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "photo_promise" | "receipt_assumed" | "preview_referenced" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting" | "call" | "human_claim" | "voice_sent";
+export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "photo_promise" | "receipt_assumed" | "preview_referenced" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting" | "call" | "human_claim" | "voice_sent" | "offer_invented" | "prep_promise";
 
 const r = (x: RegExp) => new RegExp(x.source.replaceAll(String.raw`\b`, UB), "iu");
 const CLAIMS: { kind: ClaimKind; re: RegExp }[] = [
@@ -196,6 +197,7 @@ export type ClaimContext = {
   realMediaSent?: boolean;    // un média est réellement parti (confirmé par Telegram) et la personne n'a pas dit ne rien avoir reçu
   callContext?: boolean;      // la personne demande un appel / une rencontre : toute acceptation ou excuse est fausse
   voiceContext?: boolean;     // la personne parle d'un vocal : « voilà », « tiens », « je te l'envoie » l'annoncent
+  sellable?: Sellable;        // produits et prix réellement en vente (catalogue actif) : rien d'autre n'est proposé
 };
 // Réponses vues en production à « je peux t'appeler ? » : « Pourquoi pas, ça me va », « on peut faire un appel vocal ici »,
 // « je n'ai pas entendu », « j'étais pas branchée », « pas de caméra… juste des voix ». Le personnage n'appelle jamais.
@@ -232,6 +234,14 @@ export function validateClaims(text: string, c: ClaimContext): ClaimResult {
     // « délivré / débloqué » n'est jamais affirmé par l'IA : la livraison est un fait système.
     return ok;
   });
+  // Offre inventée (produit ou prix absent du catalogue actif) ou préparation annoncée sans média réel :
+  // tout le message est écarté (le reste s'appuie dessus : « reste patient », « tu vas adorer »).
+  const media = c.photoAttached || c.videoAttached;
+  const invented = !!c.sellable && inventedOffer(src, c.sellable, { photo: c.photoAttached, video: c.videoAttached });
+  const prep = !media && preparationClaim(src);
+  if (invented) violations.add("offer_invented");
+  if (prep) violations.add("prep_promise");
+  if (invented || prep) return { text: "", violations: [...violations] };
   return { text: kept.join(" ").trim(), violations: [...violations] };
 }
 
