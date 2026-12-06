@@ -50,3 +50,24 @@ Deno.test("statistiques : sans tarif configuré, aucun coût inventé", () => {
   assertEquals(s.margin_usd, null);
   assertEquals(s.cost_per_sale_usd, null);
 });
+
+Deno.test("statistiques : devises séparées, jamais converties ; commandes non payées ou remboursées exclues ; marge seulement en $", () => {
+  const s = profitSummary({
+    chats: [{ id: 1, title: "A", contact_status: "CUSTOMER", ai_suspended: false, ai_suspended_source: null }],
+    usage: [{ chat_id: 1, estimated_usd: 0.002, error_category: null }],
+    offeredChatIds: [],
+    orders: [
+      { chat_id: 1, status: "paid", star_count: 100 }, { chat_id: 1, status: "refunded", star_count: 500 },
+      { chat_id: 1, status: "offered", star_count: 50 }, { chat_id: 1, status: "cancelled", star_count: 50 },
+    ],
+    payments: [
+      { chat_id: 1, amount: 10, currency: "eur" }, { chat_id: 1, amount: 5, currency: "EUR" },
+      { chat_id: 1, amount: 3, currency: null },
+    ],
+    manualSales: [], simulatedChatIds: [], softOfferChatIds: [],
+  });
+  assertEquals(s.revenue_by_currency, { EUR: 15, "DEVISE INCONNUE": 3 });
+  assertEquals(s.revenue_stars, 100);           // seule la commande payée
+  assertEquals(s.confirmed_sales, 4);            // 1 commande Stars payée + 3 paiements confirmés
+  assertEquals(s.margin_usd, null);              // aucun revenu en $ : aucune marge inventée (pas de conversion €→$)
+});

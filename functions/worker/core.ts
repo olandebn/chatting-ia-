@@ -8,13 +8,13 @@ import type { Delivery, MediaItem } from "./actions.ts";
 import type { Msg } from "./understand.ts";
 import { memoryPromptLines, memoryRow, parseMemory, sameMemory, updateMemory } from "./memory.ts";
 import { budgetAllows, circuitAfter, circuitAllows, dayStartUtc, MAX_QUEUE_HOURS, parsePrice, type ProviderState, usageRow } from "./budget.ts";
-import { type Reservation, reserveCall, settleReservation, type UsageStore } from "./reservation.ts";
+import { liveSince, type Reservation, reserveCall, settleReservation, type UsageStore } from "./reservation.ts";
 import { nextStatus, type ContactStatus } from "./commercial.ts";
 import { isAuthorizedTestChat, presentStarsOffer, type StarOffer, starsActiveFor } from "./stars.ts";
 import { annotateForModel } from "./truth.ts";
 import { abortError, deferWhileSending, isAbort, outboundBoundary, reconcileStale, STALE_SENDING_MS, telegramCall, type UncertainSend } from "./send_state.ts";
 import type { QueueSample } from "./queue_metrics.ts";
-import { budgetDecision, parseProfitSettings, softOfferDue } from "./profit.ts";
+import { budgetDecision, ContactBudgetReached, contactRankAllows, parseProfitSettings, softOfferDue } from "./profit.ts";
 
 export const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -401,6 +401,18 @@ const usageStore: UsageStore = {
     if (error) console.error("ai_usage settle", error.message);
   },
 };
+
+/** Rang d'une réservation parmi les appels du contact (réussis + réservations vivantes) depuis sa dernière réactivation.
+ *  Sans réservation (télémétrie en panne) : appels réussis + 1. null si la lecture échoue. */
+async function contactRank(chat: any, usageId: number | null): Promise<number | null> {
+  let q = db.from("ai_usage").select("id", { count: "exact", head: true }).eq("chat_id", chat.id)
+    .or(`outcome.eq.ok,and(outcome.eq.reserved,created_at.gte."${liveSince(Date.now())}")`);
+  if (chat.ai_budget_reset_at) q = q.gt("created_at", chat.ai_budget_reset_at);
+  if (usageId) q = q.lte("id", usageId);
+  const { count, error } = await q;
+  if (error || count === null) return null;
+  return usageId ? count : count + 1;
+}
 
 /** Somme du coût estimé du jour, paginée (l'API renvoie au plus 1 000 lignes par requête). null si la lecture échoue. */
 async function usdToday(userId: string, dayStart: string): Promise<number | null> {
@@ -925,7 +937,7 @@ function buildDeps(a: Account, chat: any, mode: string, reply: { id: number; cre
   };
   return {
     replyId,
-    async llm(guidance) {
+    async llm(guidance, opts) {
       const primaryName = (await cfg("ai_provider")) || "anthropic";
       // Disjoncteur : après une erreur de crédit ou de clé, aucun appel tant qu'il est ouvert (pas de boucle coûteuse).
       const { data: pst } = await db.from("ai_provider_state").select("open_until,consecutive_failures,last_category").eq("provider", primaryName).maybeSingle();
@@ -935,6 +947,16 @@ function buildDeps(a: Account, chat: any, mode: string, reply: { id: number; cre
       const q = await reserveAiCall(a, chat, replyId, primaryName);
       if (!q.ok) throw new ProviderUnavailable("provider_error", q.reason!, [], q.retry ? "telemetry" : "budget", q.until);
       const usageId = q.usageId;
+      // Plafond du contact (mode actif) : rang de cette réservation parmi ses appels réussis et réservations vivantes
+      // depuis la dernière réactivation. Deux tours simultanés à la limite : un seul passe. Comptage impossible : on attend.
+      if (opts?.contactCap) {
+        const rank = await contactRank(chat, usageId);
+        if (rank === null || !contactRankAllows(rank, opts.contactCap)) {
+          if (usageId) await usageStore.settleIfReserved(usageId, rank === null ? "released" : "refused", rank === null ? "count_failed" : "contact_budget");
+          if (rank === null) throw new ProviderUnavailable("provider_error", "Comptage des appels du contact indisponible : réponse différée", [], "telemetry", new Date(Date.now() + 5 * 60_000).toISOString());
+          throw new ContactBudgetReached(`Budget IA par contact atteint : ${rank - 1} appels IA sans achat (limite ${opts.contactCap})`);
+        }
+      }
       // Toute sortie, normale ou non, clôt la réservation : « ok » si l'appel a été journalisé, sinon libérée (finally).
       let failed = true;
       let r: Awaited<ReturnType<typeof generateWithFallback>>;

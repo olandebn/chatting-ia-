@@ -6,7 +6,7 @@ import { COMMERCIAL_INTENTS, type IntentResult, qualityFix } from "./v4.ts";
 import { ProviderUnavailable } from "./providers.ts";
 import { type CommercialState, detectRefusal, isAckOnly, nextStatus, offerAllowed, type Refusal, refusalAck } from "./commercial.ts";
 import { classifyNoPay } from "./nopay.ts";
-import { type BudgetVerdict, mentionsPaidContent, type Qualification, qualifyCommercial, SOFT_OFFER_GUIDANCE } from "./profit.ts";
+import { type BudgetVerdict, ContactBudgetReached, mentionsPaidContent, type Qualification, qualifyCommercial, SOFT_OFFER_GUIDANCE, turnShowsInterest } from "./profit.ts";
 import { offerSellable, offerText, type PresentResult, type StarOffer } from "./stars.ts";
 import { conversationFacts, type Facts, finalCheck, matchSpec, SPEC_LABEL } from "./truth.ts";
 import type { PhotoSpec } from "./understand.ts";
@@ -336,7 +336,8 @@ export type ActionLog = {
 
 export interface Deps {
   replyId: number;
-  llm(guidance: string[]): Promise<string | null>;
+  /** contactCap : plafond d'appels du contact re-vérifié à la réservation (mode actif) ; lève ContactBudgetReached au-delà. */
+  llm(guidance: string[], opts?: { contactCap?: number | null }): Promise<string | null>;
   offer(intent: IntentResult): Promise<{ text: string; linkIds: number[] } | null>;
   /** operationId : intention d'envoi déjà réservée (le texte exact y est enregistré avant l'appel Telegram). */
   sendText(text: string, operationId?: string): Promise<{ message_id: number }>;
@@ -437,21 +438,31 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
   if (text) await d.track("ai_call_avoided", { reason: plan.avoidedReason ?? (isOffer ? "offer_text" : "fixed_text") });
   // Budget IA par contact : contrôlé juste avant l'appel au modèle (les réponses sans modèle ne coûtent rien).
   // Un intérêt clair dans ce lot (prix, achat) l'emporte : la réponse part, l'offre exacte a priorité.
-  const clearInterest = plan.context === "commercial_interest" || ["interested", "price_question", "customer"].includes(plan.qualification);
+  // Seul un intérêt exprimé dans CE lot passe outre (le statut « Intéressé » élargit la limite, il ne la supprime pas).
+  const clearInterest = plan.context === "commercial_interest" || plan.qualification === "customer"
+    || (["interested", "price_question"].includes(plan.qualification) && turnShowsInterest(plan.analysis.raw, plan.analysis.intent.intent, !!s.offerPending));
+  const budgetDetail = () => ({ reason: s.budget?.reason ?? null, limit_calls: s.budget?.limitCalls ?? null, limit_usd: s.budget?.limitUsd ?? null, qualification: plan.qualification });
+  const suspendForBudget = async (reason: string) => {
+    const r = d.suspendBudget ? await d.suspendBudget(reason) : { cancelled: 0 };
+    await d.log({ ...base, operation_id: `${d.replyId}:SUSPEND_AI_BUDGET`, action: "SUSPEND_AI_BUDGET", status: "executed", detail: { ...budgetDetail(), reason, cancelled: r.cancelled } });
+    await d.track("ai_call_avoided", { reason: "budget_suspended" });
+    return { outcome: "skipped" as const, text: null, plan, reason: `IA suspendue (À examiner) : ${reason}` };
+  };
   if (!text && s.budget && s.budget.verdict !== "allow" && !clearInterest) {
-    const detail = { reason: s.budget.reason, limit_calls: s.budget.limitCalls, limit_usd: s.budget.limitUsd, qualification: plan.qualification };
-    if (s.budget.verdict === "suspend") {
-      const r = d.suspendBudget ? await d.suspendBudget(s.budget.reason ?? "Budget IA par contact atteint") : { cancelled: 0 };
-      await d.log({ ...base, operation_id: `${d.replyId}:SUSPEND_AI_BUDGET`, action: "SUSPEND_AI_BUDGET", status: "executed", detail: { ...detail, cancelled: r.cancelled } });
-      await d.track("ai_call_avoided", { reason: "budget_suspended" });
-      return { outcome: "skipped", text: null, plan, reason: `IA suspendue (À examiner) : ${s.budget.reason}` };
-    }
-    await d.track("budget_would_suspend", detail); // simulation : rien ne change pour le contact
+    if (s.budget.verdict === "suspend") return await suspendForBudget(s.budget.reason ?? "Budget IA par contact atteint");
+    await d.track("budget_would_suspend", budgetDetail()); // simulation : rien ne change pour le contact
   }
+  // Mode actif : la réservation de l'appel re-vérifie le plafond du contact (deux tours simultanés ne le dépassent pas).
+  const contactCap = s.budget?.enforce && !clearInterest ? s.budget.limitCalls : null;
   if (!text) {
     let generated: string | null = null;
     try {
-      generated = await d.llm(plan.guidance);
+      try {
+        generated = await d.llm(plan.guidance, contactCap !== null ? { contactCap } : undefined);
+      } catch (e) {
+        if (e instanceof ContactBudgetReached) return await suspendForBudget(e.reason);
+        throw e;
+      }
       if (generated) {
         let q = qualityFix(generated, recentAiWide, { maxEmojis: s.maxEmojis });
         if (!q.text && (q.issues.includes("near_duplicate") || q.issues.includes("empty_after_fix"))) {
