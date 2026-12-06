@@ -3,7 +3,7 @@
 // Ce module reconstruit les FAITS à partir de l'historique (envois réellement confirmés, demandes non satisfaites,
 // « je n'ai rien reçu », annonces fausses) et choisit un média qui correspond vraiment à la demande.
 import { UB } from "./wordboundary.ts";
-import { isSystemFallback, type MediaItem, photoClaimKinds } from "./actions.ts";
+import { isSystemFallback, type MediaItem, photoClaimKinds, voiceClaim } from "./actions.ts";
 import { analyzeBatch, type Msg, type PhotoSpec, SPEC_RE } from "./understand.ts";
 import { isShortReply } from "./v4.ts";
 
@@ -20,6 +20,7 @@ export function isFalsePhotoClaim(m: Msg, hadRealMedia = false): boolean {
   if (m.role !== "ai" || isRealMedia(m)) return false;
   const t = String(m.text ?? "");
   if (isSystemFallback(t)) return false;
+  if (voiceClaim(t, false)) return false; // « Tiens 🎤 » annonce un vocal, pas une photo (signalé à part)
   // Sans contexte : formules explicites (« je te l'ai envoyée », « voici la photo »), promesses (« je te la renvoie »),
   // et « voilà », « tiens » seulement quand c'est tout le message (« voila 🤭 »).
   const strict = photoClaimKinds(t, false);
@@ -92,16 +93,24 @@ export function matchSpec(items: MediaItem[], spec: PhotoSpec[]): { items: Media
 
 // ---------- Historique transmis au modèle ----------
 export const FALSE_CLAIM_NOTE = "[NOTE SYSTÈME : ce message annonçait une photo, mais AUCUNE photo n'est partie.]";
+export const FALSE_VOICE_NOTE = "[NOTE SYSTÈME : ce message annonçait un vocal, mais AUCUN vocal n'est parti : tu ne peux pas envoyer de vocal.]";
+/** Message de l'IA qui annonce un vocal (aucun vocal ne part jamais). */
+export function isFalseVoiceClaim(m: Msg): boolean {
+  if (m.role !== "ai" || isRealMedia(m)) return false;
+  const t = String(m.text ?? "");
+  return !isSystemFallback(t) && voiceClaim(t, false);
+}
 /** Annote les annonces fausses pour que le modèle ne les prenne pas pour des faits. */
 export function annotateForModel(m: Msg, hadRealMedia = false): string {
-  return isFalsePhotoClaim(m, hadRealMedia) ? `${m.text} ${FALSE_CLAIM_NOTE}` : m.text;
+  if (isFalsePhotoClaim(m, hadRealMedia)) return `${m.text} ${FALSE_CLAIM_NOTE}`;
+  return isFalseVoiceClaim(m) ? `${m.text} ${FALSE_VOICE_NOTE}` : m.text;
 }
 
 // ---------- Notes internes jamais envoyées ----------
 // L'historique transmis au modèle contient des annotations (FALSE_CLAIM_NOTE, marqueurs de média). Le modèle peut les recopier :
 // vu en production le 5 déc. 2026 (« … [NOTE SYSTÈME : ce message annonçait une photo, mais AUCUNE photo n'est partie.] »).
 const INTERNAL_NOTE = /\s*\[\s*(?:NOTE\s+SYST[ÈEÉ]ME|SYST[ÈEÉ]ME|SYSTEM|NOTE\s+INTERNE)\b[^\]]*(?:\]|$)/giu;
-const LEADING_MEDIA_TAG = /^\s*\[(?:Photo envoyée|Vidéo envoyée|Aperçu(?: envoyé)?|Média payant[^\]]*|photo|vid[ée]o(?: ronde)?)\]\s*/iu;
+const LEADING_MEDIA_TAG = /^\s*\[(?:Photo envoyée|Vidéo envoyée|Aperçu(?: envoyé)?|Média payant[^\]]*|photo|vid[ée]o(?: ronde)?|message vocal|vocal|audio)\]\s*/iu;
 /** Retire d'une réponse du modèle toute note interne et tout marqueur de média recopié. null si plus rien. */
 export function stripInternalNotes(text: string | null): string | null {
   if (!text) return text;

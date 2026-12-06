@@ -1,6 +1,6 @@
 // Relais IA V4 — moteur de tour de conversation : décision (pure) + exécution (dépendances injectées).
 // Aucune dépendance réseau ici : core.ts fournit Telegram, la base et les fournisseurs IA ; les tests fournissent des mocks.
-import { type Action, type Delivery, freeMediaStatus, type MediaItem, operationId, pickFallback, pickFreeMedia, validateAction, validateClaims, FALLBACKS } from "./actions.ts";
+import { type Action, type Delivery, freeMediaStatus, type MediaItem, operationId, pickFallback, pickFreeMedia, validateAction, validateClaims, voiceClaim, voiceTalk, FALLBACKS } from "./actions.ts";
 import { analyzeBatch, type Analysis, isIdentityQuestion, type Msg } from "./understand.ts";
 import { COMMERCIAL_INTENTS, type IntentResult, qualityFix } from "./v4.ts";
 import { ProviderUnavailable } from "./providers.ts";
@@ -60,6 +60,7 @@ export type Plan = {
   avoidedReason: string | null;     // pourquoi aucun appel IA n'est nécessaire
   facts: Facts | null;              // ce qui a réellement été envoyé / demandé / signalé dans la discussion
   photoTalk: boolean;               // la discussion porte sur une photo : « voilà », « tiens » sont des annonces
+  voiceTalk: boolean;               // la discussion porte sur un vocal (aucun vocal ne part jamais)
   honestNotSent: boolean;           // le contact n'a rien reçu et rien n'est parti : on le reconnaît
   suspend: { kind: string; reason: string } | null; // V6 Pas paye : refus commercial explicite, IA suspendue, aucun envoi
   qualification: Qualification;    // état commercial lu dans ce lot (intérêt, prix, hésitation, neutre, refus…)
@@ -86,7 +87,7 @@ const SAFE: Record<string, string> = {
 
 export function decideTurn(s: TurnState): Plan {
   const a = analyzeBatch(s.batch, s.recent);
-  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null, refusal: null, statusEvent: null, starsOffer: null, avoidedReason: null, facts: null, photoTalk: false, honestNotSent: false, suspend: null, qualification: "neutral", softOffer: false };
+  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null, refusal: null, statusEvent: null, starsOffer: null, avoidedReason: null, facts: null, photoTalk: false, voiceTalk: false, honestNotSent: false, suspend: null, qualification: "neutral", softOffer: false };
   const vctx = {
     paymentConfirmed: s.confirmedPayments.length > 0, confirmedPaymentIds: s.confirmedPayments.map((p) => p.id),
     safetyHigh: a.safety.level === "high", underage: s.underageHistory || a.safety.categories.includes("minor"),
@@ -173,6 +174,10 @@ export function decideTurn(s: TurnState): Plan {
   // « de devant », « dans le miroir » juste après une demande non satisfaite : c'est la précision de cette demande.
   const pendingFollowUp = (a.followUp || a.photoSpec.length > 0) && !!facts.pendingRequest;
   plan.photoTalk = a.media === "photo" || a.notReceived || pendingFollowUp || facts.falseClaims > 0 || !!facts.pendingRequest;
+  // Vocal demandé, ou annoncé à tort juste avant : le modèle est prévenu qu'il ne peut pas en envoyer.
+  const voiceLie = s.recent.slice(-6).some((m) => m.role === "ai" && voiceClaim(m.text, false));
+  plan.voiceTalk = voiceTalk(s.batch.map((m) => m.text)) || voiceLie;
+  if (plan.voiceTalk) plan.guidance.push(`FAIT SYSTÈME : tu ne peux envoyer AUCUN message vocal ni audio ici, seulement du texte${voiceLie ? " (un de tes messages précédents en annonçait un : il n'est jamais parti)" : ""}. Ne dis jamais que tu envoies, enregistres ou as envoyé un vocal ; si on t'en demande un, dis simplement que tu restes à l'écrit.`);
   if (facts.falseClaims > 0) {
     plan.guidance.push(`FAIT SYSTÈME : ${facts.falseClaims} de tes messages précédents annonçaient ou promettaient une photo (« voilà », « je te la renvoie »…), mais AUCUNE photo n'est partie. Ne dis jamais qu'une photo est partie ou a été reçue, ne dis pas de regarder plus haut, ne promets pas de l'envoyer ou de la renvoyer.`);
   }
@@ -500,6 +505,7 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
       photoContext: plan.photoTalk || plan.context === "media_request", receiptConfirmed: plan.analysis.receivedConfirmed,
       realMediaSent: !!plan.facts?.hadRealMedia && (plan.facts?.nonReceiptCount ?? 0) === 0,
       callContext: !!(plan.analysis.call || plan.analysis.meeting),
+      voiceContext: plan.voiceTalk,
     };
     const v = validateClaims(text, ctx);
     if (v.violations.length) {
@@ -507,14 +513,17 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
       await d.log({ ...base, operation_id: null, action: "SEND_TEXT", status: "refused", error: `Affirmation non confirmée bloquée : ${v.violations.join(", ")}`, detail: { blocked_text: text.slice(0, 300) } });
       // Après une fausse annonce de photo, le sujet EST la photo : « voilà », « tiens », « c'est en route » désignent un envoi.
       // Le reste du message et la régénération sont donc revalidés dans ce contexte (sinon « Voilà 🤭 » passait).
+      // Même chose après un faux vocal : « voilà », « tiens », « je te l'envoie » désignent alors le vocal.
       const photoBlocked = v.violations.some((x) => x.startsWith("photo") || x === "preview_referenced");
-      const ctx2 = photoBlocked ? { ...ctx, photoContext: true } : ctx;
-      text = v.text && (!photoBlocked || !validateClaims(v.text, ctx2).violations.length) ? v.text : null;
+      const voiceBlocked = v.violations.includes("voice_sent");
+      const ctx2 = { ...ctx, photoContext: ctx.photoContext || photoBlocked, voiceContext: ctx.voiceContext || voiceBlocked };
+      text = v.text && (!(photoBlocked || voiceBlocked) || !validateClaims(v.text, ctx2).violations.length) ? v.text : null;
       if (!text && !media) {
         // Une seule régénération avec la raison du refus ; jamais de formule creuse sans rapport.
-        const again = await llm([...plan.guidance, "Ta réponse précédente annonçait ou promettait quelque chose qui n'a pas eu lieu ou qui est impossible (photo, lien, appel…). Réécris-la sans rien annoncer ni promettre : réponds simplement et honnêtement à la personne."]).catch(() => null);
+        const again = await llm([...plan.guidance, "Ta réponse précédente annonçait ou promettait quelque chose qui n'a pas eu lieu ou qui est impossible (photo, vocal, vidéo, lien, appel…). Réécris-la sans rien annoncer ni promettre : réponds simplement et honnêtement à la personne."]).catch(() => null);
         const v2 = again ? validateClaims(qualityFix(again, recentAi, { maxEmojis: s.maxEmojis }).text ?? "", ctx2) : null;
-        text = v2 && !v2.violations.length && v2.text ? v2.text : plan.fallback ? pickFallback(plan.fallback, recentAi) : null;
+        const fb = plan.fallback ?? (voiceBlocked ? "no_voice" : null);
+        text = v2 && !v2.violations.length && v2.text ? v2.text : fb ? pickFallback(fb, recentAi) : null;
       }
     }
   }
