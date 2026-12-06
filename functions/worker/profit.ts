@@ -120,6 +120,13 @@ export type SoftOfferCtx = {
   offersAvailable: boolean;  // au moins un lien de paiement ou une offre active configurée
 };
 
+/** Tentatives d'évocation au plus : au-delà, plus jamais, même si le modèle n'a rien mentionné. */
+export const SOFT_OFFER_MAX_ATTEMPTS = 3;
+/** Évocation épuisée : faite une fois (le texte envoyé mentionne les contenus payants) ou tentée le nombre maximal de fois. */
+export function softOfferSpent(attempts: { detail: unknown }[]): boolean {
+  return attempts.length >= SOFT_OFFER_MAX_ATTEMPTS || attempts.some((a) => (a.detail as { mentioned?: unknown } | null)?.mentioned === true);
+}
+
 /** Vrai si, sur ce tour, l'assistante peut mentionner une fois qu'elle a des contenus payants (sans prix ni lien). */
 export function softOfferDue(p: ProfitSettings, c: SoftOfferCtx): boolean {
   if (!p.softOfferEnabled || c.softOfferDone || c.offersPresented > 0) return false;

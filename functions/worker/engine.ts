@@ -92,6 +92,9 @@ export function sellableOf(s: TurnState) {
   return sellableFacts(s.offerLinks ?? [], s.catalog, s.starsEnabled ? (s.starOffers ?? []).filter((o) => o.active) : []);
 }
 
+/** Intentions d'une discussion ordinaire, seules compatibles avec l'évocation unique des contenus payants. */
+const SOFT_OFFER_INTENTS = ["small_talk", "compliment", "humor", "light_flirt"];
+
 export function decideTurn(s: TurnState): Plan {
   const a = analyzeBatch(s.batch, s.recent);
   const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null, refusal: null, statusEvent: null, starsOffer: null, avoidedReason: null, facts: null, photoTalk: false, voiceTalk: false, honestNotSent: false, suspend: null, qualification: "neutral", softOffer: false };
@@ -336,7 +339,9 @@ export function decideTurn(s: TurnState): Plan {
   // (aucun appel en plus), jamais pendant une demande de média, un sujet de paiement, un refus ou une situation sensible.
   const quietTurn = (plan.context === "normal" || plan.context === "flirt") && !plan.wantsOffer && !plan.starsOffer && !plan.fixedText
     && !plan.actions.length && !a.call && !a.meeting && !a.whatsapp && !vctx.underage && !cs.optout && !cs.doNotContact && !s.declined
-    && !s.confirmedPayments.length && ["neutral", "hesitant"].includes(plan.qualification);
+    && !s.confirmedPayments.length && ["neutral", "hesitant"].includes(plan.qualification)
+    // Discussion vraiment ordinaire : jamais pendant une demande de photo, vidéo ou vocal, ni quand un repli est prévu.
+    && SOFT_OFFER_INTENTS.includes(intent) && !plan.photoTalk && !plan.voiceTalk && !plan.fallback;
   if (s.softOffer && quietTurn) { plan.softOffer = true; plan.guidance.push(SOFT_OFFER_GUIDANCE); }
   return plan;
 }
