@@ -97,6 +97,20 @@ export function annotateForModel(m: Msg, hadRealMedia = false): string {
   return isFalsePhotoClaim(m, hadRealMedia) ? `${m.text} ${FALSE_CLAIM_NOTE}` : m.text;
 }
 
+// ---------- Notes internes jamais envoyées ----------
+// L'historique transmis au modèle contient des annotations (FALSE_CLAIM_NOTE, marqueurs de média). Le modèle peut les recopier :
+// vu en production le 5 déc. 2026 (« … [NOTE SYSTÈME : ce message annonçait une photo, mais AUCUNE photo n'est partie.] »).
+const INTERNAL_NOTE = /\s*\[\s*(?:NOTE\s+SYST[ÈEÉ]ME|SYST[ÈEÉ]ME|SYSTEM|NOTE\s+INTERNE)\b[^\]]*(?:\]|$)/giu;
+const LEADING_MEDIA_TAG = /^\s*\[(?:Photo envoyée|Vidéo envoyée|Aperçu(?: envoyé)?|Média payant[^\]]*|photo|vid[ée]o(?: ronde)?)\]\s*/iu;
+/** Retire d'une réponse du modèle toute note interne et tout marqueur de média recopié. null si plus rien. */
+export function stripInternalNotes(text: string | null): string | null {
+  if (!text) return text;
+  let t = text, prev = "";
+  while (t !== prev) { prev = t; t = t.replace(INTERNAL_NOTE, " ").replace(LEADING_MEDIA_TAG, ""); }
+  t = t.replace(/[ 	]{2,}/g, " ").trim();
+  return t || null;
+}
+
 // ---------- Contrôle qualité final ----------
 const FILLER = /^(?:dis[- ]m'en (?:un peu )?plus|je t'[ée]coute|ah oui \? raconte|raconte(?:[- ]moi)?)[\s.!?…]*$/iu;
 export type FinalCheck = { text: string | null; issues: string[] };
