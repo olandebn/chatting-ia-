@@ -326,6 +326,16 @@ Deno.serve(async (req) => {
   }
   try {
     // Paiements Telegram Stars (pré-validation, paiement confirmé, média payant acheté, remboursement).
+    // Paiement confirmé : réponse immédiate à Telegram, enregistrement + livraison en arrière-plan
+    // (un pack de 12 photos prend ~30 s ; Telegram ne doit pas couper la requête au milieu de la livraison).
+    // La pré-validation reste synchrone : Telegram attend sa réponse dans les 10 s.
+    const pm = u.message ?? u.business_message;
+    // deno-lint-ignore no-explicit-any
+    const rt = (globalThis as any).EdgeRuntime;
+    if (pm?.successful_payment && rt?.waitUntil) {
+      rt.waitUntil(handleStarsUpdate(u).catch((e) => console.error("stars payment", e)));
+      return new Response("ok");
+    }
     if (await handleStarsUpdate(u)) return new Response("ok");
     await logPaymentDiagnostics(u);
     if (u.business_connection) await handleConnection(u.business_connection);

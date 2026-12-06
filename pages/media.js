@@ -390,7 +390,7 @@ async function productsTab(body) {
   let offers, items;
   try {
     [offers, { items }] = await Promise.all([
-      q(sb.from("star_offers").select(PRODUCT_COLS).order("star_count").order("id")),
+      q(sb.from("star_offers").select(PRODUCT_COLS).eq("archived", false).order("star_count").order("id")),
       mediaCatalogCall({ action: "list" }),
     ]);
   } catch (e) { body.innerHTML = errorState("Produits indisponibles : " + e.message, "retry"); $("#retry").addEventListener("click", () => productsTab(body)); return; }

@@ -115,7 +115,7 @@ function salesPanel(paid, stars, profit, s) {
 async function offersTab(body) {
   const okLinks = !!state.overview.plan?.buy;
   const [offers, media, links] = await Promise.all([
-    q(sb.from("star_offers").select("id,title,description,star_count,delivery,active,adult_only,required_media,star_offer_media(media_id,position)").order("star_count")).catch(() => null),
+    q(sb.from("star_offers").select("id,title,description,star_count,delivery,active,adult_only,required_media,star_offer_media(media_id,position)").eq("archived", false).order("star_count")).catch(() => null),
     q(sb.from("media_items").select("id,storage_path,tier,caption,description,active").eq("tier", "paid").order("id")).catch(() => []),
     q(sb.from("links").select("*").order("created_at", { ascending: false })),
   ]);
