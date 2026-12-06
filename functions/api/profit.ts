@@ -25,9 +25,12 @@ function num(v: unknown, field: string, o: { int?: boolean; min: number; max: nu
   return n;
 }
 
-export function validateProfitSettings(b: Record<string, unknown>): ProfitSettingsRow {
+/** current : mode enregistré. Passer en « on » exige une confirmation explicite (confirm_active === true) :
+ *  ni un formulaire pré-rempli, ni un appel incomplet ne peuvent activer les suspensions automatiques par accident. */
+export function validateProfitSettings(b: Record<string, unknown>, current: string | null = null): ProfitSettingsRow {
   const mode = b.contact_budget_mode;
   if (mode !== "off" && mode !== "simulate" && mode !== "on") throw new Error("Mode du budget par contact : off, simulate ou on");
+  if (mode === "on" && current !== "on" && b.confirm_active !== true) throw new Error("Activation du mode actif non confirmée : rien n'a été modifié");
   if (typeof b.soft_offer_enabled !== "boolean") throw new Error("Évocation des offres : vrai/faux attendu");
   const maxCalls = num(b.contact_max_calls, "Appels IA max par contact", { int: true, min: 1, max: 10000, nullable: true });
   const maxUsd = num(b.contact_max_usd, "Budget IA max par contact ($)", { min: 0.0001, max: 100, nullable: true });

@@ -230,7 +230,9 @@ Deno.serve(async (req) => {
       case "profit_settings_save": {
         if (!(await isAdmin(uid))) return json({ error: "Accès refusé : réservé aux administrateurs" }, 403);
         let patch;
-        try { patch = validateProfitSettings(body); } catch (e) { return json({ error: (e as Error).message }, 400); }
+        const { data: cur, error: ce } = await db.from("bot_settings").select("contact_budget_mode").eq("user_id", uid).maybeSingle();
+        if (ce) throw new Error(ce.message);
+        try { patch = validateProfitSettings(body, (cur as any)?.contact_budget_mode ?? null); } catch (e) { return json({ error: (e as Error).message }, 400); }
         const { data, error } = await db.from("bot_settings").update({ ...patch, updated_at: new Date().toISOString() }).eq("user_id", uid).select(PROFIT_COLUMNS).maybeSingle();
         if (error) throw new Error(error.message);
         if (!data) return json({ error: "Réglages introuvables pour ce compte" }, 404);
