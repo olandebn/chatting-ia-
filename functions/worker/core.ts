@@ -14,7 +14,7 @@ import { isAuthorizedTestChat, presentStarsOffer, type StarOffer, starsActiveFor
 import { annotateForModel } from "./truth.ts";
 import { abortError, deferWhileSending, isAbort, outboundBoundary, reconcileStale, STALE_SENDING_MS, telegramCall, type UncertainSend } from "./send_state.ts";
 import type { QueueSample } from "./queue_metrics.ts";
-import { budgetDecision, ContactBudgetReached, contactRankAllows, parseProfitSettings, softOfferDue } from "./profit.ts";
+import { budgetDecision, ContactBudgetReached, contactRankAllows, parseProfitSettings, SOFT_OFFER_MAX_ATTEMPTS, softOfferDue, softOfferSpent } from "./profit.ts";
 import { budgetOfferEligibility, budgetOfferOperationId, budgetOfferRequest } from "./budget_offer.ts";
 
 export const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -893,7 +893,7 @@ async function loadProfit(a: Account, chat: any, st: TurnState): Promise<Pick<Tu
     db.from("messages").select("id", { count: "exact", head: true }).eq("chat_id", chat.id).eq("role", "contact"),
     db.from("funnel_events").select("id", { count: "exact", head: true }).eq("chat_id", chat.id).in("kind", ["offer_presented", "stars_offer_presented"]),
     db.from("star_orders").select("status").eq("chat_id", chat.id).limit(200),
-    db.from("funnel_events").select("id").eq("chat_id", chat.id).eq("kind", "soft_offer_attempt").limit(1).maybeSingle(),
+    db.from("funnel_events").select("detail").eq("chat_id", chat.id).eq("kind", "soft_offer_attempt").limit(SOFT_OFFER_MAX_ATTEMPTS),
     db.from("links").select("id,price_label").eq("user_id", a.user_id).eq("active", true).limit(50),
     db.from("payments").select("id").eq("chat_id", chat.id).eq("status", "confirmed").limit(1).maybeSingle(),
   ]);
@@ -914,7 +914,7 @@ async function loadProfit(a: Account, chat: any, st: TurnState): Promise<Pick<Tu
   return {
     budget: p.mode === "off" ? null : budgetDecision(p, { calls: rows.length, usd, confirmedPurchase: purchased, interest }),
     softOffer: softOfferDue(p, {
-      contactMessages: contactCount.count ?? 0, offersPresented, softOfferDone: !!softEv.data, status: cs.status,
+      contactMessages: contactCount.count ?? 0, offersPresented, softOfferDone: softOfferSpent((softEv.data ?? []) as { detail: unknown }[]), status: cs.status,
       optout: cs.optout, declined: st.declined, underage: st.underageHistory, purchased, offersAvailable,
     }),
   };

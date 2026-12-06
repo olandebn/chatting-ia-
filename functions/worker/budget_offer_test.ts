@@ -100,7 +100,7 @@ Deno.test("évocation commerciale : une seule fois après 6 messages, sans prix 
   // Moteur : l'évocation n'est ajoutée qu'à un tour ordinaire, jamais à une demande de prix (l'offre exacte part alors).
   const at = new Date().toISOString();
   const st = (text: string): TurnState => ({
-    mode: "auto", batch: [{ role: "contact", text, at }], recent: [{ role: "contact", text, at }],
+    mode: "auto", batch: [{ role: "contact", text, at }], recent: [{ role: "contact", text: "salut", at }, { role: "ai", text: "Coucou !", at }, { role: "contact", text, at }],
     freeMediaEnabled: false, catalog: [], deliveries: [], declined: false, underageHistory: false, confirmedPayments: [],
     handoffOpen: false, maxEmojis: 2, commercial: { status: "ACTIVE", optout: false, doNotContact: false, declinedOfferIds: [] },
     offerPending: false, lastOfferId: null, softOffer: true,

@@ -204,6 +204,9 @@ export type ClaimContext = {
 const CALL_ACCEPT = new RegExp(String.raw`\b(?:pourquoi pas|[çc]a me va|avec plaisir|carr[ée]ment|on (?:peut|pourrait|va) (?:faire|essayer|s'appeler)|tu veux qu'on (?:essaie|s'appelle)|appel (?:vocal|vid[ée]o) ici|je (?:n'ai|n'avais) pas (?:entendu|vu)|(?:pas|plus) branch[ée]e|j'[ée]tais (?:occup[ée]e|pas l[àa])|pas de cam[ée]ra|juste des (?:photos et des )?voix|on se (?:voit|retrouve)|je (?:serai|suis) dispo)\b`, "iu");
 export type ClaimResult = { text: string; violations: ClaimKind[] };
 
+/** Teaser d'un envoi : « un petit bonus spécial pour toi », « une surprise rien que pour toi », « ton cadeau ». */
+const GIFT_TEASER = /\b(?:bonus|cadeaux?|surprises?|r[ée]compenses?|gâteries?)\b[^.!?]{0,40}(?:pour toi|rien que|juste pour|sp[ée]cial)|\b(?:ton|ta|tes) (?:petit |petite )?(?:bonus|cadeau|surprise|r[ée]compense)\b/iu;
+
 function sentences(t: string): string[] {
   return t.split(/(?<=[.!?…])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
 }
@@ -234,6 +237,13 @@ export function validateClaims(text: string, c: ClaimContext): ClaimResult {
     // « délivré / débloqué » n'est jamais affirmé par l'IA : la livraison est un fait système.
     return ok;
   });
+  // Annonce de média retirée : la phrase « cadeau / bonus / surprise pour toi » qui l'accompagnait annonçait ce même
+  // média, qui ne part pas. Elle est retirée aussi (sinon le contact attend quelque chose qui n'arrivera pas).
+  const media0 = c.photoAttached || c.videoAttached;
+  const mediaBlocked = ["photo_sent", "photo_promise", "video_sent", "voice_sent", "preview_referenced"].some((k) => violations.has(k as ClaimKind));
+  if (!media0 && mediaBlocked) {
+    for (let i = kept.length - 1; i >= 0; i--) if (GIFT_TEASER.test(kept[i])) { kept.splice(i, 1); violations.add("photo_promise"); }
+  }
   // Offre inventée (produit ou prix absent du catalogue actif) ou préparation annoncée sans média réel :
   // tout le message est écarté (le reste s'appuie dessus : « reste patient », « tu vas adorer »).
   const media = c.photoAttached || c.videoAttached;
