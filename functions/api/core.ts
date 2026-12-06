@@ -106,6 +106,7 @@ export function accountBlockReason(a: Account): string | null {
 
 export function effectiveMode(chat: any, settings: any): string {
   if (chat.ai_stopped) return "off";
+  if (chat.ai_suspended) return "off"; // V6 « Pas payé » : seul le propriétaire peut réactiver
   return chat.mode_override ?? settings?.mode ?? "observation";
 }
 

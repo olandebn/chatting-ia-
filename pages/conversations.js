@@ -1,7 +1,7 @@
 // Conversations (3 colonnes) et Contacts (CRM).
 // Règle : un média n'est présenté « envoyé » que si Telegram l'a confirmé (statut serveur + n° de message Telegram).
-import { sb, state, q, api, fail, previewSalesCall, mediaCatalogCall, MODES, MODE_KEYS, CONTACT_STATUSES, ORDER_STATUSES, ORDER_TONES, PAID_STATUSES, chatStatus, isAdmin, money } from "../core.js";
-import { $, $$, esc, icon, toast, nf, fmtDate, pageHeader, emptyState, loadingState, alertBox, badge, avatar, searchInput, segmented, bindSegmented, confirmDialog, dataTable, busy } from "../ui.js";
+import { sb, state, q, api, fail, previewSalesCall, mediaCatalogCall, MODES, MODE_KEYS, CONTACT_STATUSES, ORDER_STATUSES, ORDER_TONES, PAID_STATUSES, chatStatus, isAdmin, money, OWNER_CATEGORIES } from "../core.js";
+import { $, $$, esc, icon, toast, nf, fmtDate, pageHeader, emptyState, loadingState, alertBox, badge, avatar, searchInput, segmented, bindSegmented, confirmDialog, dataTable, busy, promptDialog } from "../ui.js";
 
 // ---------- CRM : fiches, achats suivis, rôles ----------
 // Les montants saisis à la main ne sont JAMAIS présentés comme des paiements vérifiés.
@@ -85,7 +85,7 @@ function threadHtml(msgs, actions, title) {
 }
 
 // ---------- Page Conversations ----------
-const FILTERS = [["toutes", "Toutes"], ["non-lues", "Non lues"], ["intervention", "Intervention"], ["erreurs", "Erreurs"], ["offres", "Ont demandé une offre"]];
+const FILTERS = [["toutes", "Toutes"], ["non-lues", "Non lues"], ["intervention", "Intervention"], ["erreurs", "Erreurs"], ["offres", "Ont demandé une offre"], ["pas-paye", "Pas payé"]];
 const OFFER_STATUSES = ["INTERESTED", "OFFER_SENT", "OFFER_DECLINED", "CUSTOMER"];
 
 export async function viewConversations(main, tab) {
@@ -96,16 +96,24 @@ export async function viewConversations(main, tab) {
     q(sb.from("chats").select("*").order("pinned", { ascending: false }).order("last_message_at", { ascending: false, nullsFirst: false }).limit(200)),
     q(sb.from("conversation_actions").select("chat_id").in("status", ["failed", "unconfirmed"]).gte("created_at", since7).limit(1000)).catch(() => []),
     q(sb.from("replies").select("chat_id").eq("status", "failed").gte("created_at", since7).limit(1000)).catch(() => []),
-    q(sb.from("star_orders").select("chat_id").limit(1000)).catch(() => []),
+    q(sb.from("star_orders").select("chat_id,status,star_count,created_at,star_offers(title)").order("created_at", { ascending: false }).limit(1000))
+      .catch(() => q(sb.from("star_orders").select("chat_id,status,star_count,created_at").order("created_at", { ascending: false }).limit(1000))).catch(() => []),
   ]);
+  // Dernière offre présentée et paiement confirmé par Telegram, par contact (pour la catégorie « Pas payé »).
+  const lastOrder = new Map(), paidSet = new Set();
+  for (const o of orderChats) {
+    if (!lastOrder.has(String(o.chat_id))) lastOrder.set(String(o.chat_id), o);
+    if (PAID_STATUSES.includes(o.status)) paidSet.add(String(o.chat_id));
+  }
   await crmLoad(chats);
   const errSet = new Set([...actErr, ...repErr].map((x) => String(x.chat_id)));
   const offerSet = new Set(orderChats.map((x) => String(x.chat_id)));
   const flags = (c) => ({
     unread: (c.unread ?? 0) > 0, handoff: !!c.handoff_open, error: errSet.has(String(c.id)),
     offer: offerSet.has(String(c.id)) || OFFER_STATUSES.includes(c.contact_status),
+    notPaid: c.contact_status === "NOT_PAID",
   });
-  const match = { toutes: () => true, "non-lues": (f) => f.unread, intervention: (f) => f.handoff, erreurs: (f) => f.error, offres: (f) => f.offer };
+  const match = { toutes: () => true, "non-lues": (f) => f.unread, intervention: (f) => f.handoff, erreurs: (f) => f.error, offres: (f) => f.offer, "pas-paye": (f) => f.notPaid };
   let filter = FILTERS.some(([k]) => k === tab) ? tab : "toutes";
   const counts = Object.fromEntries(FILTERS.map(([k]) => [k, chats.filter((c) => match[k](flags(c))).length]));
   let cardOpen = window.matchMedia("(min-width: 1281px)").matches;
@@ -131,7 +139,8 @@ export async function viewConversations(main, tab) {
           ${avatar(c.title)}
           <div style="min-width:0"><div class="name">${c.pinned ? icon("pin") : ""}<span class="t">${esc(c.title)}</span></div>
             <div class="sub">${c.last_message_preview ? esc(c.last_message_preview) : esc(chatStatus(c, state.settings))}</div>
-            <div class="crm-card-meta">${roleBadge(c)}${c.contact_status && c.contact_status !== "ACTIVE" ? statusTag(c.contact_status) : ""}</div></div>
+            <div class="crm-card-meta">${roleBadge(c)}${c.contact_status && c.contact_status !== "ACTIVE" ? statusTag(c.contact_status) : ""}${c.ai_suspended ? badge("IA suspendue", "warn") : ""}${c.resume_requested_at ? badge("Demande de reprise", "info") : ""}</div>
+            ${f.notPaid ? notPaidMeta(c, lastOrder.get(String(c.id)), paidSet.has(String(c.id))) : ""}</div>
           <div class="side"><span>${fmtDate(c.last_message_at)}</span>
             <span class="flags">${f.handoff ? '<span class="flag warn" title="Intervention nécessaire"></span>' : ""}${f.error ? '<span class="flag err" title="Erreur technique récente"></span>' : ""}</span>
             ${f.unread ? `<span class="unread" aria-label="${c.unread} non lus">${c.unread}</span>` : ""}</div></li>`;
@@ -226,6 +235,9 @@ async function showChat(c, ui) {
   const paused = c.paused_until && new Date(c.paused_until) > new Date();
   const effMode = c.mode_override ?? s.mode;
   const banners = [];
+  if (c.ai_suspended) banners.push(alertBox("warn", `<strong>IA suspendue${c.contact_status === "NOT_PAID" ? " · Pas payé" : ""}</strong> depuis ${esc(fmtDate(c.ai_suspended_at))}${c.ai_suspended_reason ? " — " + esc(c.ai_suspended_reason) : ""}. Les messages du contact continuent d'arriver ici ; aucune réponse automatique ne lui est envoyée.
+    <span class="row" style="margin-top:6px;gap:6px"><button type="button" class="btn-sm" id="np-reply">${icon("send")}Répondre manuellement</button><button type="button" class="btn-sm" id="np-resume">${icon("play")}Réactiver l'IA</button></span>`, "pause"));
+  if (c.ai_suspended && c.resume_requested_at) banners.push(alertBox("info", `Ce contact semble vouloir reprendre (${esc(fmtDate(c.resume_requested_at))}). L'IA reste suspendue tant que tu ne la réactives pas.`, "info"));
   if (c.ai_stopped) banners.push(alertBox("err", `Ce contact a écrit /stopai : l'IA est arrêtée et sa mémoire a été effacée. <button type="button" class="btn-sm" id="restart">Réactiver (s'il te l'a demandé)</button>`));
   if (c.handoff_open) banners.push(alertBox("warn", `<strong>Intervention humaine nécessaire</strong>${c.handoff_reason ? " : " + esc(c.handoff_reason) : ""}. L'IA ne répond plus à cette discussion. <button type="button" class="btn-sm" id="handoff-close">Rendre la main à l'IA</button>`, "hand"));
   if (last?.status === "scheduled") banners.push(alertBox("info", `Réponse de l'IA prévue vers ${esc(fmtDate(last.due_at))}. <button type="button" class="btn-sm" id="cancel">Annuler cette réponse</button>`, "clock"));
@@ -236,7 +248,7 @@ async function showChat(c, ui) {
       ${avatar(c.title)}
       <div class="who"><h2>${esc(c.title)}</h2><p>${c.username ? "@" + esc(c.username) + " · " : ""}${esc(chatStatus(c, s))}</p></div>
       <div class="row" style="gap:6px">
-        ${badge(effMode === "off" ? "IA désactivée" : effMode === "auto" && !paused && !c.ai_stopped && !c.handoff_open ? "IA automatique" : effMode === "validation" ? "IA en validation" : paused ? "IA en pause" : c.ai_stopped || c.handoff_open ? "Manuel" : MODES[effMode]?.label ?? effMode, effMode === "auto" && !paused && !c.ai_stopped && !c.handoff_open ? "ok" : "", true)}
+        ${c.ai_suspended ? badge("IA suspendue", "warn", true) : badge(effMode === "off" ? "IA désactivée" : effMode === "auto" && !paused && !c.ai_stopped && !c.handoff_open ? "IA automatique" : effMode === "validation" ? "IA en validation" : paused ? "IA en pause" : c.ai_stopped || c.handoff_open ? "Manuel" : MODES[effMode]?.label ?? effMode, effMode === "auto" && !paused && !c.ai_stopped && !c.handoff_open ? "ok" : "", true)}
         <label class="sr-only" for="mode-o">Mode pour cette discussion</label>
         <select id="mode-o"><option value="" ${!c.mode_override ? "selected" : ""}>Comme le compte (${MODES[s.mode].label})</option>
           ${MODE_KEYS.map((k) => `<option value="${k}" ${c.mode_override === k ? "selected" : ""}>${MODES[k].label}</option>`).join("")}
@@ -255,6 +267,8 @@ async function showChat(c, ui) {
     try { await q(sb.from("chats").update(patch).eq("id", c.id)); toast(msg); Object.assign(c, patch); window.relaisRender(); } catch (e) { fail(e); }
   };
   $("#back").addEventListener("click", ui.back);
+  $("#np-resume")?.addEventListener("click", (e) => resumeAi(c, e.currentTarget));
+  $("#np-reply")?.addEventListener("click", () => { ui.setCard(true); const d = $("#cc-qualif"); if (d) d.open = true; $("#np-text")?.focus(); });
   $("#toggle-card").addEventListener("click", () => ui.setCard(!ui.isCardOpen()));
   $("#pin").addEventListener("click", () => upd({ pinned: !c.pinned }, c.pinned ? "Discussion désépinglée" : "Discussion épinglée"));
   $("#mode-o").addEventListener("change", (e) => upd({ mode_override: e.target.value || null }, "Mode de la discussion enregistré"));
@@ -299,6 +313,7 @@ function renderContactCard(c, { actions, memory, ui }) {
   card.innerHTML = `<div class="cc-head">${avatar(c.title, true)}<div class="grow"><h2>${esc(p.nickname || c.title)}</h2>
       <div class="crm-card-meta">${roleBadge(c)}${statusTag(c.contact_status)}${c.stars_test ? badge("Test Stars", "info") : ""}</div></div>
       <button type="button" class="btn-ghost btn-icon" id="card-close" aria-label="Fermer la fiche">${icon("x")}</button></div>
+    <details class="cc-section" id="cc-qualif" ${c.ai_suspended || c.contact_status === "NOT_PAID" ? "open" : ""}><summary>${icon("tag")}Qualification & reprise manuelle</summary><div class="cc-body" id="cc-np"></div></details>
     <details class="cc-section" open><summary>${icon("info")}Activité de l'assistant</summary><div class="cc-body">${factsHtml(actions)}</div></details>
     <details class="cc-section" open><summary>${icon("image")}Médias envoyés</summary><div class="cc-body" id="cc-media">${loadingState()}</div></details>
     <details class="cc-section" open><summary>${icon("star")}Ventes & paiements</summary><div class="cc-body" id="cc-sales">${loadingState()}</div></details>
@@ -312,6 +327,7 @@ function renderContactCard(c, { actions, memory, ui }) {
     if (!(await confirmDialog({ title: "Effacer le résumé de ce contact ?", message: "Le résumé mémorisé sera supprimé définitivement.", confirmLabel: "Effacer", danger: true }))) return;
     try { await q(sb.from("contact_memory").delete().eq("chat_id", c.id)); toast("Résumé effacé"); showChat(c, ui); } catch (e) { fail(e); }
   });
+  renderQualification(c, ui);
   renderCrm(c);
   renderManual(c);
   loadContactMedia(c);
@@ -429,6 +445,10 @@ export function reconcileHtml(r) {
 function renderManual(c) {
   const box = $("#cc-manual"); if (!box) return;
   if (c.ai_stopped) { box.innerHTML = `<p class="muted" style="margin:0">Indisponible : ce contact a arrêté l'IA (/stopai).</p>`; return; }
+  if (c.do_not_contact || c.contact_status === "NOT_PAID" || c.commercial_optout) {
+    box.innerHTML = `<p class="muted" style="margin:0">Aucun envoi commercial : ce contact a ${c.do_not_contact ? "demandé à ne plus être contacté" : "refusé les offres payantes"}. Tu peux toujours lui répondre dans « Qualification & reprise manuelle ».</p>`;
+    return;
+  }
   box.innerHTML = `<p class="small muted" style="margin:0">Envoie toi-même la photo d'aperçu ou le lien configurés dans <a href="#/app/automatisations">Automatisations</a>. Un aperçu et un lien maximum par contact ; aucune relance après un refus.</p>
     <label class="check"><input id="pc-consent" type="checkbox"> Ce contact a demandé et accepté cet envoi.</label>
     <label class="check"><input id="pc-age" type="checkbox"> Pour un lien adulte : âge et accès vérifiés par la plateforme.</label>
@@ -578,6 +598,83 @@ export async function viewContacts(main) {
         await q(sb.from("crm_tier_settings").upsert({ user_id: state.session.user.id, silver_cents: silver, gold_cents: gold, vip_cents: vip }));
         toast("Seuils enregistrés"); window.relaisRender();
       } catch (err) { fail(err); }
+    });
+  });
+}
+
+// ---------- V6 « Pas payé » : qualification, contrôle de l'IA et reprise manuelle ----------
+function notPaidMeta(c, order, paid) {
+  const reason = c.ai_suspended_reason || c.commercial_optout_reason || "Refus commercial";
+  return `<div class="np-meta small">
+    <span title="Date du refus">${icon("clock")}${esc(fmtDate(c.ai_suspended_at || c.status_updated_at))}</span>
+    <span class="np-reason" title="${esc(reason)}">${esc(reason)}</span>
+    <span>${order ? `Dernière offre : ${esc(order.star_offers?.title ?? "offre")} · ${esc(ORDER_STATUSES[order.status] ?? order.status)}` : "Aucune offre présentée"}</span>
+    <span>${paid ? badge("Paiement confirmé", "ok") : "Aucun paiement confirmé"}</span></div>`;
+}
+
+async function resumeAi(c, btn) {
+  if (!(await confirmDialog({ title: "Réactiver l'IA pour ce contact ?", message: "L'assistant pourra de nouveau lui répondre automatiquement. La catégorie « " + (CONTACT_STATUSES[c.contact_status]?.[0] ?? "") + " » est conservée et aucune offre ne lui sera proposée sans nouvelle demande explicite de sa part.", confirmLabel: "Réactiver l'IA" }))) return;
+  await busy(btn, async () => {
+    try { await api("chat_ai_resume", { chat_id: c.id }); Object.assign(c, { ai_suspended: false, ai_suspended_reason: null, resume_requested_at: null }); toast("IA réactivée pour ce contact"); window.relaisRender(); }
+    catch (e) { fail(e); }
+  });
+}
+
+async function renderQualification(c, ui) {
+  const box = $("#cc-np"); if (!box) return;
+  const events = await q(sb.from("contact_status_events").select("from_status,to_status,reason,source,created_at").eq("chat_id", c.id).order("created_at", { ascending: false }).limit(10)).catch(() => []);
+  if (!document.contains(box)) return;
+  const label = (k) => CONTACT_STATUSES[k]?.[0] ?? k;
+  const src = { ai: "Assistant", owner: "Toi", system: "Système", payment: "Paiement" };
+  const dnc = c.contact_status === "DO_NOT_CONTACT";
+  box.innerHTML = `
+    <dl class="facts">
+      <dt>Catégorie</dt><dd>${statusTag(c.contact_status)}</dd>
+      <dt>IA</dt><dd>${c.ai_suspended ? badge("Suspendue", "warn", true) + ` <span class="muted">${c.ai_suspended_source === "owner" ? "par toi" : "après un refus"}</span>` : badge("Active selon le mode", "ok", true)}</dd>
+    </dl>
+    <details class="advanced"><summary>Voir le motif du classement</summary><div class="adv-body">
+      ${c.ai_suspended_reason || c.commercial_optout_reason ? `<p class="small" style="margin:0 0 6px"><strong>Motif :</strong> ${esc(c.ai_suspended_reason || c.commercial_optout_reason)}</p>` : ""}
+      ${events.length ? `<ul class="list small">${events.map((e) => `<li><span>${esc(fmtDate(e.created_at))} · ${esc(src[e.source] ?? e.source)} : ${esc(label(e.from_status))} → ${esc(label(e.to_status))}${e.reason ? `<br><span class="muted">${esc(e.reason)}</span>` : ""}</span></li>`).join("")}</ul>` : `<p class="muted small" style="margin:0">Aucun changement enregistré.</p>`}
+    </div></details>
+    <div class="row" style="gap:6px">${c.ai_suspended
+      ? `<button type="button" class="btn-sm" id="np-card-resume">${icon("play")}Réactiver l'IA</button>`
+      : `<button type="button" class="btn-sm" id="np-card-suspend">${icon("pause")}Suspendre l'IA</button>`}</div>
+    <form id="np-cat" class="stack-sm">
+      <div class="field"><label for="np-status">Changer la catégorie</label>
+        <select id="np-status" ${dnc ? "disabled" : ""}>${OWNER_CATEGORIES.map((k) => `<option value="${k}" ${k === c.contact_status ? "selected" : ""}>${esc(label(k))}</option>`).join("")}${OWNER_CATEGORIES.includes(c.contact_status) ? "" : `<option selected disabled>${esc(label(c.contact_status))}</option>`}</select>
+        <p class="hint">${dnc ? "Ce contact a demandé à ne plus être contacté : cette demande ne peut pas être levée ici." : "Ne change pas l'état de l'IA : la réactivation reste un choix séparé."}</p></div>
+      <button type="submit" class="btn-sm" ${dnc ? "disabled" : ""}>Enregistrer la catégorie</button>
+    </form>
+    <form id="np-reply-form" class="stack-sm">
+      <div class="field"><label for="np-text">Répondre manuellement</label>
+        <textarea id="np-text" rows="3" maxlength="4000" placeholder="Ton message, envoyé depuis ton compte Telegram Business"></textarea>
+        <p class="hint">Envoyé tel quel au contact. ${c.ai_suspended ? "L'IA reste suspendue après ton message." : "L'IA marque une pause comme lorsque tu réponds depuis Telegram."}${c.do_not_contact ? " Ce contact a demandé à ne plus être contacté : réponse possible seulement à un nouveau message de sa part." : ""}</p></div>
+      <button type="submit" class="btn-sm btn-primary">${icon("send")}Envoyer</button>
+    </form>`;
+  $("#np-card-resume")?.addEventListener("click", (e) => resumeAi(c, e.currentTarget));
+  $("#np-card-suspend")?.addEventListener("click", async (e) => {
+    const reason = await promptDialog({ title: "Suspendre l'IA pour ce contact ?", label: "Motif (les réponses automatiques en attente seront annulées)", value: "Suspension manuelle", maxlength: 300, confirmLabel: "Suspendre l'IA" });
+    if (reason === null) return;
+    await busy(e.currentTarget, async () => { try { await api("chat_ai_suspend", { chat_id: c.id, reason }); toast("IA suspendue pour ce contact"); window.relaisRender(); } catch (err) { fail(err); } });
+  });
+  $("#np-cat").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const to = $("#np-status").value;
+    if (to === c.contact_status) return toast("Catégorie inchangée");
+    if (to === "DO_NOT_CONTACT" && !(await confirmDialog({ title: "Marquer « Ne plus contacter » ?", message: "Ce choix ne pourra pas être annulé depuis le tableau de bord.", confirmLabel: "Confirmer", danger: true }))) return;
+    await busy(e.submitter, async () => {
+      try { await api("chat_set_category", { chat_id: c.id, status: to }); toast(`Catégorie : ${label(to)}${c.ai_suspended ? " (l'IA reste suspendue)" : ""}`); window.relaisRender(); }
+      catch (err) { fail(err); }
+    });
+  });
+  $("#np-reply-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const text = $("#np-text").value.trim();
+    if (!text) return toast("Écris d'abord ton message", true);
+    if (!(await confirmDialog({ title: `Envoyer ce message à ${c.title ?? "ce contact"} ?`, message: text.length > 220 ? text.slice(0, 220) + "…" : text, confirmLabel: "Envoyer" }))) return;
+    await busy(e.submitter, async () => {
+      try { await api("send_manual", { chat_id: c.id, text }); toast("Message envoyé"); $("#np-text").value = ""; showChat(c, ui); }
+      catch (err) { fail(err); }
     });
   });
 }

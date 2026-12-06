@@ -14,6 +14,20 @@ async function isAdmin(uid: string) {
   return !!data?.is_admin;
 }
 
+const OWNER_CATEGORIES = ["ACTIVE", "INTERESTED", "OFFER_DECLINED", "COMMERCIAL_OPTOUT", "NOT_PAID", "DO_NOT_CONTACT"];
+
+async function ownChat(uid: string, chatId: unknown) {
+  const id = Number(chatId);
+  if (!Number.isSafeInteger(id)) return null;
+  const { data } = await db.from("chats").select("*").eq("id", id).eq("user_id", uid).maybeSingle();
+  return data;
+}
+
+async function statusEvent(uid: string, chat: any, to: string, reason: string) {
+  const { error } = await db.from("contact_status_events").insert({ user_id: uid, chat_id: chat.id, from_status: chat.contact_status ?? "ACTIVE", to_status: to, reason: reason.slice(0, 300), source: "owner" });
+  if (error) console.error("contact_status_events", error.message);
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   const user = await authUser(req);
@@ -33,6 +47,10 @@ Deno.serve(async (req) => {
         const a = await loadAccount(uid);
         const { data: chat } = await db.from("chats").select("*").eq("id", r.chat_id).maybeSingle();
         if (!a || !chat) return json({ error: "Discussion introuvable" }, 404);
+        if (chat.ai_suspended) {
+          await db.from("replies").update({ status: "cancelled", error: "IA suspendue (Pas payé) : brouillon annulé" }).eq("id", r.id).eq("status", "draft");
+          return json({ error: "IA suspendue pour ce contact : ce brouillon a été annulé. Réponds-lui manuellement si tu le souhaites." }, 409);
+        }
         if (a.quota_used >= a.plan.msg_quota) return json({ error: "Quota de messages atteint" }, 402);
         if (!a.connection?.can_reply) return json({ error: "Telegram Business non connecté ou sans droit de réponse" }, 400);
         await sendBusiness(a, chat, text, r.id);
@@ -50,6 +68,71 @@ Deno.serve(async (req) => {
         await db.from("messages").delete().eq("chat_id", chat.id);
         await db.from("replies").update({ status: "cancelled" }).eq("chat_id", chat.id).in("status", ["scheduled", "draft"]);
         return json({ ok: true });
+      }
+      // ----- V6 « Pas payé » : contrôle de l'IA et qualification commerciale (propriétaire du contact uniquement) -----
+      // Le contrôle de l'IA (ai_suspended) et la catégorie (contact_status) restent indépendants :
+      // changer l'un ne modifie jamais l'autre.
+      case "chat_ai_resume": {
+        const chat = await ownChat(uid, body.chat_id);
+        if (!chat) return json({ error: "Contact introuvable" }, 404);
+        if (!chat.ai_suspended) return json({ ok: true, ai_suspended: false });
+        const { error } = await db.from("chats").update({ ai_suspended: false, ai_suspended_at: null, ai_suspended_reason: null, ai_suspended_source: null, resume_requested_at: null })
+          .eq("id", chat.id).eq("user_id", uid);
+        if (error) throw new Error(error.message);
+        await statusEvent(uid, chat, chat.contact_status, "IA réactivée par le propriétaire (la catégorie est conservée)");
+        await db.from("events").insert({ user_id: uid, chat_id: chat.id, kind: "ai_resumed" });
+        return json({ ok: true, ai_suspended: false });
+      }
+      case "chat_ai_suspend": {
+        const chat = await ownChat(uid, body.chat_id);
+        if (!chat) return json({ error: "Contact introuvable" }, 404);
+        const reason = String(body.reason ?? "").trim().slice(0, 300) || "Suspension manuelle par le propriétaire";
+        const { error } = await db.from("chats").update({ ai_suspended: true, ai_suspended_at: new Date().toISOString(), ai_suspended_reason: reason, ai_suspended_source: "owner" })
+          .eq("id", chat.id).eq("user_id", uid);
+        if (error) throw new Error(error.message);
+        // Aucune réponse IA déjà en file ne doit partir après la suspension.
+        await db.from("replies").update({ status: "cancelled", error: "IA suspendue par le propriétaire" }).eq("chat_id", chat.id).in("status", ["scheduled", "generating", "draft"]);
+        await statusEvent(uid, chat, chat.contact_status, `IA suspendue par le propriétaire : ${reason}`);
+        return json({ ok: true, ai_suspended: true });
+      }
+      case "chat_set_category": {
+        const chat = await ownChat(uid, body.chat_id);
+        if (!chat) return json({ error: "Contact introuvable" }, 404);
+        const to = String(body.status ?? "");
+        if (!OWNER_CATEGORIES.includes(to)) return json({ error: "Catégorie non modifiable manuellement" }, 400);
+        if (chat.contact_status === "DO_NOT_CONTACT" && to !== "DO_NOT_CONTACT")
+          return json({ error: "Ce contact a demandé à ne plus être contacté : cette demande ne peut pas être levée depuis le tableau de bord." }, 409);
+        const reason = String(body.reason ?? "").trim().slice(0, 200) || "Catégorie modifiée par le propriétaire";
+        const patch: Record<string, unknown> = { contact_status: to, status_updated_at: new Date().toISOString() };
+        if (to === "NOT_PAID" || to === "COMMERCIAL_OPTOUT") Object.assign(patch, { commercial_optout: true, commercial_optout_at: chat.commercial_optout_at ?? new Date().toISOString(), commercial_optout_reason: reason });
+        if (to === "DO_NOT_CONTACT") Object.assign(patch, { do_not_contact: true, do_not_contact_at: new Date().toISOString(), commercial_optout: true });
+        const { error } = await db.from("chats").update(patch).eq("id", chat.id).eq("user_id", uid);
+        if (error) throw new Error(error.message);
+        await statusEvent(uid, chat, to, reason);
+        return json({ ok: true, contact_status: to, ai_suspended: !!chat.ai_suspended });
+      }
+      case "send_manual": {
+        const chat = await ownChat(uid, body.chat_id);
+        if (!chat) return json({ error: "Contact introuvable" }, 404);
+        const text = String(body.text ?? "").trim().slice(0, 4000);
+        if (!text) return json({ error: "Message vide" }, 400);
+        if (chat.do_not_contact) {
+          // Demande d'arrêt : on ne relance jamais ; on peut seulement répondre à un nouveau message du contact.
+          const { data: last } = await db.from("messages").select("role,created_at").eq("chat_id", chat.id).order("created_at", { ascending: false }).limit(1).maybeSingle();
+          const answersNewMessage = last?.role === "contact" && (!chat.do_not_contact_at || new Date(last.created_at) > new Date(chat.do_not_contact_at));
+          if (!answersNewMessage) return json({ error: "Ce contact a demandé à ne plus être contacté : tu peux seulement répondre à un nouveau message de sa part." }, 409);
+        }
+        const a = await loadAccount(uid);
+        if (!a?.connection?.is_enabled || !a.connection.can_reply) return json({ error: "Telegram Business non connecté ou sans droit de réponse" }, 400);
+        const sent = await tg("sendMessage", { business_connection_id: a.connection.id, chat_id: chat.tg_chat_id, text });
+        const now = new Date();
+        const resume = Number(a.settings?.resume_minutes ?? 30);
+        await db.from("messages").insert({ user_id: uid, chat_id: chat.id, tg_message_id: sent.message_id, role: "owner", text });
+        // Comme une réponse depuis Telegram : l'IA marque une pause ; une suspension « Pas payé » reste en place.
+        await db.from("chats").update({ last_message_at: now.toISOString(), last_message_preview: text.slice(0, 120), unread: 0, paused_until: new Date(now.getTime() + resume * 60_000).toISOString() }).eq("id", chat.id);
+        await db.from("replies").update({ status: "cancelled", error: "Vous avez répondu vous-même" }).eq("chat_id", chat.id).in("status", ["scheduled", "draft"]);
+        await db.from("events").insert({ user_id: uid, chat_id: chat.id, kind: "owner" });
+        return json({ ok: true, message_id: sent.message_id, ai_suspended: !!chat.ai_suspended });
       }
       case "cancel_scheduled": {
         await db.from("replies").update({ status: "cancelled", error: "Annulée depuis le tableau de bord" })

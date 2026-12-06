@@ -57,8 +57,10 @@ export const DELAYS = [
 export const CONTACT_STATUSES = {
   ACTIVE: ["Discussion normale", "info"], INTERESTED: ["Intéressé", "ok"], OFFER_SENT: ["Offre présentée", "info"],
   OFFER_DECLINED: ["Offre refusée", "warn"], COMMERCIAL_OPTOUT: ["Plus de sollicitations", "warn"], CUSTOMER: ["Client", "ok"],
-  DO_NOT_CONTACT: ["Ne plus contacter", "err"],
+  DO_NOT_CONTACT: ["Ne plus contacter", "err"], NOT_PAID: ["Pas payé", "warn"],
 };
+/** Catégories que le propriétaire peut choisir lui-même (« Client » vient d'un paiement confirmé, jamais d'un clic). */
+export const OWNER_CATEGORIES = ["ACTIVE", "INTERESTED", "OFFER_DECLINED", "COMMERCIAL_OPTOUT", "NOT_PAID", "DO_NOT_CONTACT"];
 export const ORDER_STATUSES = { offered: "En attente de paiement", paid: "Payée", delivered: "Payée et livrée", delivery_failed: "Payée, livraison en échec", refunded: "Remboursée", cancelled: "Annulée" };
 export const ORDER_TONES = { offered: "warn", paid: "ok", delivered: "ok", delivery_failed: "err", refunded: "", cancelled: "" };
 /** Statuts confirmés par Telegram (le serveur ne les pose qu'après successful_payment ou achat de média payant). */

@@ -33,11 +33,18 @@ const RULES: { intent: Intent; re: RegExp; conf: number }[] = [
 const UB = String.raw`(?:(?<![\p{L}\p{N}])(?=[\p{L}\p{N}])|(?<=[\p{L}\p{N}])(?![\p{L}\p{N}]))`;
 const COMPILED = RULES.map((r) => ({ ...r, re: new RegExp(r.re.source.replaceAll(String.raw`\b`, UB), "iu") }));
 
+const NEGATED_MEDIA = new RegExp(String.raw`(?:^|\s)(?:(?:pas|sans|jamais|aucune?)\s+(?:besoin\s+|envie\s+)?|plus\s+(?:besoin|envie)\s+)(?:de\s+|d'|d’)?(?:tes\s+|ta\s+|ton\s+|une\s+|des\s+|la\s+|les\s+|autre\s+)?(?:photos?|selfies?|images?|pics?|vid[ée]os?)(?=$|[,.!?\s])`, "iu");
+
+// « pourquoi tu m'envoies pas de photo ? » reste une demande (reproche), pas un refus.
+const REPROACH = new RegExp(String.raw`\bpourquoi\b|tu (?:ne )?(?:m'|me )?(?:envoies|montres|envoie) (?:jamais|pas|plus)\b`, "iu");
+
 export function classifyIntent(text: string, opts: { isFirstMessage?: boolean } = {}): IntentResult {
   const t = String(text || "").slice(0, 2000);
   const signals: string[] = [];
   for (const r of COMPILED) {
     const m = t.match(r.re);
+    // Négation : « pas de photo », « sans photo », « plus besoin de selfie » n'est jamais une demande de média.
+    if (m && (r.intent === "photo_request" || r.intent === "video_request") && NEGATED_MEDIA.test(t) && !REPROACH.test(t)) continue;
     if (m) {
       signals.push(`${r.intent}:${m[0].toLowerCase().slice(0, 40)}`);
       return { intent: r.intent, confidence: r.conf, signals };

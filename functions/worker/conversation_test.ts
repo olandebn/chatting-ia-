@@ -242,12 +242,13 @@ Deno.test("le contact nie avoir reçu une photo réellement partie : on le dit s
   assert(!/renvoie/.test(n3.out[0].text!));
 });
 
-Deno.test("refus de paiement : accusé court, aucune génération IA, aucune relance", async () => {
+Deno.test("refus de paiement : IA suspendue (Pas payé), aucune génération, aucun envoi", async () => {
   const c = conversation({ model: () => "Allez, juste 10 € 😘" });
   const r = await c.say("non merci, je paie pas");
   assertEquals(c.llmCalls, 0);
-  assertEquals(r.out.length, 1);
-  assert(!/€|prix|lien/.test(r.out[0].text!));
+  assertEquals(r.out.length, 0);
+  assertEquals(r.result.outcome, "skipped");
+  assert(r.result.plan.suspend, "suspension attendue");
   assertEquals(r.result.plan.refusal?.scope, "commercial");
 });
 

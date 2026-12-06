@@ -8,7 +8,7 @@ import { type AiFailure, classifyAiError } from "./v4.ts";
 export type Provider = { name: string; call: () => Promise<string | null> };
 export class ProviderUnavailable extends Error {
   // skipped : aucun appel n'a été fait (disjoncteur ouvert ou budget atteint) ; until : prochaine tentative utile.
-  constructor(public category: AiFailure, public detail: string, public tried: string[], public skipped: "circuit" | "budget" | null = null, public until: string | null = null) {
+  constructor(public category: AiFailure, public detail: string, public tried: string[], public skipped: "circuit" | "budget" | "telemetry" | null = null, public until: string | null = null) {
     super(detail);
     this.name = "ProviderUnavailable";
   }

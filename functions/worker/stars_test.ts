@@ -114,6 +114,8 @@ function mock(store: ReturnType<typeof fakeStore>, tgSim = fakeTelegram(), opts:
       return { cancelled };
     },
     async setStatus(ev) { store.statuses.push(ev); store.chat.status = nextStatus(store.chat.status, ev) ?? store.chat.status; },
+    // V6 « Pas payé » : comme la RPC suspend_ai_not_paid (catégorie NOT_PAID, sans sollicitation, IA suspendue).
+    async suspendAI() { if (!store.chat.dnc) store.chat.status = "NOT_PAID" as CommercialState["status"]; store.chat.optout = true; return { cancelled: 0 }; },
     async presentStars(offer) {
       m.presented++;
       return await presentStarsOffer({
@@ -219,10 +221,10 @@ Deno.test("4. le client refuse → refus enregistré, aucune relance commerciale
   const r = await runTurn(m, state({ offerPending: true, lastOfferId: 8, batch: [contact("non je veux pas payer")] }));
   assertEquals(m.llmCalls, 0);                               // aucune génération pour convaincre
   assertEquals(m.presented, 0);
-  assertEquals(m.sent.length, 1);
-  assert(!/prix|offre|⭐|pack|payer/i.test(m.sent[0]), `réponse neutre : ${m.sent[0]}`);
+  assertEquals(m.sent.length, 0);                            // V6 « Pas payé » : l'IA se tait, le propriétaire reprend la main
   assertEquals(store.declines[0].scope, "commercial");
-  assert(store.statuses.includes("commercial_optout"));
+  assertEquals(store.chat.status, "NOT_PAID");
+  assert(m.logs.some((l) => l.action === "SUSPEND_AI"));
   assertEquals([...store.orders.values()][0].status, "cancelled"); // facture ouverte annulée
   assert(m.logs.some((l) => l.action === "RECORD_REFUSAL" && (l.detail as any).cancelled === 1));
   assert(m.tracked.includes("ai_call_avoided"));
@@ -318,7 +320,7 @@ Deno.test("9. redémarrage du worker → préférences de refus conservées", as
   // Nouveau processus : aucun état en mémoire, tout est relu depuis la base.
   const reloaded = fromStore(store);
   assertEquals(reloaded.optout, true);
-  assertEquals(reloaded.status, "COMMERCIAL_OPTOUT");
+  assertEquals(reloaded.status, "NOT_PAID");
   const m = mock(store);
   const r = await runTurn(m, state({ commercial: reloaded, offerPending: false, batch: [contact("t'as des trucs privés ?")] }));
   assertEquals(m.presented, 0);
