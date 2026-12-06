@@ -41,7 +41,12 @@ Deno.test("Qualité IA : chaque requête est limitée au compte connecté", () =
 
 Deno.test("Qualité IA : chaque décision est journalisée", () => {
   for (const a of ["quality_run", "quality_anomaly_update", "quality_suggest", "quality_correction_save", "quality_regression", "quality_simulate"]) {
-    const block = src.split(`case "${a}"`)[1].split(/\n    case "/)[0];
+    let block = src.split(`case "${a}"`)[1].split(/\n    case "/)[0];
+    // quality_run délègue à saveRun (sous verrou) : la journalisation doit s'y trouver.
+    if (a === "quality_run") {
+      assert(block.includes("saveRun(uid, days)"), "quality_run doit passer par saveRun");
+      block = src.split("async function saveRun")[1].split("\nexport async function")[0];
+    }
     assert(/await audit\(/.test(block), `${a} sans journal`);
   }
 });
@@ -60,4 +65,14 @@ Deno.test("Migration : RLS active, lecture propriétaire seulement, aucune écri
 Deno.test("Qualité IA : les corrections ne vont jamais dans les exemples injectés au prompt", () => {
   assert(!/from\("examples"\)/.test(src));
   assertEquals((src.match(/status: "validated"/g) ?? []).length, 0);
+});
+
+Deno.test("protections CPU : comptage préalable, analyse sous budget, verrous, jamais de score partiel", () => {
+  const src = Deno.readTextFileSync(new URL("./quality.ts", import.meta.url));
+  assert(/count: "exact", head: true \}\)\.eq\("user_id", uid\)\.gte\("created_at", ctxStart\)/.test(src), "comptage des messages avant chargement");
+  assert(src.includes("MAX_ANALYSED_MESSAGES + 1"), "chargement des messages arrêté à la limite");
+  assert(!/analyzeConversation\(/.test(src), "toute analyse passe par analyseWithBudget");
+  assert(src.includes('guarded(uid, `overview:${days}`') && src.includes('guarded(uid, `run:${days}`') && src.includes('guarded(uid, "regression"'), "calculs lourds sous verrou");
+  assert(/if \(a\.partial\) return \{ partial: true/.test(src), "un résultat partiel ne renvoie aucun score");
+  assert(/if \(a\.partial\) \{\s*return \{ status: 503/.test(src), "une analyse partielle n'est jamais enregistrée");
 });

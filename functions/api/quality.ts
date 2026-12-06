@@ -7,13 +7,14 @@
 //   * Les corrections restent dans la bibliothèque : jamais injectées dans le prompt de production.
 //   * Chaque décision (statut d'anomalie, correction, analyse, simulation, suggestion consultée) est journalisée.
 import { db, json, loadAccount } from "./core.ts";
-import { analyzeConversation, type Anomaly, type Bundle, NOT_MEASURED, type Period, RULES, RULESET } from "../quality/rules.ts";
+import { type Anomaly, type Bundle, NOT_MEASURED, type Period, RULES, RULESET } from "../quality/rules.ts";
 import { DIMENSIONS, SAFETY_CAP, SEVERITY_WEIGHT, CERTAINTY_WEIGHT } from "../quality/score.ts";
 import { interventionFor, sortInterventions } from "../quality/intervention.ts";
-import { type ConvResult, liveAlerts, qualityMetrics, usageMetrics } from "../quality/metrics.ts";
+import { liveAlerts, qualityMetrics, usageMetrics } from "../quality/metrics.ts";
 import { HARD_SCENARIOS, simulate, validateSimInput } from "../quality/simulate.ts";
 import { minimise } from "../quality/privacy.ts";
 import { regressionCheck } from "../quality/regression.ts";
+import { alignedPeriod, analyseWithBudget, ANALYSIS_BUDGET_MS, Busy, guarded } from "../quality/guard.ts";
 import { validateClaims } from "../worker/actions.ts";
 import { qualityFix, classifyIntent } from "../worker/v4.ts";
 import { parsePrice } from "../worker/budget.ts";
@@ -28,9 +29,9 @@ const CONTEXT_DAYS = 7;
 const RUN_COOLDOWN_MS = 60_000;
 const STATUSES = ["open", "in_progress", "fixed", "false_positive"];
 
-async function paged<T>(q: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>): Promise<T[]> {
+async function paged<T>(q: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>, max = MAX_ROWS): Promise<T[]> {
   const out: T[] = [];
-  for (let from = 0; from < MAX_ROWS; from += PAGE) {
+  for (let from = 0; from < max; from += PAGE) {
     const { data, error } = await q(from, from + PAGE - 1);
     if (error) throw new Error(error.message);
     out.push(...(data ?? []));
@@ -39,9 +40,12 @@ async function paged<T>(q: (from: number, to: number) => PromiseLike<{ data: T[]
   return out;
 }
 
+export function daysFrom(body: any): number {
+  return Math.min(MAX_DAYS, Math.max(1, Math.floor(Number(body?.days) || 7)));
+}
+/** Période alignée sur 5 minutes (voir guard.ts) : deux demandes rapprochées réutilisent les mêmes calculs. */
 export function periodFrom(body: any, now = Date.now()): Period {
-  const days = Math.min(MAX_DAYS, Math.max(1, Math.floor(Number(body?.days) || 7)));
-  return { start: new Date(now - days * DAY).toISOString(), end: new Date(now + 60_000).toISOString() };
+  return alignedPeriod(daysFrom(body), now);
 }
 
 async function audit(uid: string, entity: string, entityId: number | null, action: string, detail: Record<string, unknown> = {}) {
@@ -51,10 +55,16 @@ async function audit(uid: string, entity: string, entityId: number | null, actio
 
 /** Charge les conversations du compte ayant eu de l'activité IA dans la période (contexte : 7 jours avant). */
 class TooLarge extends Error {}
+const tooLargeMessage = (n: number) =>
+  `Analyse trop volumineuse : ${n.toLocaleString("fr-FR")} messages à lire (avec les 7 jours de contexte), pour une limite de ${MAX_ANALYSED_MESSAGES.toLocaleString("fr-FR")}. Choisis une période plus courte (24 h ou 7 jours).`;
 async function loadBundles(uid: string, p: Period): Promise<Bundle[]> {
   const ctxStart = new Date(Date.parse(p.start) - CONTEXT_DAYS * DAY).toISOString();
+  // Comptage préalable côté base : au-delà de la limite, rien n'est chargé ni analysé.
+  const { count, error: countErr } = await db.from("messages").select("id", { count: "exact", head: true }).eq("user_id", uid).gte("created_at", ctxStart).lt("created_at", p.end);
+  if (countErr) throw new Error(countErr.message);
+  if ((count ?? 0) > MAX_ANALYSED_MESSAGES) throw new TooLarge(tooLargeMessage(count ?? 0));
   const [msgs, replies, actions, chats, pays, manual, links] = await Promise.all([
-    paged<any>((a, b) => db.from("messages").select("id,chat_id,role,text,created_at").eq("user_id", uid).gte("created_at", ctxStart).lt("created_at", p.end).order("id").range(a, b)),
+    paged<any>((a, b) => db.from("messages").select("id,chat_id,role,text,created_at").eq("user_id", uid).gte("created_at", ctxStart).lt("created_at", p.end).order("id").range(a, b), MAX_ANALYSED_MESSAGES + 1),
     paged<any>((a, b) => db.from("replies").select("id,chat_id,status,error,created_at,sent_at").eq("user_id", uid).gte("created_at", p.start).lt("created_at", p.end).in("status", ["unconfirmed", "failed"]).order("id").range(a, b)),
     paged<any>((a, b) => db.from("conversation_actions").select("id,chat_id,reply_id,action,status,created_at,error").eq("user_id", uid).gte("created_at", ctxStart).lt("created_at", p.end).order("id").range(a, b)),
     paged<any>((a, b) => db.from("chats").select("id,title,contact_status,ai_suspended,ai_suspended_at,do_not_contact,do_not_contact_at,commercial_optout,commercial_optout_at,handoff_open,handoff_at").eq("user_id", uid).order("id").range(a, b)),
@@ -63,7 +73,7 @@ async function loadBundles(uid: string, p: Period): Promise<Bundle[]> {
     paged<any>((a, b) => db.from("crm_manual_sales").select("chat_id,created_at").eq("user_id", uid).order("id").range(a, b)),
     db.from("links").select("url,price_label").eq("user_id", uid).eq("active", true),
   ]);
-  if (msgs.length > MAX_ANALYSED_MESSAGES) throw new TooLarge(`${msgs.length} messages sur la période (contexte compris) : choisis une période plus courte.`);
+  if (msgs.length > MAX_ANALYSED_MESSAGES) throw new TooLarge(tooLargeMessage(msgs.length));
   const unpriced = (links.data ?? []).filter((l: any) => !String(l.price_label ?? "").trim()).map((l: any) => String(l.url));
   const by = <T extends { chat_id: number }>(xs: T[]) => { const m = new Map<number, T[]>(); for (const x of xs) m.set(x.chat_id, [...(m.get(x.chat_id) ?? []), x]); return m; };
   const M = by(msgs), R = by(replies), A = by(actions), P = by([...pays, ...manual.map((x: any) => ({ chat_id: x.chat_id, confirmed_at: x.created_at }))]);
@@ -76,15 +86,6 @@ async function loadBundles(uid: string, p: Period): Promise<Bundle[]> {
     confirmedPayments: (P.get(c.id) ?? []).map((x: any) => x.confirmed_at),
     unpricedLinks: unpriced,
   }));
-}
-
-function analyse(bundles: Bundle[], p: Period): ConvResult[] {
-  return bundles.map((b) => {
-    const ai = b.messages.filter((m) => m.role === "ai" && m.at >= p.start && m.at < p.end);
-    const ai_days: Record<string, number> = {};
-    for (const m of ai) ai_days[m.at.slice(0, 10)] = (ai_days[m.at.slice(0, 10)] ?? 0) + 1;
-    return { chat_id: b.chat.id, ai_messages: ai.length, ai_days, anomalies: analyzeConversation(b, p) };
-  });
 }
 
 async function statusMap(uid: string): Promise<Map<string, string>> {
@@ -103,11 +104,97 @@ const GRID = {
   disclaimer: "Score calculé par des règles automatiques et reproductibles (règles v1). Ce n'est pas une évaluation humaine : les anomalies « supposées » sont à vérifier.",
 };
 
+const partialMessage = (analysed: number, total: number) =>
+  `Analyse progressive : ${analysed} conversation(s) sur ${total} analysées dans la limite de temps de calcul. Les suivantes seront analysées à la prochaine demande.`;
+
+/** Vue d'ensemble : chargement (E/S), analyse sous budget de temps, agrégats. Aucune écriture, aucun appel IA. */
+async function overview(uid: string, days: number) {
+  const t0 = Date.now();
+  const now = Date.now();
+  const p = alignedPeriod(days, now);
+  const day = new Date(now - DAY).toISOString();
+  const [bundles, statuses, account, usage, timings, funnel, runs, openUnconfirmed, handoffs, openAnoms] = await Promise.all([
+    loadBundles(uid, p),
+    statusMap(uid),
+    loadAccount(uid),
+    paged<any>((a, b) => db.from("ai_usage").select("chat_id,tokens_in,tokens_out,estimated_usd,created_at,outcome,error_category").eq("user_id", uid).gte("created_at", p.start).order("id").range(a, b)),
+    paged<any>((a, b) => db.from("replies").select("status,claimed_at,sent_at").eq("user_id", uid).eq("status", "sent").gte("created_at", p.start).order("id").range(a, b)),
+    paged<any>((a, b) => db.from("funnel_events").select("kind,detail").eq("user_id", uid).gte("created_at", day).in("kind", ["claim_blocked", "quality_fix", "ai_failure"]).order("id").range(a, b)),
+    db.from("quality_runs").select("id,created_at,period_start,period_end,ruleset,conversations,ai_messages,scores").eq("user_id", uid).order("created_at", { ascending: false }).limit(30),
+    db.from("replies").select("id", { count: "exact", head: true }).eq("user_id", uid).eq("status", "unconfirmed").not("error", "ilike", "Vérifié manuellement%"),
+    db.from("chats").select("id", { count: "exact", head: true }).eq("user_id", uid).eq("handoff_open", true),
+    db.from("quality_anomalies").select("id", { count: "exact", head: true }).eq("user_id", uid).in("status", ["open", "in_progress"]),
+  ]);
+  const load_ms = Date.now() - t0;
+  const a = await analyseWithBudget(uid, bundles, p);
+  const analysis = { analysed: a.analysed, total: a.total, cached: a.cached, analysis_ms: a.analysis_ms, budget_ms: ANALYSIS_BUDGET_MS, load_ms };
+  // Résultat incomplet : aucun score n'est renvoyé (il serait faux), seulement l'avancement.
+  if (a.partial) return { partial: true, period: p, analysis, message: partialMessage(a.analysed, a.total), computed_ms: Date.now() - t0 };
+  const results = a.results;
+  const q = qualityMetrics(results, (fp) => statuses.get(fp));
+  const cap = account?.settings?.ai_daily_max_calls ?? null;
+  const priced = !!parsePrice(account?.settings?.ai_price_per_mtok ?? null);
+  const u = usageMetrics(usage, timings, { now, cap: cap === null ? null : Number(cap), priced });
+  const interventions = sortInterventions(bundles.map((b) => interventionFor(b, now)).filter((x) => x !== null) as any);
+  const repetitionIssues = ["near_duplicate", "repeated_sentence", "exact_repeat"];
+  const day24 = new Date(now - DAY).toISOString();
+  const alerts = liveAlerts({
+    refusedActions24h: bundles.flatMap((b) => b.actions).filter((x) => x.status === "refused" && x.created_at >= day24).length,
+    claimBlocked24h: funnel.filter((f: any) => f.kind === "claim_blocked").length,
+    providerErrors24h: usage.filter((r: any) => r.error_category === "call_failed" && r.created_at >= day24).length,
+    unconfirmedOpen: openUnconfirmed.count ?? 0,
+    repetitionsBlocked24h: funnel.filter((f: any) => f.kind === "quality_fix" && (f.detail?.issues ?? []).some((i: string) => repetitionIssues.includes(i))).length,
+    handoffsOpen: handoffs.count ?? 0,
+    todayCalls: u.today_calls, cap: u.daily_cap,
+    suspendedReplies24h: results.flatMap((r) => r.anomalies).filter((x) => x.kind === "reply_despite_suspension" && x.occurred_at >= day24).length,
+  });
+  const titles = new Map(bundles.map((b) => [b.chat.id, b.chat.title ?? null]));
+  return {
+    period: p, grid: GRID, score: q.score, metrics: { ...q.metrics, interventions: { value: interventions.length }, open_anomalies: { value: openAnoms.count ?? 0 } },
+    trend: q.trend, runs: runs.data ?? [], usage: u, alerts,
+    interventions: interventions.slice(0, 100).map((i) => ({ ...i, title: titles.get(i.chat_id) ?? null })),
+    pending_detected: results.reduce((s, r) => s + r.anomalies.filter((x) => !statuses.has(x.fingerprint)).length, 0),
+    analysis,
+    computed_ms: Date.now() - t0,
+  };
+}
+
+/** Analyse enregistrée : réutilise les conversations déjà analysées (cache) ; jamais d'enregistrement partiel. */
+async function saveRun(uid: string, days: number): Promise<{ body: Record<string, unknown>; status: number }> {
+  const p = alignedPeriod(days);
+  const bundles = await loadBundles(uid, p);
+  const a = await analyseWithBudget(uid, bundles, p);
+  if (a.partial) {
+    return { status: 503, body: { error: `${partialMessage(a.analysed, a.total)} Rien n'a été enregistré : réessaie dans un instant, l'analyse reprendra où elle s'est arrêtée.`, partial: true, analysis: { analysed: a.analysed, total: a.total } } };
+  }
+  const results = a.results;
+  const statuses = await statusMap(uid);
+  const q = qualityMetrics(results, (fp) => statuses.get(fp));
+  const { data: run, error: runErr } = await db.from("quality_runs").insert({
+    user_id: uid, created_by: uid, period_start: p.start, period_end: p.end, ruleset: RULESET,
+    conversations: q.score.conversations, ai_messages: q.score.ai_messages,
+    scores: { global: q.score.global, dims: q.score.dims }, totals: { anomalies: q.score.anomalies, confirmed: q.score.confirmed, suspected: q.score.suspected, by_severity: q.score.by_severity, by_category: q.score.by_category },
+  }).select("id").single();
+  if (runErr || !run) return { status: 500, body: { error: "Enregistrement de l'analyse impossible" } };
+  const fresh = results.flatMap((r) => r.anomalies).filter((x) => !statuses.has(x.fingerprint));
+  let inserted = 0;
+  for (let i = 0; i < fresh.length; i += 500) {
+    const rows = fresh.slice(i, i + 500).map((x: Anomaly) => ({ user_id: uid, run_id: run.id, ...x }));
+    // Conflit sur l'empreinte : l'anomalie existe déjà (et garde son statut) → ignorée.
+    const { error, count } = await db.from("quality_anomalies").upsert(rows, { onConflict: "user_id,fingerprint", ignoreDuplicates: true, count: "exact" });
+    if (error) { console.error("quality_anomalies", error.message); return { status: 500, body: { error: "Enregistrement des anomalies impossible" } }; }
+    inserted += count ?? rows.length;
+  }
+  await audit(uid, "run", run.id, "run", { period_days: days, new_anomalies: inserted, ruleset: RULESET });
+  return { status: 200, body: { ok: true, run_id: run.id, new_anomalies: inserted, score: q.score.global, conversations: q.score.conversations } };
+}
+
 export async function handleQuality(action: string, body: any, uid: string): Promise<Response | null> {
   try {
     return await route(action, body, uid);
   } catch (e) {
     if (e instanceof TooLarge) return json({ error: e.message, too_large: true }, 413);
+    if (e instanceof Busy) return json({ error: e.message, busy: true }, 429);
     throw e;
   }
 }
@@ -116,77 +203,20 @@ async function route(action: string, body: any, uid: string): Promise<Response |
   switch (action) {
     // ---------- Vue d'ensemble : indicateurs calculés à la demande, sans écriture ni appel IA ----------
     case "quality_overview": {
-      const t0 = Date.now();
-      const now = Date.now();
-      const p = periodFrom(body, now);
-      const day = new Date(now - DAY).toISOString();
-      const [bundles, statuses, account, usage, timings, funnel, runs, openUnconfirmed, handoffs, openAnoms] = await Promise.all([
-        loadBundles(uid, p),
-        statusMap(uid),
-        loadAccount(uid),
-        paged<any>((a, b) => db.from("ai_usage").select("chat_id,tokens_in,tokens_out,estimated_usd,created_at,outcome,error_category").eq("user_id", uid).gte("created_at", p.start).order("id").range(a, b)),
-        paged<any>((a, b) => db.from("replies").select("status,claimed_at,sent_at").eq("user_id", uid).eq("status", "sent").gte("created_at", p.start).order("id").range(a, b)),
-        paged<any>((a, b) => db.from("funnel_events").select("kind,detail").eq("user_id", uid).gte("created_at", day).in("kind", ["claim_blocked", "quality_fix", "ai_failure"]).order("id").range(a, b)),
-        db.from("quality_runs").select("id,created_at,period_start,period_end,ruleset,conversations,ai_messages,scores").eq("user_id", uid).order("created_at", { ascending: false }).limit(30),
-        db.from("replies").select("id", { count: "exact", head: true }).eq("user_id", uid).eq("status", "unconfirmed").not("error", "ilike", "Vérifié manuellement%"),
-        db.from("chats").select("id", { count: "exact", head: true }).eq("user_id", uid).eq("handoff_open", true),
-        db.from("quality_anomalies").select("id", { count: "exact", head: true }).eq("user_id", uid).in("status", ["open", "in_progress"]),
-      ]);
-      const results = analyse(bundles, p);
-      const q = qualityMetrics(results, (fp) => statuses.get(fp));
-      const cap = account?.settings?.ai_daily_max_calls ?? null;
-      const priced = !!parsePrice(account?.settings?.ai_price_per_mtok ?? null);
-      const u = usageMetrics(usage, timings, { now, cap: cap === null ? null : Number(cap), priced });
-      const interventions = sortInterventions(bundles.map((b) => interventionFor(b, now)).filter((x) => x !== null) as any);
-      const repetitionIssues = ["near_duplicate", "repeated_sentence", "exact_repeat"];
-      const day24 = new Date(now - DAY).toISOString();
-      const alerts = liveAlerts({
-        refusedActions24h: bundles.flatMap((b) => b.actions).filter((a) => a.status === "refused" && a.created_at >= day24).length,
-        claimBlocked24h: funnel.filter((f: any) => f.kind === "claim_blocked").length,
-        providerErrors24h: usage.filter((r: any) => r.error_category === "call_failed" && r.created_at >= day24).length,
-        unconfirmedOpen: openUnconfirmed.count ?? 0,
-        repetitionsBlocked24h: funnel.filter((f: any) => f.kind === "quality_fix" && (f.detail?.issues ?? []).some((i: string) => repetitionIssues.includes(i))).length,
-        handoffsOpen: handoffs.count ?? 0,
-        todayCalls: u.today_calls, cap: u.daily_cap,
-        suspendedReplies24h: results.flatMap((r) => r.anomalies).filter((a) => a.kind === "reply_despite_suspension" && a.occurred_at >= day24).length,
-      });
-      const titles = new Map(bundles.map((b) => [b.chat.id, b.chat.title ?? null]));
-      return json({
-        period: p, grid: GRID, score: q.score, metrics: { ...q.metrics, interventions: { value: interventions.length }, open_anomalies: { value: openAnoms.count ?? 0 } },
-        trend: q.trend, runs: runs.data ?? [], usage: u, alerts,
-        interventions: interventions.slice(0, 100).map((i) => ({ ...i, title: titles.get(i.chat_id) ?? null })),
-        pending_detected: results.reduce((s, r) => s + r.anomalies.filter((a) => !statuses.has(a.fingerprint)).length, 0),
-        computed_ms: Date.now() - t0,
-      });
+      const days = daysFrom(body);
+      // Même compte, même période déjà en cours : le calcul est partagé, pas refait.
+      return json(await guarded(uid, `overview:${days}`, () => overview(uid, days)));
     }
 
     // ---------- Analyse enregistrée : anomalies conservées (statut existant jamais écrasé) + historique du score ----------
     case "quality_run": {
       const { data: last } = await db.from("quality_runs").select("created_at").eq("user_id", uid).order("created_at", { ascending: false }).limit(1).maybeSingle();
       if (last && Date.now() - Date.parse(last.created_at) < RUN_COOLDOWN_MS) return json({ error: "Une analyse vient d'être lancée : réessaie dans une minute." }, 429);
-      const p = periodFrom(body);
-      const bundles = await loadBundles(uid, p);
-      const results = analyse(bundles, p);
-      const statuses = await statusMap(uid);
-      const q = qualityMetrics(results, (fp) => statuses.get(fp));
-      const { data: run, error: runErr } = await db.from("quality_runs").insert({
-        user_id: uid, created_by: uid, period_start: p.start, period_end: p.end, ruleset: RULESET,
-        conversations: q.score.conversations, ai_messages: q.score.ai_messages,
-        scores: { global: q.score.global, dims: q.score.dims }, totals: { anomalies: q.score.anomalies, confirmed: q.score.confirmed, suspected: q.score.suspected, by_severity: q.score.by_severity, by_category: q.score.by_category },
-      }).select("id").single();
-      if (runErr || !run) return json({ error: "Enregistrement de l'analyse impossible" }, 500);
-      const fresh = results.flatMap((r) => r.anomalies).filter((a) => !statuses.has(a.fingerprint));
-      let inserted = 0;
-      for (let i = 0; i < fresh.length; i += 500) {
-        const rows = fresh.slice(i, i + 500).map((a: Anomaly) => ({ user_id: uid, run_id: run.id, ...a }));
-        // Conflit sur l'empreinte : l'anomalie existe déjà (et garde son statut) → ignorée.
-        const { error, count } = await db.from("quality_anomalies").upsert(rows, { onConflict: "user_id,fingerprint", ignoreDuplicates: true, count: "exact" });
-        if (error) { console.error("quality_anomalies", error.message); return json({ error: "Enregistrement des anomalies impossible" }, 500); }
-        inserted += count ?? rows.length;
-      }
-      await audit(uid, "run", run.id, "run", { period_days: Math.round((Date.parse(p.end) - Date.parse(p.start)) / DAY), new_anomalies: inserted, ruleset: RULESET });
-      return json({ ok: true, run_id: run.id, new_anomalies: inserted, score: q.score.global, conversations: q.score.conversations });
+      const days = daysFrom(body);
+      const out = await guarded(uid, `run:${days}`, () => saveRun(uid, days));
+      return json(out.body, out.status);
     }
+
 
     // ---------- Centre d'anomalies : changement de statut journalisé ----------
     case "quality_anomaly_update": {
@@ -287,9 +317,17 @@ async function route(action: string, body: any, uid: string): Promise<Response |
     // ---------- Non-régression : chaque correction validée rejouée dans le vrai moteur (simulation) ----------
     case "quality_regression": {
       const { data } = await db.from("quality_corrections").select("id,situation,bad_reply,recommended_reply,rule").eq("user_id", uid).eq("status", "validated").order("id").limit(100);
-      const out = [];
-      for (const c of data ?? []) out.push({ id: c.id, ...(await regressionCheck(c, Date.now())) });
-      await audit(uid, "simulation", null, "regression", { cases: out.length, failed: out.filter((x) => !x.pass).length });
+      // Rejeu borné dans le temps : les cas non rejoués sont signalés, jamais comptés comme réussis.
+      const out = await guarded(uid, "regression", async () => {
+        const res: any[] = [];
+        const t0 = performance.now();
+        for (const c of data ?? []) {
+          if (performance.now() - t0 > ANALYSIS_BUDGET_MS) { res.push({ id: c.id, pass: null, skipped: true, detail: "Non rejoué : limite de temps atteinte, relance le rejeu." }); continue; }
+          res.push({ id: c.id, ...(await regressionCheck(c, Date.now())) });
+        }
+        return res;
+      });
+      await audit(uid, "simulation", null, "regression", { cases: out.length, failed: out.filter((x) => x.pass === false).length, skipped: out.filter((x) => x.skipped).length });
       return json({ ok: true, results: out });
     }
 

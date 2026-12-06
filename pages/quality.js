@@ -14,7 +14,8 @@ const usd = (x) => x === null || x === undefined ? "non mesurable" : `${Number(x
 const pctTxt = (m) => m?.value === null || m?.value === undefined ? "non mesurable" : `${String(m.value).replace(".", ",")} %`;
 const chatLink = (id, label = "Ouvrir la conversation") => id ? `<a href="#/app/conversations" data-chat="${Number(id)}">${esc(label)}</a>` : "—";
 const bindChatLinks = (root) => $$("[data-chat]", root).forEach((a) => a.addEventListener("click", () => { state.selectedChat = Number(a.dataset.chat); }));
-let days = 7;
+// 24 h par défaut : l'analyse la plus légère s'affiche d'abord ; 7 et 14 jours sont chargés à la demande.
+let days = 1;
 
 export async function viewAiQuality(main, tab) {
   const t = TABS.some(([k]) => k === tab) ? tab : "synthese";
@@ -32,21 +33,37 @@ export async function viewAiQuality(main, tab) {
 
 // ---------- Synthèse ----------
 let overviewCache = null;
-async function loadOverview(force = false) {
+// Analyse progressive : si le serveur atteint sa limite de temps, il renvoie l'avancement et garde en mémoire les
+// conversations déjà analysées ; la demande suivante reprend la suite. Arrêt si plus rien n'avance.
+async function loadOverview(force = false, onProgress = null) {
   if (!force && overviewCache && overviewCache.days === days && Date.now() - overviewCache.at < 60_000) return overviewCache.data;
-  const data = await api("quality_overview", { days });
-  overviewCache = { days, at: Date.now(), data };
-  return data;
+  let last = -1;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const data = await api("quality_overview", { days });
+    if (!data?.partial) { overviewCache = { days, at: Date.now(), data }; return data; }
+    onProgress?.(data);
+    if (data.analysis.analysed <= last) break;
+    last = data.analysis.analysed;
+  }
+  throw Object.assign(new Error("L'analyse n'a pas pu se terminer dans la limite de temps de calcul du serveur. Choisis une période plus courte (24 h), ou réessaie dans une minute."), { qaLimit: true });
 }
+const progressHtml = (d) => `<div class="small muted" style="margin:16px 0">${esc(d.message)} (${d.analysis.analysed} / ${d.analysis.total})</div>`;
 const periodPicker = () => segmented("qa-days", [["1", "24 h"], ["7", "7 jours"], ["14", "14 jours"]], String(days), "Période analysée");
 
 async function tabSummary(body) {
-  const o = await loadOverview();
+  let o;
+  try { o = await loadOverview(false, (d) => { body.innerHTML = progressHtml(d) + loadingState(); }); }
+  catch (e) {
+    // Limite de volume, de temps ou analyse déjà en cours : message clair, et le choix de période reste disponible.
+    body.innerHTML = `<div class="row" style="margin:8px 0 12px">${periodPicker()}</div>${alertBox("warn", esc(e.message || String(e)))}`;
+    bindSegmented($("#qa-days"), (v) => { days = Number(v); window.relaisRender(); });
+    return;
+  }
   const s = o.score, m = o.metrics;
   const tone = s.global === null ? "" : s.global >= 85 ? "ok" : s.global >= 70 ? "warn" : "err";
   const alerts = o.alerts.map((a) => alertBox(a.level === "critical" ? "err" : a.level === "warning" ? "warn" : "info", `<strong>${esc(a.label)}</strong> : ${nf.format(a.count)}`)).join("");
   body.innerHTML = `<div class="row" style="justify-content:space-between;margin:8px 0 12px">${periodPicker()}
-      <div class="row"><span class="small muted">Calculé en ${nf.format(o.computed_ms)} ms · ${nf.format(o.pending_detected)} anomalie(s) non enregistrée(s)</span>
+      <div class="row"><span class="small muted">Calculé en ${nf.format(o.computed_ms)} ms${o.analysis ? ` (analyse ${nf.format(o.analysis.analysis_ms)} ms, ${nf.format(o.analysis.cached)} conversation(s) déjà analysée(s) réutilisée(s))` : ""} · ${nf.format(o.pending_detected)} anomalie(s) non enregistrée(s)</span>
       <button type="button" class="btn-sm" id="qa-run">${icon("refresh")}Enregistrer l'analyse</button></div></div>
     ${alerts}
     <div class="stats-grid">
@@ -198,8 +215,9 @@ async function tabCorrections(body) {
   })));
   $("#cor-regress").addEventListener("click", (e) => busy(e.currentTarget, async () => {
     try { const r = await api("quality_regression");
-      const ko = r.results.filter((x) => !x.pass);
-      $("#cor-res").innerHTML = r.results.length ? alertBox(ko.length ? "warn" : "ok", `<strong>${r.results.length - ko.length} / ${r.results.length} cas conformes</strong> (simulation dans le moteur, aucun envoi).${ko.length ? `<ul class="small">${ko.map((x) => `<li>Cas n° ${x.id} : ${esc(x.detail)}</li>`).join("")}</ul>` : ""}`) : alertBox("info", "Aucun cas validé à rejouer.");
+      const ko = r.results.filter((x) => x.pass === false), skipped = r.results.filter((x) => x.skipped);
+      const ok = r.results.length - ko.length - skipped.length;
+      $("#cor-res").innerHTML = r.results.length ? alertBox(ko.length || skipped.length ? "warn" : "ok", `<strong>${ok} / ${r.results.length} cas conformes</strong> (simulation dans le moteur, aucun envoi).${skipped.length ? ` ${skipped.length} cas non rejoué(s) faute de temps : relance le rejeu.` : ""}${ko.length ? `<ul class="small">${ko.map((x) => `<li>Cas n° ${x.id} : ${esc(x.detail)}</li>`).join("")}</ul>` : ""}`) : alertBox("info", "Aucun cas validé à rejouer.");
     } catch (err) { fail(err); }
   }));
 }

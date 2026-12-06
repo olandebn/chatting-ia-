@@ -8,7 +8,7 @@ moteur, **sans envoyer de message, sans appel NoTrack et sans modifier les conve
 
 | Onglet | Contenu |
 |---|---|
-| Synthèse | Score global /100 (règles v1), score par dimension, conversations analysées, taux d'incohérence, réponses répétitives, messages mal compris, photos promises non envoyées, actions bloquées, envois incertains, interventions, consommation NoTrack, alertes 24 h, évolution quotidienne. Période : 24 h, 7 j ou 14 j. Bouton « Enregistrer l'analyse ». |
+| Synthèse | Période par défaut : 24 h. Score global /100 (règles v1), score par dimension, conversations analysées, taux d'incohérence, réponses répétitives, messages mal compris, photos promises non envoyées, actions bloquées, envois incertains, interventions, consommation NoTrack, alertes 24 h, évolution quotidienne. Période au choix : 24 h, 7 j ou 14 j. Bouton « Enregistrer l'analyse ». |
 | Anomalies | Filtres gravité, statut, catégorie. Fiche : type, gravité, certitude, date, conversation (lien), message, règle, preuve masquée, cause probable, correction suggérée, statut, note, historique des décisions. |
 | Intervention nécessaire | Média non reçu (≥ 2 fois), envoi incertain, erreurs répétées, contact agacé, demande d'humain, IA suspendue après un refus, reprise humaine ouverte, détresse (badge « Aucune sollicitation commerciale »). |
 | Corrections | Bibliothèque des cas validés, validation ou retrait, rejeu de non-régression. |
@@ -81,7 +81,33 @@ Migration additive : `supabase/migrations/20261211090000_ai_quality_center.sql`,
 | `quality_simulate` | Simulation dans le laboratoire |
 | `quality_scenarios` | Liste des scénarios difficiles |
 
-Limites : période de 14 jours au plus, et 10 000 messages chargés au plus (réponse 413 au-delà). Le module n'ajoute **aucun appel NoTrack**.
+Le module n'ajoute **aucun appel NoTrack**.
+
+## Protections du temps de calcul (`functions/quality/guard.ts`)
+
+Une Edge Function dispose d'environ 2 s de CPU par requête, et la fonction `api` sert aussi les actions habituelles.
+Aucune règle métier n'est modifiée par ces protections.
+
+| Protection | Fonctionnement |
+|---|---|
+| Volume explicite | 14 jours au plus. Les messages sont comptés en base **avant** tout chargement : au-delà de 10 000 (7 jours de contexte compris), réponse 413 avec un message clair. Le chargement s'arrête aussi à cette limite. |
+| Budget de temps | L'analyse s'arrête après 1 000 ms. Elle estime le coût de chaque conversation avant de la lancer, en commençant par les plus longues. Au moins une conversation est analysée par requête. |
+| Analyse progressive | Si le budget est atteint, la réponse est « partielle » : l'avancement seulement, **jamais de score incomplet**. Les conversations déjà analysées restent en mémoire, la page relance la demande et reprend la suite. Elle s'arrête si plus rien n'avance, et rien n'est enregistré tant que l'analyse est partielle. |
+| Recalculs évités | Cache par conversation et par période. L'empreinte couvre les messages, les envois, les actions, les drapeaux du contact, les paiements et les liens. Une conversation inchangée n'est pas réanalysée. La période est alignée sur 5 minutes. |
+| Requêtes simultanées | Une demande identique en cours est partagée. Une autre analyse lourde du même compte reçoit une réponse 429 (« déjà en cours »). Au plus deux analyses lourdes tournent par instance. L'enregistrement reste limité à une analyse par minute. |
+| Pas de blocage | Une pause est faite toutes les ~40 ms de calcul, ce qui laisse passer les autres requêtes de la fonction. Le temps de ces pauses n'est pas décompté du budget. |
+| Non-régression | Le rejeu est borné dans le temps : un cas non rejoué est signalé, jamais compté comme réussi. |
+
+Limites connues :
+* Le cache et les verrous vivent dans la mémoire d'une instance. Si la requête suivante arrive sur une autre instance, elle recommence le calcul, toujours sous le même budget.
+* Une seule conversation de plusieurs milliers de messages peut à elle seule approcher le budget, car au moins une conversation est analysée par requête.
+
+Mesures hors production, sur des données synthétiques au profil réel (7 571 messages, 89 conversations) :
+* 1re requête : ≈ 1,1 s d'analyse (résultat partiel) ;
+* 2e requête : ≈ 0,4 s, analyse terminée ;
+* affichage répété : < 10 ms d'analyse.
+
+La page affiche « Calculé en … ms » avec le détail de l'analyse et du cache.
 
 L'estimation de coût du laboratoire utilise la moyenne réelle des tokens des 7 derniers jours et le tarif configuré.
 
@@ -92,7 +118,8 @@ L'estimation de coût du laboratoire utilise la moyenne réelle des tokens des 7
 * `quality/rules_test.ts` : chaque famille de règles, faux positifs, période, empreintes stables, minimisation, score, intervention.
 * `quality/simulate_test.ts` : 10 scénarios difficiles, suspension, timeout, reprise, refus, détresse, comparaison A/B, coût, validation d'entrée.
 * `quality/metrics_test.ts` : indicateurs, indicateurs non mesurables, coûts et plafond, alertes, non-régression, performance.
-* `api/quality_test.ts` : pas d'envoi ni d'IA, écritures limitées aux tables `quality_*`, filtre par compte, journalisation, RLS de la migration.
+* `quality/guard_test.ts` : cache identique au moteur, invalidation, cloisonnement par compte, budget et reprise progressive, pauses non décomptées, verrous, période alignée.
+* `api/quality_test.ts` : pas d'envoi ni d'IA, écritures limitées aux tables `quality_*`, filtre par compte, journalisation, RLS de la migration, protections CPU.
 
 ## Mise en production (à faire seulement après autorisation)
 
