@@ -63,20 +63,48 @@ export type ContactSpend = {
   confirmedPurchase: boolean; // au moins un paiement réellement confirmé (Stars, lien, vente saisie)
   interest: boolean;        // intérêt commercial clair (statut persistant ou intention de ce tour)
 };
-export type BudgetVerdict = { verdict: "allow" | "simulate" | "suspend"; reason: string | null; limitCalls: number | null; limitUsd: number | null };
+export type BudgetVerdict = {
+  verdict: "allow" | "simulate" | "suspend"; reason: string | null; limitCalls: number | null; limitUsd: number | null;
+  /** Mode actif, sans achat, avec une limite d'appels : le plafond est re-vérifié au moment de réserver l'appel (appels simultanés). */
+  enforce?: boolean;
+};
+
+/** Levée quand la réservation d'un appel dépasse le plafond du contact (deux tours simultanés à la limite). Aucun appel n'est fait. */
+export class ContactBudgetReached extends Error {
+  constructor(public readonly reason: string) { super(reason); this.name = "ContactBudgetReached"; }
+}
+
+/** Rang de la réservation parmi les appels du contact (réussis + réservations vivantes, id ≤ la sienne) : au-delà de la limite, refus. */
+export function contactRankAllows(rank: number, limit: number | null): boolean {
+  return limit === null || limit <= 0 || rank <= limit;
+}
+
+/** Intérêt clair exprimé DANS CE LOT (prix, achat, paiement) : il passe avant le budget, pour que l'offre réelle parte.
+ *  Le statut persistant « Intéressé » ne suffit pas : il élargit la limite (multiplicateur), il ne la supprime pas. */
+export function turnShowsInterest(text: string, intent: string, offerPending: boolean): boolean {
+  if (INTEREST_INTENTS.has(intent) || intent === "price_question") return true;
+  const np = classifyNoPay(text, { offerPending });
+  return !np.suspend && (np.signal === "interest" || np.signal === "price_question");
+}
+
+/** Une suspension « À examiner » (budget) est levée par un achat confirmé : livraison et support doivent rester possibles.
+ *  Jamais pour un « Pas payé », une suspension manuelle ou une demande de ne plus être contacté. */
+export function budgetSuspensionLiftable(source: string | null | undefined, purchased: boolean, doNotContact = false): boolean {
+  return source === "budget" && purchased && !doNotContact;
+}
 
 /** Décision avant un appel IA. Un client qui a payé n'a pas de limite ; un contact intéressé a une limite élargie. */
 export function budgetDecision(p: ProfitSettings, sp: ContactSpend): BudgetVerdict {
   const k = sp.interest ? p.interestFactor : 1;
   const limitCalls = p.maxCalls === null || p.maxCalls <= 0 ? null : Math.round(p.maxCalls * k);
   const limitUsd = p.maxUsd === null || p.maxUsd <= 0 ? null : Math.round(p.maxUsd * k * 1e6) / 1e6;
-  const allow: BudgetVerdict = { verdict: "allow", reason: null, limitCalls, limitUsd };
+  const allow: BudgetVerdict = { verdict: "allow", reason: null, limitCalls, limitUsd, enforce: p.mode === "on" && !sp.confirmedPurchase && limitCalls !== null };
   if (p.mode === "off" || sp.confirmedPurchase) return allow;
   let reason: string | null = null;
   if (limitCalls !== null && sp.calls >= limitCalls) reason = `${sp.calls} appels IA sans achat (limite ${limitCalls}${sp.interest ? ", intérêt exprimé" : ""})`;
   else if (limitUsd !== null && sp.usd !== null && sp.usd >= limitUsd) reason = `coût IA ${sp.usd.toFixed(4)} $ sans achat (limite ${limitUsd} $${sp.interest ? ", intérêt exprimé" : ""})`;
   if (!reason) return allow;
-  return { verdict: p.mode === "on" ? "suspend" : "simulate", reason: `Budget IA par contact atteint : ${reason}`, limitCalls, limitUsd };
+  return { verdict: p.mode === "on" ? "suspend" : "simulate", reason: `Budget IA par contact atteint : ${reason}`, limitCalls, limitUsd, enforce: allow.enforce };
 }
 
 // ---------- Première évocation des offres ----------

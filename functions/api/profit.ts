@@ -77,7 +77,7 @@ export function profitSummary(i: ProfitInput) {
   const revenueByCurrency: Record<string, number> = {};
   for (const p of i.payments) {
     if (p.amount === null) continue;
-    const c = (p.currency ?? "?").toUpperCase();
+    const c = p.currency && p.currency.trim() ? p.currency.trim().toUpperCase() : "DEVISE INCONNUE"; // jamais deviné, jamais converti
     revenueByCurrency[c] = Math.round(((revenueByCurrency[c] ?? 0) + Number(p.amount)) * 100) / 100;
   }
   const starsRevenue = paidOrders.reduce((t, o) => t + Number(o.star_count ?? 0), 0);

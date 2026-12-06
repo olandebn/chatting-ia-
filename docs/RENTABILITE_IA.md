@@ -10,6 +10,41 @@ Retour arrière : worker v42, webhook v18, API v21 (les nouvelles colonnes peuve
 Le tableau de bord (réglages, rentabilité, filtre « À examiner ») est publié sur GitHub Pages (fusion de cette
 branche dans `main`, avec ton accord, le 6 décembre 2026).
 
+## Durcissement (après validation de la stratégie)
+
+Paramètres validés : évocation vers 6 messages (si le contexte s'y prête, désactivée tant que tu ne l'actives pas),
+15 appels sans intérêt clair, 30 pour un contact réellement intéressé, 0,03 $ (0,06 $ si intérêt), refus explicite →
+« Pas payé », plafond atteint sans refus → « À examiner » (catégorie inchangée). **Mode par défaut : simulation.**
+
+| Point vérifié | Constat | Correction |
+|---|---|---|
+| Appels simultanés | Une seule réponse ouverte par discussion (index unique), mais le budget ne comptait que les appels terminés : une réponse reprise après expiration pouvait tourner en parallèle. | En mode actif, chaque réservation d'appel re-vérifie le plafond du contact par **rang** (appels réussis + réservations en cours, depuis la réactivation). À la limite, un seul tour passe ; l'autre place le contact « À examiner » sans appel facturé. Comptage impossible : réponse différée, jamais d'appel. |
+| Statut « Intéressé » | **Défaut trouvé** : un contact au statut Intéressé / Offre présentée échappait toujours au budget (la limite de 30 ne s'appliquait jamais). | Seul un intérêt exprimé **dans le message en cours** (prix, achat, paiement) passe outre ; le statut élargit la limite (×2), il ne la supprime pas. |
+| Offre réelle | Intention d'achat claire → l'offre du catalogue part telle quelle (prix compris), sans appel IA, même budget épuisé. Catalogue vide → aucun prix ni média inventé. | Tests ajoutés. |
+| Après achat | Aucune limite pour un client confirmé (paiement, commande Stars payée, vente saisie). Mais un contact déjà « À examiner » qui achetait restait suspendu. | Le webhook lève la suspension **budget** dès qu'un achat confirmé existe (nouveau budget, propriétaire prévenu). Jamais pour « Pas payé », une suspension manuelle ou « ne plus contacter ». |
+| Statistiques | Ventes confirmées uniquement ; commandes offertes, annulées, remboursées exclues ; devises séparées, Stars non convertis ; marge seulement sur un CA en $. | Paiement sans devise : « DEVISE INCONNUE » (plus « ? »), jamais converti. |
+
+Une réponse peut encore faire jusqu'à deux appels de correction (répétition, affirmation non prouvée) après le premier :
+ils comptent ensuite dans le total, donc un contact peut dépasser la limite de 2 appels au plus sur son dernier tour.
+
+### Simulation sur tout l'historique disponible (4 déc. 17 h → 6 déc. 17 h 50 UTC)
+
+20 contacts avec appels IA, 1 129 appels, 0,688 $. Aucun acheteur sur la période. Limite ×2 pour les contacts au statut
+Intéressé / Offre présentée ; filet 0,03 $ (0,06 $).
+
+| Appels max sans intérêt | Contacts « À examiner » | Appels évités | Coût évité | Dont intérêt exprimé après le seuil | Dont statut Intéressé |
+|---|---|---|---|---|---|
+| 10 | 10 | 953 | 0,599 $ | 2 | 2 |
+| **15 (retenu)** | **9** | **897** | **0,568 $** | **2** | **2** |
+| 20 | 8 | 845 | 0,538 $ | 2 | 2 |
+| 30 | 6 | 753 | 0,479 $ | 2 | 2 |
+
+Faux positifs possibles : avec 15, **2 des 9 contacts** ont manifesté un intérêt (prix, achat, offre) **après** le moment où
+ils auraient été suspendus. Avec la nouvelle règle, un message montrant cet intérêt passe quand même et reçoit l'offre réelle ;
+mais l'IA ne relance pas d'elle-même entre-temps, et un contact « À examiner » ne reçoit plus de réponse ordinaire.
+**L'effet sur les ventes reste inconnu** : aucune vente confirmée sur la période, et la simulation ne peut pas savoir ce que
+ces conversations auraient rapporté. Aucun des trois contacts « Pas payé » n'atteint le seuil.
+
 ## Ce qui change
 
 | Besoin | Réalisation | Où |
@@ -72,8 +107,8 @@ Période disponible dans `ai_usage` : **4 déc. 17 h → 6 déc. 17 h (≈ 2 jou
 
 ## Tests
 
-`deno test --allow-read --allow-env worker api` (depuis `functions/`) : **276 réussis, 0 échec**, dont 12 nouveaux
-(`worker/profit_test.ts`) et 3 (`api/profit_test.ts`) : refus explicite, hésitation, question de prix,
+`deno test --allow-read --allow-env worker api` (depuis `functions/`) : **283 réussis, 0 échec**, dont 12 + 6 nouveaux
+(`worker/profit_test.ts`, `worker/profit_hardening_test.ts`) et 4 (`api/profit_test.ts`) : refus explicite, hésitation, question de prix,
 contact intéressé, contact neutre (évocation unique), budget dépassé (actif / simulation / sans tarif), réponse de
 sécurité jamais bloquée, achat confirmé, intervention humaine, suspension pendant l'envoi, réactivation,
 aucune sollicitation après refus / arrêt / minorité. `deno check */index.ts` : OK.

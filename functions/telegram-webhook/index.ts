@@ -2,6 +2,7 @@
 import { cfg, db, draftStore, effectiveMode, loadAccount, sendBusiness, tg } from "./core.ts";
 import { sendValidatedDraft } from "../worker/send_state.ts";
 import { detectResumeRequest } from "../worker/nopay.ts";
+import { budgetSuspensionLiftable } from "../worker/profit.ts";
 import { handleStarsUpdate, logPaymentDiagnostics } from "../worker/stars_db.ts";
 
 const HELP =
@@ -224,6 +225,19 @@ async function handleBusinessMessage(m: any) {
   }).eq("id", chat.id);
   await db.from("events").insert({ user_id: uid, chat_id: chat.id, kind: "received" });
 
+  // « À examiner » (budget) + achat confirmé : la suspension est levée pour que livraison et support restent assurés.
+  // Jamais pour « Pas payé », une suspension manuelle ou « ne plus contacter ». Nouveau budget à partir de maintenant.
+  if (chat.ai_suspended && chat.ai_suspended_source === "budget" && budgetSuspensionLiftable(chat.ai_suspended_source, await hasConfirmedPurchase(chat.id), !!chat.do_not_contact)) {
+    const { data: lifted } = await db.from("chats").update({ ai_suspended: false, ai_suspended_at: null, ai_suspended_reason: null, ai_suspended_source: null, resume_requested_at: null, ai_budget_reset_at: now.toISOString() })
+      .eq("id", chat.id).eq("ai_suspended", true).eq("ai_suspended_source", "budget").select("id");
+    if ((lifted ?? []).length) {
+      chat.ai_suspended = false;
+      await db.from("events").insert({ user_id: uid, chat_id: chat.id, kind: "ai_resumed_purchase" });
+      if (bc.user_chat_id) {
+        await tg("sendMessage", { chat_id: bc.user_chat_id, text: `✅ ${chat.title ?? "Un contact"} n'est plus « À examiner » : un achat confirmé existe. L'IA lui répond de nouveau (livraison et support).` }).catch(() => {});
+      }
+    }
+  }
   if (chat.ai_suspended) {
     // Le retour du contact ne réactive jamais l'IA. Une demande explicite de reprise est signalée une fois au propriétaire.
     if (!chat.resume_requested_at && detectResumeRequest(text)) {
@@ -314,3 +328,15 @@ Deno.serve(async (req) => {
   }
   return new Response("ok"); // toujours 200 pour éviter les renvois en boucle
 });
+
+/** Achat réellement confirmé pour ce contact : paiement confirmé, commande Stars payée ou vente saisie par le propriétaire.
+ *  En cas d'erreur de lecture : false (la suspension reste, le propriétaire garde la main). */
+async function hasConfirmedPurchase(chatId: number): Promise<boolean> {
+  const [p, o, m] = await Promise.all([
+    db.from("payments").select("id").eq("chat_id", chatId).eq("status", "confirmed").limit(1),
+    db.from("star_orders").select("id").eq("chat_id", chatId).in("status", ["paid", "delivered", "delivery_failed"]).limit(1),
+    db.from("crm_manual_sales").select("id").eq("chat_id", chatId).limit(1),
+  ]);
+  if (p.error || o.error || m.error) return false;
+  return !!(p.data?.length || o.data?.length || m.data?.length);
+}
