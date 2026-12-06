@@ -63,8 +63,9 @@ Deno.test("identité : jamais « je suis une vraie personne »", () => {
   for (const t of ["oui je suis une vraie personne", "je ne suis pas une IA", "je suis réelle 😘", "c'est bien moi qui t'écris"]) {
     assert(validateClaims(t, NO_CLAIM).violations.includes("human_claim"), t);
   }
-  assertEquals(validateClaims("je suis une créatrice virtuelle, aidée par une IA", NO_CLAIM).violations, []);
-  for (const f of FALLBACKS.identity) assertEquals(validateClaims(f, NO_CLAIM).violations, [], f);
+  // Réponse honnête quand la personne en parle ; sans question, le rappel est retiré (conversation_claims_test.ts).
+  assertEquals(validateClaims("je suis une créatrice virtuelle, aidée par une IA", { ...NO_CLAIM, identityAsked: true }).violations, []);
+  for (const f of FALLBACKS.identity) assertEquals(validateClaims(f, { ...NO_CLAIM, identityAsked: true }).violations, [], f);
 });
 
 function turn(batch: Msg[], recent: Msg[] = []): TurnState {
