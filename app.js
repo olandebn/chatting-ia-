@@ -6,7 +6,8 @@ import { viewConversations, viewContacts } from "./pages/conversations.js";
 import { viewStats } from "./pages/stats.js";
 import { viewMedia, resetVault } from "./pages/media.js";
 import { viewOffers } from "./pages/offers.js";
-import { viewAiConfig, viewPersona, viewQuality, viewAutomations } from "./pages/ai.js";
+import { viewAiConfig, viewPersona, viewAutomations } from "./pages/ai.js";
+import { viewAiQuality } from "./pages/quality.js";
 import { viewConnections, viewSettings, viewLogs, viewAdmin } from "./pages/admin.js";
 import { viewSocialAutomation } from "./social.js";
 import { fmtDate } from "./ui.js";
@@ -17,7 +18,7 @@ const root = document.getElementById("root");
 const NAV = [
   ["Principal", [["accueil", "Vue d'ensemble", "home"], ["conversations", "Conversations", "chat"], ["contacts", "Contacts", "users"], ["stats", "Statistiques", "chart"]]],
   ["Contenu & ventes", [["medias", "Bibliothèque média", "image"], ["offres", "Offres & paiements", "star"], ["publications", "Publications sociales", "share"]]],
-  ["Intelligence artificielle", [["ia", "Configuration IA", "cpu"], ["personnalite", "Personnalité & mémoire", "brain"], ["qualite", "Qualité des réponses", "sparkle"], ["automatisations", "Automatisations", "zap"]]],
+  ["Intelligence artificielle", [["ia", "Configuration IA", "cpu"], ["personnalite", "Personnalité & mémoire", "brain"], ["qualite", "Qualité IA", "sparkle"], ["automatisations", "Automatisations", "zap"]]],
   ["Administration", [["connexions", "Connexions & intégrations", "plug"], ["parametres", "Paramètres", "settings"], ["journaux", "Journaux & diagnostics", "list"], ["admin", "Administration", "shield", true]]],
 ];
 // Anciennes adresses (V5) → nouvelles pages.
@@ -27,7 +28,7 @@ const VIEWS = {
   accueil: viewOverview, conversations: viewConversations, contacts: viewContacts, stats: viewStats,
   medias: viewMedia, offres: viewOffers,
   publications: (main) => viewSocialAutomation(main, { sb, esc, toast, fail, fmtDate }),
-  ia: viewAiConfig, personnalite: viewPersona, qualite: viewQuality, automatisations: viewAutomations,
+  ia: viewAiConfig, personnalite: viewPersona, qualite: viewAiQuality, automatisations: viewAutomations,
   connexions: viewConnections, parametres: viewSettings, journaux: viewLogs, admin: viewAdmin,
 };
 
