@@ -3,6 +3,7 @@ import { authUser, CORS, db, draftStore, json, loadAccount, sendBusiness, tg, cf
 import { parseReplyId, retryBlockReason, sendValidatedDraft } from "../worker/send_state.ts";
 import { reconcileStars, sendTestOffer } from "../worker/stars_db.ts";
 import { saveStarsSettings, STARS_SETTINGS_COLUMNS } from "./stars_settings.ts";
+import { handleQuality } from "./quality.ts";
 import { PROFIT_COLUMNS, profitSummary, validateProfitSettings } from "./profit.ts";
 
 // Lecture paginée (les tables d'usage dépassent vite 1 000 lignes : un comptage tronqué fausserait les coûts).
@@ -54,6 +55,11 @@ Deno.serve(async (req) => {
   const uid = user.id;
 
   try {
+    // Qualité IA : lecture et décisions du propriétaire sur ses propres données (aucun envoi, aucun appel IA).
+    if (typeof action === "string" && action.startsWith("quality_")) {
+      const res = await handleQuality(action, body, uid);
+      if (res) return res;
+    }
     switch (action) {
       // ----- Brouillons -----
       case "send_draft": {
