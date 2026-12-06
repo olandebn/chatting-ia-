@@ -159,6 +159,10 @@ Deno.test("1. le client accepte une offre → paiement Stars disponible (prix et
   const inv = tg2.calls.find((c) => c.method === "createInvoiceLink")!;
   assertEquals(inv.body.currency, "XTR");
   assertEquals(inv.body.prices, [{ label: "Pack Week-end", amount: 250 }]);
+  // Lien créé au nom du BOT (pas du compte Business) : Telegram confirme alors le paiement au bot.
+  assert(!("business_connection_id" in inv.body), "le lien de facture ne doit pas être créé au nom du compte Business");
+  const sent = tg2.calls.find((c) => c.method === "sendMessage" && JSON.stringify(c.body.reply_markup ?? {}).includes("fake-invoice"))!;
+  assert(!!sent.body.business_connection_id, "le lien est bien envoyé dans la discussion Business");
   assert(tg2.calls.some((c) => c.method === "sendMessage" && JSON.stringify(c.body.reply_markup).includes("https://t.me/$fake-invoice")));
   assert(!tg2.calls.some((c) => c.method === "sendPhoto"), "aucun contenu avant paiement");
 });
