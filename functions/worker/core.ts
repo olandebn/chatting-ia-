@@ -746,7 +746,7 @@ async function refreshMemory(a: Account, chat: any, recent: Msg[]) {
 // ---------- Moteur V4 : chargement de l'état d'un tour ----------
 async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation", uncertain: UncertainSend | null = null): Promise<TurnState> {
   const since30 = new Date(Date.now() - 30 * 864e5).toISOString();
-  const [{ data: hist }, { data: lastOut }, { data: setup }, { data: items }, { data: hist2 }, { data: globalSent }, { data: stage }, { data: declinedEv }, { data: pays }, { data: manual }] = await Promise.all([
+  const [{ data: hist }, { data: lastOut }, { data: setup }, { data: items }, { data: hist2 }, { data: globalSent }, { data: stage }, { data: declinedEv }, { data: pays }, { data: manual }, { data: offerLinks }] = await Promise.all([
     db.from("messages").select("role,text,created_at").eq("chat_id", chat.id).gte("created_at", since30).order("created_at", { ascending: false }).limit(40),
     db.from("messages").select("created_at").eq("chat_id", chat.id).in("role", ["ai", "owner"]).order("created_at", { ascending: false }).limit(1).maybeSingle(),
     db.from("preview_campaign_settings").select("enabled,auto_enabled,preview_image_path").eq("user_id", a.user_id).maybeSingle(),
@@ -759,6 +759,8 @@ async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation",
     db.from("funnel_events").select("id").eq("chat_id", chat.id).eq("kind", "declined").gte("created_at", since30).limit(1).maybeSingle(),
     db.from("payments").select("id,link_id,confirmed_at").eq("chat_id", chat.id).eq("status", "confirmed").gte("confirmed_at", since30),
     db.from("crm_manual_sales").select("id,created_at").eq("chat_id", chat.id).gte("created_at", since30),
+    // Offres actives : ce que l'IA peut évoquer (rien d'autre n'existe). Erreur de lecture → aucune offre connue (plus strict).
+    db.from("links").select("title,price_label,description").eq("user_id", a.user_id).eq("active", true).limit(50),
   ]);
   const recent: Msg[] = (hist ?? []).reverse().map((m: any) => ({ role: m.role, text: String(m.text ?? ""), at: m.created_at }));
   // Envoi incertain : son texte entre dans l'historique (l'IA ne le répète pas) et il borne le lot à traiter.
@@ -786,6 +788,7 @@ async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation",
     ],
     handoffOpen: !!chat.handoff_open,
     maxEmojis: Number(a.settings?.quality_max_emojis ?? 1),
+    offerLinks: (offerLinks ?? []).map((l: any) => ({ title: l.title, price_label: l.price_label, description: l.description })),
     ...(await loadCommercial(a, chat)),
   };
   return { ...st, ...(await loadProfit(a, chat, st)) };
