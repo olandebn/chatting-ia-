@@ -6,7 +6,7 @@
 --   sending      : appel Telegram en cours. Jamais repris par claim_due_replies (qui ne reprend que « generating ») :
 --                  un worker interrompu pendant l'envoi ne provoque plus de second envoi.
 --   unconfirmed  : Telegram n'a pas répondu (délai, coupure, worker arrêté). Le message est peut-être arrivé :
---                  aucun nouvel essai automatique ; réconciliation par écho Telegram ou vérification manuelle.
+--                  aucun nouvel essai automatique ; vérification manuelle par le propriétaire (Telegram ne permet pas de confirmer).
 --
 -- Index unique « une réponse ouverte par discussion » inchangé (scheduled, generating) : un message du contact
 -- arrivé pendant l'envoi programme bien une nouvelle réponse au lieu d'être ignoré.

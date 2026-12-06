@@ -1,11 +1,11 @@
-// Fiabilité des envois Telegram : délais, refus, reprises, interruptions, appels simultanés, réconciliation.
+// Fiabilité des envois Telegram : délais, refus, reprises, interruptions, appels simultanés, réconciliation interne.
 // Telegram, la base et l'IA sont simulés : aucun appel réseau, aucun message envoyé. Données synthétiques.
 // deno test --allow-read functions/worker/send_state_test.ts
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1";
 import { type ActionLog, type Deps, runTurn, type TurnState } from "./engine.ts";
 import type { Msg } from "./understand.ts";
 import {
-  abortError, type DraftSendStore, isAbort, matchEcho, reconcileStale, sendValidatedDraft, statusAfterSendError,
+  abortError, type DraftSendStore, isAbort, reconcileStale, sendValidatedDraft, statusAfterSendError,
   telegramCall, TelegramSendError,
 } from "./send_state.ts";
 
@@ -210,22 +210,6 @@ Deno.test("réconciliation : preuve Telegram dans le journal → « sent » ; si
   assertEquals(reconcileStale({ replyId: 1, actions: [{ status: "executed", telegram_message_id: null }] }), { to: "unconfirmed" });
   assertEquals(reconcileStale({ replyId: 1, actions: [{ status: "failed", telegram_message_id: null }] }), { to: "unconfirmed" });
   assertEquals(reconcileStale({ replyId: 1, actions: [] }), { to: "unconfirmed" });
-});
-
-// ---------- Écho Telegram ----------
-
-Deno.test("écho : confirme l'envoi au texte identique, dans la fenêtre, jamais un autre", () => {
-  const p = [
-    { operationId: "a", replyId: 1, text: "Bonne nuit 🌙", at: "2026-12-06T01:17:08Z" },
-    { operationId: "b", replyId: 2, text: "Tu fais quoi ?", at: "2026-12-06T01:17:40Z" },
-  ];
-  assertEquals(matchEcho(p, "  Bonne nuit 🌙\n", new Date("2026-12-06T01:17:20Z"))?.operationId, "a");
-  assertEquals(matchEcho(p, "Bonne nuit", new Date("2026-12-06T01:17:20Z")), null, "texte différent");
-  assertEquals(matchEcho(p, "Bonne nuit 🌙", new Date("2026-12-06T03:00:00Z")), null, "hors fenêtre");
-  assertEquals(matchEcho(p, "Tu fais quoi ?", new Date("2026-12-06T01:17:00Z")), null, "écho antérieur à l'intention");
-  assertEquals(matchEcho(p, "", new Date("2026-12-06T01:17:20Z")), null);
-  const dup = [{ ...p[0], operationId: "z", at: "2026-12-06T01:18:00Z" }, p[0]];
-  assertEquals(matchEcho(dup, "Bonne nuit 🌙", new Date("2026-12-06T01:18:30Z"))?.operationId, "a", "le plus ancien d'abord");
 });
 
 // ---------- Brouillon validé par le propriétaire ----------

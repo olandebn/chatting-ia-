@@ -8,15 +8,17 @@
 //                  du worker pendant l'envoi). Le message est peut-être arrivé : jamais de nouvel essai automatique.
 //
 // L'intention d'envoi est enregistrée AVANT l'appel Telegram (conversation_actions, statut « reserved »,
-// operation_id unique, texte exact dans detail.text). C'est elle qui empêche un second envoi après une reprise
-// et qui permet la réconciliation (écho Telegram du message envoyé, ou confirmation manuelle du propriétaire).
+// operation_id unique, texte exact dans detail.text). C'est elle qui empêche un second envoi après une reprise.
+//
+// Réconciliation : Telegram ne renvoie pas au webhook les messages envoyés par le bot pour un compte Business
+// (vérifié en production : 0 écho pour 1 228 messages de l'IA en 24 h) et n'offre aucune méthode pour relire
+// une conversation ni de clé d'idempotence. Un envoi sans réponse reste donc « unconfirmed » : seule notre
+// propre preuve (message_id journalisé) ou la vérification manuelle du propriétaire peut le clore.
 
 /** Délai maximal d'attente de Telegram pour un envoi (au-delà : résultat incertain). */
 export const TELEGRAM_SEND_TIMEOUT_MS = 15_000;
 /** Une réponse restée « sending » plus longtemps a perdu son worker : elle passe en « unconfirmed ». */
 export const STALE_SENDING_MS = 2 * 60_000;
-/** Fenêtre dans laquelle un écho Telegram peut confirmer un envoi incertain. */
-export const ECHO_WINDOW_MS = 60 * 60_000;
 
 export const OPEN_SEND_STATUSES = ["generating", "sending"] as const;
 
@@ -84,25 +86,6 @@ export type Reconciled = { to: "sent"; telegramMessageId: number } | { to: "unco
 export function reconcileStale(s: StaleSend): Reconciled {
   const proof = s.actions.find((a) => a.status === "executed" && a.telegram_message_id);
   return proof ? { to: "sent", telegramMessageId: Number(proof.telegram_message_id) } : { to: "unconfirmed" };
-}
-
-const norm = (t: string) => t.replace(/\r\n/g, "\n").trim();
-
-export type PendingSend = { operationId: string; replyId: number | null; text: string; at: string };
-
-/**
- * Écho Telegram d'un message envoyé par le bot (business_message avec sender_business_bot) : retrouve l'envoi
- * incertain correspondant — même texte exact, intention enregistrée avant l'écho, dans la fenêtre autorisée.
- * Plusieurs candidats identiques : le plus ancien (un seul est confirmé par écho).
- */
-export function matchEcho(pending: PendingSend[], echoText: string, echoAt: Date): PendingSend | null {
-  const t = norm(echoText);
-  if (!t) return null;
-  const ok = pending
-    .filter((p) => norm(p.text) === t)
-    .filter((p) => { const at = new Date(p.at).getTime(); return at <= echoAt.getTime() + 5_000 && echoAt.getTime() - at <= ECHO_WINDOW_MS; })
-    .sort((a, b) => a.at.localeCompare(b.at));
-  return ok[0] ?? null;
 }
 
 // ---------- Brouillon validé par le propriétaire (bouton Telegram ou tableau de bord) ----------

@@ -820,7 +820,7 @@ function buildDeps(a: Account, chat: any, mode: string, reply: { id: number; cre
   };
   const recordOut = async (tgId: number, text: string, preview: string) => {
     const now = new Date().toISOString();
-    // Déjà enregistré (réconciliation par écho pendant l'attente) : pas de doublon dans l'historique.
+    // Déjà enregistré (reprise après interruption) : pas de doublon dans l'historique.
     const { data: known } = tgId ? await db.from("messages").select("id").eq("chat_id", chat.id).eq("tg_message_id", tgId).limit(1).maybeSingle() : { data: null };
     if (!known) await db.from("messages").insert({ user_id: a.user_id, chat_id: chat.id, tg_message_id: tgId, role: "ai", text });
     await db.from("chats").update({ last_message_at: now, last_message_preview: preview.slice(0, 120), unread: 0, notice_sent: true }).eq("id", chat.id);
@@ -883,23 +883,13 @@ function buildDeps(a: Account, chat: any, mode: string, reply: { id: number; cre
       if (!a.connection) throw new TelegramSendError("Pas de connexion Business", true);
       await guard();
       const out = withNotice(text);
-      // Intention d'envoi : texte exact enregistré AVANT l'appel (réconciliation par écho ou vérification manuelle).
+      // Intention d'envoi : texte exact enregistré AVANT l'appel (preuve de ce qui devait partir, vérification manuelle).
       if (operationId) {
         const { error: ie } = await db.from("conversation_actions").update({ detail: { text: out.slice(0, 4000) }, updated_at: new Date().toISOString() })
           .eq("operation_id", operationId).eq("status", "reserved");
         if (ie) throw new TelegramSendError("Intention d'envoi non enregistrée : " + ie.message, true); // rien n'est parti
       }
-      let res: any;
-      try {
-        res = await tgStrict("sendMessage", { business_connection_id: a.connection.id, chat_id: chat.tg_chat_id, text: out.slice(0, 4000) });
-      } catch (e) {
-        // Pas de réponse : l'écho Telegram a peut-être déjà confirmé l'envoi pendant l'attente.
-        if (operationId && e instanceof TelegramSendError && !e.definite) {
-          const { data: act } = await db.from("conversation_actions").select("status,telegram_message_id").eq("operation_id", operationId).maybeSingle();
-          if (act?.status === "executed" && act.telegram_message_id) res = { message_id: Number(act.telegram_message_id) };
-        }
-        if (!res) throw e;
-      }
+      const res = await tgStrict("sendMessage", { business_connection_id: a.connection.id, chat_id: chat.tg_chat_id, text: out.slice(0, 4000) });
       await recordOut(res.message_id, out, out);
       const { data: links } = await db.from("links").select("url").eq("user_id", a.user_id);
       if ((links ?? []).some((l: any) => out.includes(l.url)) || /\/functions\/v1\/go\?c=/.test(out)) await db.from("events").insert({ user_id: a.user_id, chat_id: chat.id, kind: "link_sent" });
