@@ -2,6 +2,7 @@
 import { cfg, db, draftStore, effectiveMode, loadAccount, sendBusiness, tg } from "./core.ts";
 import { sendValidatedDraft } from "../worker/send_state.ts";
 import { detectResumeRequest } from "../worker/nopay.ts";
+import { budgetOfferRequest } from "../worker/budget_offer.ts";
 import { budgetSuspensionLiftable } from "../worker/profit.ts";
 import { handleStarsUpdate, logPaymentDiagnostics } from "../worker/stars_db.ts";
 
@@ -239,8 +240,18 @@ async function handleBusinessMessage(m: any) {
     }
   }
   if (chat.ai_suspended) {
+    // « À examiner » (budget seulement) + demande explicite de tarif ou de produit : le worker décide s'il envoie UNE offre
+    // exacte du catalogue (sans appel IA) ; il prévient alors lui-même le propriétaire. L'IA reste suspendue dans tous les cas.
+    const offerAsked = chat.ai_suspended_source === "budget" && !chat.do_not_contact && !chat.ai_stopped && !!budgetOfferRequest(text);
+    if (offerAsked) {
+      // schedule_reply refuse les contacts suspendus (protection conservée) : insertion directe, une seule réponse
+      // ouverte par discussion grâce à l'index unique replies_one_open (doublon → ignoré).
+      const { error } = await db.from("replies").insert({ user_id: uid, chat_id: chat.id, due_at: new Date(now.getTime() + 2000).toISOString() });
+      if (error && error.code !== "23505") console.error("budget offer reply", error.message);
+      if (!error) kickWorker(2400);
+    }
     // Le retour du contact ne réactive jamais l'IA. Une demande explicite de reprise est signalée une fois au propriétaire.
-    if (!chat.resume_requested_at && detectResumeRequest(text)) {
+    if (!offerAsked && !chat.resume_requested_at && detectResumeRequest(text)) {
       await db.from("chats").update({ resume_requested_at: now.toISOString() }).eq("id", chat.id).is("resume_requested_at", null);
       await db.from("events").insert({ user_id: uid, chat_id: chat.id, kind: "resume_requested" });
       if (bc.user_chat_id) {

@@ -15,6 +15,7 @@ import { annotateForModel } from "./truth.ts";
 import { abortError, deferWhileSending, isAbort, outboundBoundary, reconcileStale, STALE_SENDING_MS, telegramCall, type UncertainSend } from "./send_state.ts";
 import type { QueueSample } from "./queue_metrics.ts";
 import { budgetDecision, ContactBudgetReached, contactRankAllows, parseProfitSettings, softOfferDue } from "./profit.ts";
+import { budgetOfferEligibility, budgetOfferOperationId, budgetOfferRequest } from "./budget_offer.ts";
 
 export const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -589,6 +590,7 @@ export async function processReply(reply: any): Promise<string> {
   const finish = (status: string, error?: string) =>
     db.from("replies").update({ status, error: error ?? null }).eq("id", reply.id).in("status", ["generating", "sending"]);
 
+  if (chat.ai_suspended && chat.ai_suspended_source === "budget") return await budgetOfferReply(a, chat, reply, finish);
   if (chat.ai_suspended) { await finish("cancelled", `${SUSPENDED_MARKER} (${chat.ai_suspended_source === "budget" ? "À examiner" : "Pas payé"}) : aucune réponse automatique`); return "suspended"; }
   if (mode === "off" || mode === "observation") { await finish("skipped", "Mode observation / IA arrêtée"); return "skipped"; }
   if (chat.paused_until && new Date(chat.paused_until).getTime() > Date.now()) {
@@ -724,6 +726,90 @@ export async function processReply(reply: any): Promise<string> {
     await db.rpc("schedule_reply", { p_user: a.user_id, p_chat: chat.id, p_due: new Date(Date.now() + debounce * 1000).toISOString() });
   }
   return "sent";
+}
+
+// ---------- V6 : exception commerciale « À examiner » ----------
+// Contact suspendu pour budget uniquement, demande explicite de tarif ou de produit : UNE offre exacte du catalogue,
+// sans appel IA. L'IA reste suspendue (« À examiner »), le propriétaire est prévenu. Tout doute → rien n'est envoyé.
+async function budgetOfferReply(a: Account, chat: any, reply: any, finish: (s: string, e?: string) => any): Promise<string> {
+  const skip = async (why: string, asked?: string) => {
+    await finish("cancelled", `${SUSPENDED_MARKER} (À examiner) : ${why}`);
+    // Demande explicite non servie : le propriétaire est prévenu une fois (comme pour toute demande de reprise).
+    if (asked) await notifyResumeOnce(a, chat, asked, why);
+    return "suspended";
+  };
+  const block = accountBlockReason(a);
+  if (block) return await skip(block);
+  const batch = await pendingBatch(chat, await uncertainSend(chat));
+  const intent = batch.count ? budgetOfferRequest(batch.text) : null;
+  if (!intent) return await skip("aucune demande explicite de tarif ou de produit");
+  const suspendedAt: string | null = chat.ai_suspended_at ?? null;
+  const since = new Date(Math.min(Date.now() - 864e5, suspendedAt ? new Date(suspendedAt).getTime() : Infinity)).toISOString();
+  const opId = budgetOfferOperationId(chat.id, suspendedAt);
+  const [{ data: sentOp }, { data: presented }, { data: stage }, { data: declinedEv }, { data: recent }] = await Promise.all([
+    db.from("conversation_actions").select("id").eq("operation_id", opId).limit(1).maybeSingle(),
+    db.from("funnel_events").select("id").eq("chat_id", chat.id).in("kind", ["offer_presented", "stars_offer_presented"]).gte("created_at", since).limit(1).maybeSingle(),
+    db.from("preview_automation_state").select("stage").eq("chat_id", chat.id).maybeSingle(),
+    db.from("funnel_events").select("id").eq("chat_id", chat.id).eq("kind", "declined").gte("created_at", new Date(Date.now() - 30 * 864e5).toISOString()).limit(1).maybeSingle(),
+    db.from("messages").select("text").eq("chat_id", chat.id).eq("role", "contact").order("created_at", { ascending: false }).limit(40),
+  ]);
+  const baseMode = chat.ai_stopped ? "off" : (chat.mode_override ?? a.settings?.mode ?? "observation");
+  const elig = budgetOfferEligibility(chat, {
+    baseMode, alreadySentThisSuspension: !!sentOp, offerPresentedRecently: !!presented,
+    declined: stage?.stage === "declined" || !!declinedEv,
+    underageSignal: (recent ?? []).some((m: any) => autoUnderage.test(String(m.text || ""))),
+  });
+  if (!elig.ok) {
+    await track(a.user_id, chat.id, "offer_skipped", { intent: intent.intent, confidence: intent.confidence, detail: { reason: elig.reason, source: "budget_exception" } });
+    return await skip(`offre non envoyée (${elig.reason})`, batch.text);
+  }
+  const offer = await planOffer(a, chat, "auto", intent).catch((e) => { console.error("planOffer", (e as Error).message); return null; });
+  if (!offer) return await skip("aucune offre exacte disponible", batch.text);
+  // Une seule offre par suspension, même avec deux exécutions simultanées : réservation unique AVANT l'envoi.
+  const { error: re } = await db.from("conversation_actions").insert({ user_id: a.user_id, chat_id: chat.id, reply_id: reply.id, operation_id: opId, action: "PRESENT_OFFER", status: "reserved", intent: intent.intent, context: "budget_exception" });
+  if (re) return await skip(re.code === "23505" ? "offre exacte déjà envoyée pendant cette suspension" : "réservation impossible : " + re.message);
+  const release = (status: string, error: string) => db.from("conversation_actions").update({ status, error: error.slice(0, 500), updated_at: new Date().toISOString() }).eq("operation_id", opId);
+  // Contrôles juste avant l'envoi : toujours « À examiner » (pas « Pas payé », pas d'arrêt), propriétaire silencieux, réponse à nous.
+  const { data: cur } = await db.from("chats").select("ai_suspended,ai_suspended_source,ai_stopped,do_not_contact,commercial_optout,contact_status").eq("id", chat.id).maybeSingle();
+  const still = cur ? budgetOfferEligibility(cur as any, { baseMode, alreadySentThisSuspension: false, offerPresentedRecently: false, declined: false, underageSignal: false }) : { ok: false, reason: "contact introuvable" };
+  const { data: owner } = await db.from("messages").select("id").eq("chat_id", chat.id).eq("role", "owner").gt("created_at", reply.created_at).limit(1).maybeSingle();
+  const { data: moved } = still.ok && !owner
+    ? await db.from("replies").update({ status: "sending", claimed_at: new Date().toISOString() }).eq("id", reply.id).eq("status", "generating").select("id")
+    : { data: [] as any[] };
+  if (!still.ok || owner || !moved?.length) {
+    await release("skipped", !still.ok ? still.reason : owner ? "le propriétaire a répondu" : "réponse annulée");
+    return await skip(!still.ok ? still.reason : owner ? "le propriétaire a répondu" : "réponse annulée", owner ? undefined : batch.text);
+  }
+  await db.from("conversation_actions").update({ detail: { text: offer.text.slice(0, 4000) }, updated_at: new Date().toISOString() }).eq("operation_id", opId);
+  let res: any;
+  try {
+    res = await tgStrict("sendMessage", { business_connection_id: a.connection!.id, chat_id: chat.tg_chat_id, text: offer.text.slice(0, 4000) });
+  } catch (e) {
+    const definite = e instanceof TelegramSendError && e.definite;
+    await release(definite ? "failed" : "unconfirmed", String((e as Error).message));
+    await finish(definite ? "failed" : "unconfirmed", `Offre « À examiner » : ${String((e as Error).message).slice(0, 200)}`);
+    if (!definite) await notifyUnconfirmed(a, chat);
+    return definite ? "failed" : "unconfirmed";
+  }
+  const now = new Date().toISOString();
+  await db.from("conversation_actions").update({ status: "executed", telegram_message_id: res.message_id, updated_at: now }).eq("operation_id", opId);
+  await db.from("messages").insert({ user_id: a.user_id, chat_id: chat.id, tg_message_id: res.message_id, role: "ai", text: offer.text });
+  await db.from("chats").update({ last_message_at: now, last_message_preview: offer.text.slice(0, 120), unread: 0 }).eq("id", chat.id);
+  await db.from("events").insert({ user_id: a.user_id, chat_id: chat.id, kind: "link_sent" });
+  await db.from("replies").update({ status: "sent", sent_text: offer.text, sent_at: now, error: "Offre exacte « À examiner » (sans appel IA) — IA toujours suspendue" }).eq("id", reply.id).eq("status", "sending");
+  await track(a.user_id, chat.id, "offer_presented", { intent: intent.intent, confidence: intent.confidence, detail: { source: "budget_exception", link_ids: offer.linkIds } });
+  await setContactStatus(a, chat, "offer_sent", "Offre exacte envoyée pendant « À examiner » (sans IA)", "system");
+  await db.from("chats").update({ resume_requested_at: now }).eq("id", chat.id).is("resume_requested_at", null);
+  await db.from("events").insert({ user_id: a.user_id, chat_id: chat.id, kind: "resume_requested" });
+  await notifyOwner(a, `🛒 ${chat.title ?? "Un contact"} (« À examiner ») a demandé un tarif :\n« ${batch.text.slice(0, 200)} »\n\nL'offre exacte du catalogue lui a été envoyée une fois, sans appel IA. L'IA reste suspendue : réponds-lui toi-même ou réactive l'IA depuis sa fiche.`);
+  return "sent";
+}
+
+async function notifyResumeOnce(a: Account, chat: any, text: string, why: string) {
+  const { data: first } = await db.from("chats").update({ resume_requested_at: new Date().toISOString() }).eq("id", chat.id).is("resume_requested_at", null).select("id");
+  if (!first?.length) return;
+  await db.from("events").insert({ user_id: a.user_id, chat_id: chat.id, kind: "resume_requested" });
+  await notifyOwner(a, `🔔 ${chat.title ?? "Un contact"} (« À examiner ») semble vouloir reprendre :\n« ${text.slice(0, 200)} »\n\nAucune offre automatique (${why}). L'IA reste suspendue. Réponds-lui toi-même ou réactive l'IA depuis sa fiche.`);
 }
 
 // ---------- V6 : mémoire structurée par contact ----------
