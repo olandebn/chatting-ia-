@@ -16,6 +16,8 @@ export type StarOffer = {
   id: number; title: string; description: string; star_count: number;
   delivery: "paid_media" | "invoice_link"; active: boolean; adult_only: boolean;
   media: { id: number; ref: string; kind: "photo" | "video" }[];
+  /** Nombre exact de photos annoncé (catalogue commercial). Absent : ancien format, toutes les photos liées comptent. */
+  required_media?: number;
 };
 export type OrderStatus = "offered" | "paid" | "delivered" | "delivery_failed" | "refunded" | "cancelled";
 export type StarOrder = {
@@ -30,7 +32,10 @@ export function offerSellable(o: StarOffer): string | null {
   if (o.adult_only) return "Contenu marqué réservé aux adultes : vente en Stars désactivée";
   if (!Number.isInteger(o.star_count) || o.star_count < 1 || o.star_count > (o.delivery === "paid_media" ? 10000 : 10000)) return "Prix en Stars invalide";
   if (!o.media.length) return "Aucun média associé à l'offre";
-  if (o.media.length > 10) return "10 médias maximum par offre";
+  // Jamais de paiement pour un contenu qui ne pourrait pas être livré en entier.
+  if (o.required_media !== undefined && o.media.length !== o.required_media) return `Offre incomplète : ${o.media.length} photo(s) sur ${o.required_media}`;
+  // Média payant Telegram : 10 éléments maximum. Lien de facture : photos livrées une à une après paiement (20 maximum).
+  if (o.media.length > (o.delivery === "paid_media" ? 10 : 20)) return o.delivery === "paid_media" ? "10 médias maximum par offre" : "20 photos maximum par offre";
   if (o.title.length < 1 || o.title.length > 32 || o.description.length < 1 || o.description.length > 255) return "Titre (1-32) ou description (1-255) invalide";
   return null;
 }
@@ -48,6 +53,39 @@ export function offerText(o: StarOffer, termsLine: string | null): string {
 export function newPayload(): string {
   const b = new Uint8Array(16); crypto.getRandomValues(b);
   return "o_" + Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+// ---------- Choix de l'offre adaptée à la demande (sans appel IA) ----------
+const WORD_NUM: Record<string, number> = { une: 1, un: 1, deux: 2, trois: 3, quatre: 4, cinq: 5, six: 6, sept: 7, huit: 8, neuf: 9, dix: 10, douze: 12, quinze: 15, vingt: 20 };
+const norm = (t: string) => t.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+/** Nombre de photos demandé (« 3 photos », « trois photos »), ou null. */
+export function requestedPhotoCount(text: string): number | null {
+  const t = norm(text);
+  const m = t.match(/(?:^|[^a-z0-9])(\d{1,2}|une?|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|douze|quinze|vingt)\s+(?:photos?|images?|pics?|cliches?|nudes?)(?![a-z0-9])/);
+  if (!m) return null;
+  const n = /^\d+$/.test(m[1]) ? Number(m[1]) : WORD_NUM[m[1]];
+  return n && n > 0 && n <= 50 ? n : null;
+}
+/**
+ * Offre la plus adaptée parmi les offres vendables, triées par prix :
+ * 1. une offre nommée (« VIP », « premium », « découverte ») ;
+ * 2. un nombre de photos demandé → la plus petite offre qui le couvre ;
+ * 3. « pack », « plusieurs », « des photos » → le pack le moins cher ;
+ * 4. sinon (prix, une photo) → l'offre la moins chère (photo à l'unité).
+ */
+export function chooseStarOffer<T extends StarOffer>(offers: T[], text: string): T | null {
+  const list = [...offers].sort((a, b) => a.star_count - b.star_count || a.id - b.id);
+  if (!list.length) return null;
+  const t = ` ${norm(text)} `;
+  const has = (w: string) => new RegExp(`[^a-z0-9]${w}[^a-z0-9]`).test(t);
+  const size = (o: StarOffer) => o.required_media ?? o.media.length;
+  const named = list.find((o) => norm(o.title).split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3 && !["pack", "photo", "photos", "exclusive", "star", "stars", "test"].includes(w)).some(has));
+  if (named) return named;
+  const n = requestedPhotoCount(text);
+  if (n !== null) return list.find((o) => size(o) >= n) ?? list[list.length - 1];
+  if (["packs?", "lot", "plusieurs", "des photos", "toutes? tes photos", "collection", "serie", "album"].some(has)) return list.find((o) => size(o) > 1) ?? list[0];
+  return list[0];
 }
 
 // ---------- Présentation d'une offre (dans la discussion Business) ----------

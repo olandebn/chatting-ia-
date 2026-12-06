@@ -836,7 +836,7 @@ async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation",
     db.from("messages").select("role,text,created_at").eq("chat_id", chat.id).gte("created_at", since30).order("created_at", { ascending: false }).limit(40),
     db.from("messages").select("created_at").eq("chat_id", chat.id).in("role", ["ai", "owner"]).order("created_at", { ascending: false }).limit(1).maybeSingle(),
     db.from("preview_campaign_settings").select("enabled,auto_enabled,preview_image_path").eq("user_id", a.user_id).maybeSingle(),
-    db.from("media_items").select("id,storage_path,kind,tier,caption,description,link_id,position").eq("user_id", a.user_id).eq("active", true).order("position").order("id"),
+    db.from("media_items").select("id,storage_path,kind,tier,caption,description,link_id,position,star_offer_media(offer_id)").eq("user_id", a.user_id).eq("active", true).order("position").order("id"),
     // Historique des envois (source de vérité de la règle anti-répétition) : tout l'historique de ce contact.
     db.from("media_send_history").select("media_ref,kind,delivery_status,sent_at").eq("contact_id", chat.id).in("delivery_status", ["sent", "unconfirmed"]),
     // Usage global de chaque média (envois confirmés, tous contacts) pour varier les choix.
@@ -861,7 +861,8 @@ async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation",
   }));
   const usage = new Map<string, number>();
   for (const g of globalSent ?? []) usage.set(g.media_ref, (usage.get(g.media_ref) ?? 0) + 1);
-  const catalog: MediaItem[] = (items ?? []).map((i: any) => ({ id: i.id, ref: i.storage_path, kind: i.kind, tier: i.tier, caption: i.caption, label: i.description ?? null, link_id: i.link_id, globalSent: usage.get(i.storage_path) ?? 0 }));
+  // Les photos d'une offre Stars ne sont livrées que par une commande Stars payée : jamais par l'IA (gratuit ou lien externe).
+  const catalog: MediaItem[] = (items ?? []).filter((i: any) => !(i.star_offer_media ?? []).length).map((i: any) => ({ id: i.id, ref: i.storage_path, kind: i.kind, tier: i.tier, caption: i.caption, label: i.description ?? null, link_id: i.link_id, globalSent: usage.get(i.storage_path) ?? 0 }));
   const st: TurnState = {
     mode, batch, recent,
     freeMediaEnabled: !!(setup?.enabled && setup?.auto_enabled),
@@ -925,13 +926,14 @@ async function loadCommercial(a: Account, chat: any): Promise<Pick<TurnState, "c
   const since24 = new Date(Date.now() - 864e5).toISOString();
   const [{ data: declines }, { data: offers }, { data: lastOrder }, { data: lastLinkOffer }] = await Promise.all([
     db.from("offer_declines").select("offer_id,scope").eq("chat_id", chat.id).eq("scope", "offer").not("offer_id", "is", null),
-    db.from("star_offers").select("id,title,description,star_count,delivery,active,adult_only,star_offer_media(position,media_items(id,storage_path,kind,active))")
+    db.from("star_offers").select("id,title,description,star_count,delivery,active,adult_only,required_media,star_offer_media(position,media_items(id,storage_path,kind,active))")
       .eq("user_id", a.user_id).eq("active", true).order("star_count").order("id"),
     db.from("star_orders").select("offer_id,status,created_at").eq("chat_id", chat.id).order("created_at", { ascending: false }).limit(1).maybeSingle(),
     db.from("funnel_events").select("created_at").eq("chat_id", chat.id).in("kind", ["offer_presented", "stars_offer_presented"]).gte("created_at", since24).limit(1).maybeSingle(),
   ]);
   const starOffers: StarOffer[] = (offers ?? []).map((o: any) => ({
     id: o.id, title: o.title, description: o.description, star_count: o.star_count, delivery: o.delivery, active: o.active, adult_only: o.adult_only,
+    required_media: o.required_media ?? undefined,
     media: (o.star_offer_media ?? []).filter((x: any) => x.media_items?.active).sort((x: any, y: any) => x.position - y.position)
       .map((x: any) => ({ id: x.media_items.id, ref: x.media_items.storage_path, kind: x.media_items.kind })),
   }));

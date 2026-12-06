@@ -32,7 +32,17 @@ Deno.serve(async (req) => {
       const ext = TYPES[file.type];
       if (!ext) return json({ error: "Format accepté : JPG, PNG ou WebP" }, 400);
       if (file.size > 5 * 1024 * 1024) return json({ error: "5 Mo maximum" }, 400);
-      const tier = form.get("tier") === "paid" ? "paid" : "free";
+      // Photo ajoutée directement à une offre Stars : toujours « payante », jamais envoyée gratuitement par l'IA.
+      const offerId = Number(form.get("offer_id")) || null;
+      let offerPos = 0;
+      if (offerId) {
+        const { data: o } = await db.from("star_offers").select("id,required_media,star_offer_media(position)").eq("id", offerId).eq("user_id", uid).maybeSingle();
+        if (!o) return json({ error: "Offre inconnue" }, 400);
+        const links = (o as any).star_offer_media ?? [];
+        if (links.length >= Number((o as any).required_media)) return json({ error: `Cette offre contient déjà ses ${(o as any).required_media} photo(s)` }, 400);
+        offerPos = links.reduce((mx: number, l: any) => Math.max(mx, Number(l.position) + 1), 0);
+      }
+      const tier = offerId || form.get("tier") === "paid" ? "paid" : "free";
       const caption = String(form.get("caption") ?? "").trim().slice(0, 300) || null;
       const description = String(form.get("description") ?? "").trim().slice(0, 300) || null;
       const linkId = Number(form.get("link_id")) || null;
@@ -44,18 +54,23 @@ Deno.serve(async (req) => {
       const { error: up } = await db.storage.from(BUCKET).upload(path, file, { contentType: file.type, upsert: false });
       if (up) return json({ error: "Envoi du fichier impossible" }, 500);
       const { count } = await db.from("media_items").select("id", { count: "exact", head: true }).eq("user_id", uid);
-      const { error } = await db.from("media_items").insert({ user_id: uid, storage_path: path, kind: "photo", tier, caption, description, link_id: linkId, position: count ?? 0 });
-      if (error) { await db.storage.from(BUCKET).remove([path]); return json({ error: "Enregistrement impossible" }, 500); }
-      return json({ ok: true });
+      const { data: item, error } = await db.from("media_items").insert({ user_id: uid, storage_path: path, kind: "photo", tier, caption, description, link_id: linkId, position: count ?? 0 }).select("id").single();
+      if (error || !item) { await db.storage.from(BUCKET).remove([path]); return json({ error: "Enregistrement impossible" }, 500); }
+      if (offerId) {
+        const { error: lerr } = await db.from("star_offer_media").insert({ offer_id: offerId, media_id: item.id, position: offerPos });
+        if (lerr) return json({ ok: true, id: item.id, warning: "Photo ajoutée à la bibliothèque mais pas à l'offre : " + lerr.message });
+      }
+      return json({ ok: true, id: item.id, offer_id: offerId });
     }
 
     const body = await req.json().catch(() => ({}));
     if (body.action === "list") {
-      const { data } = await db.from("media_items").select("id,storage_path,kind,tier,caption,description,link_id,active,position,created_at").eq("user_id", uid).order("position").order("id");
+      const { data } = await db.from("media_items").select("id,storage_path,kind,tier,caption,description,link_id,active,position,created_at,star_offer_media(offer_id)").eq("user_id", uid).order("position").order("id");
       const items = await Promise.all((data ?? []).map(async (m: any) => {
         const { data: s } = await db.storage.from(BUCKET).createSignedUrl(m.storage_path, 300);
         const { count } = await db.from("media_send_history").select("id", { count: "exact", head: true }).eq("user_id", uid).eq("media_ref", m.storage_path).eq("delivery_status", "sent");
-        return { ...m, url: s?.signedUrl ?? null, sent_count: count ?? 0 };
+        const { star_offer_media: so, ...rest } = m;
+        return { ...rest, offer_ids: (so ?? []).map((x: any) => x.offer_id), url: s?.signedUrl ?? null, sent_count: count ?? 0 };
       }));
       return json({ items });
     }
