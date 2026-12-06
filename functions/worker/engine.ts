@@ -474,11 +474,15 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
   }
   // Mode actif : la réservation de l'appel re-vérifie le plafond du contact (deux tours simultanés ne le dépassent pas).
   const contactCap = s.budget?.enforce && !clearInterest ? s.budget.limitCalls : null;
+  // Réécritures (répétition, fausse annonce) : même plafond que le premier appel. À la limite, pas de réécriture
+  // (repli ou rien) : la suspension « À examiner » se fera au tour suivant, jamais au milieu d'une réponse.
+  const capOpt = contactCap !== null ? { contactCap } : undefined;
+  const rewrite = (g: string[]) => llm(g, capOpt).catch((e) => { if (e instanceof ContactBudgetReached) return null; throw e; });
   if (!text) {
     let generated: string | null = null;
     try {
       try {
-        generated = await llm(plan.guidance, contactCap !== null ? { contactCap } : undefined);
+        generated = await llm(plan.guidance, capOpt);
       } catch (e) {
         if (e instanceof ContactBudgetReached) return await suspendForBudget(e.reason);
         throw e;
@@ -487,7 +491,7 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
         let q = qualityFix(generated, recentAiWide, { maxEmojis: s.maxEmojis });
         if (!q.text && (q.issues.includes("near_duplicate") || q.issues.includes("empty_after_fix"))) {
           // Une seule régénération, avec la consigne d'éviter la tournure répétée (pas de phrase toute faite à la place).
-          const again = await llm([...plan.guidance, `Ta réponse ressemblait trop à un message déjà envoyé (« ${recentAi[0]?.slice(0, 80) ?? ""} »). Formule autrement, avec une autre ouverture.`]);
+          const again = await rewrite([...plan.guidance, `Ta réponse ressemblait trop à un message déjà envoyé (« ${recentAi[0]?.slice(0, 80) ?? ""} »). Formule autrement, avec une autre ouverture.`]);
           q = again ? qualityFix(again, recentAiWide, { maxEmojis: s.maxEmojis }) : q;
         }
         if (q.issues.length) await d.track("quality_fix", { issues: q.issues });
@@ -529,7 +533,7 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
       text = v.text && (!(photoBlocked || voiceBlocked) || !validateClaims(v.text, ctx2).violations.length) ? v.text : null;
       if (!text && !media) {
         // Une seule régénération avec la raison du refus ; jamais de formule creuse sans rapport.
-        const again = await llm([...plan.guidance, "Ta réponse précédente annonçait ou promettait quelque chose qui n'a pas eu lieu ou qui est impossible (photo, vocal, vidéo, lien, appel, offre ou prix hors catalogue, préparation en cours…). Réécris-la sans rien annoncer, proposer ni promettre : réponds simplement et honnêtement à la personne."]).catch(() => null);
+        const again = await rewrite([...plan.guidance, "Ta réponse précédente annonçait ou promettait quelque chose qui n'a pas eu lieu ou qui est impossible (photo, vocal, vidéo, lien, appel, offre ou prix hors catalogue, préparation en cours…). Réécris-la sans rien annoncer, proposer ni promettre : réponds simplement et honnêtement à la personne."]).catch(() => null);
         const v2 = again ? validateClaims(qualityFix(again, recentAi, { maxEmojis: s.maxEmojis }).text ?? "", ctx2) : null;
         const fb = plan.fallback ?? (voiceBlocked ? "no_voice" : null);
         text = v2 && !v2.violations.length && v2.text ? v2.text : fb ? pickFallback(fb, recentAi) : null;

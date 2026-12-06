@@ -380,14 +380,32 @@ async function profitSection(box) {
         ${statCard({ label: "Chiffre d'affaires confirmé", value: revenue || (st.revenue_stars ? "—" : "0"), sub: st.revenue_stars ? `${nf.format(st.revenue_stars)} ⭐ (non converti)` : "" })}
         ${statCard({ label: "Coût IA par vente", value: st.confirmed_sales ? usd(st.cost_per_sale_usd) : "aucune vente" })}
         ${statCard({ label: "Marge après coût IA", value: st.margin_usd === null ? "non calculable" : `$${Number(st.margin_usd).toFixed(2)}`, sub: st.margin_usd === null ? "aucun revenu en $ confirmé" : "autres frais non déduits" })}
+        ${st.savings_estimate ? statCard({ label: "Économie estimée (seuils actuels)", value: usd(st.savings_estimate.usd), sub: `${nf.format(st.savings_estimate.calls)} appels évitables (${st.savings_estimate.share_of_calls} %) · ${nf.format(st.savings_estimate.contacts)} contacts` }) : ""}
+        ${statCard({ label: "À reprendre par un humain", value: nf.format((st.human_review || []).length), sub: "intervention ou intérêt arrêté par le budget" })}
       </div>
+      ${st.savings_estimate ? `<p class="hint">Estimation : seuils actuels (${nf.format(st.savings_estimate.limits.maxCalls ?? 0)} appels, $${st.savings_estimate.limits.maxUsd ?? "—"}, ×${st.savings_estimate.limits.interestFactor} si intérêt) appliqués appel par appel aux 30 derniers jours. Ce sont des appels qui n'auraient pas eu lieu, pas un gain réalisé ; les acheteurs confirmés ne sont jamais limités.</p>` : ""}
       <p class="hint">Non déduits de la marge : ${st.unknown_costs.map(esc).join(" ; ")}.${st.unverified_manual_sales ? ` ${nf.format(st.unverified_manual_sales)} vente(s) saisie(s) à la main (${nf.format(st.unverified_manual_cents / 100)}), non vérifiées : exclues.` : ""}${st.contacts_soft_offer ? ` Offres évoquées une fois : ${nf.format(st.contacts_soft_offer)} contact(s).` : ""}</p>
       <details class="advanced"><summary>Coût IA par contact (les plus coûteux)</summary><div class="adv-body">
       ${dataTable({ caption: "Coût IA par contact", empty: "Aucun appel IA sur la période.", rows: st.contacts.filter((c) => c.calls > 0).slice(0, 20), columns: [
         { label: "Contact", render: (c) => esc(c.title || "Sans nom") },
         { label: "Appels IA", cls: "num", render: (c) => nf.format(c.calls) },
         { label: "Coût", cls: "num", render: (c) => usd(c.usd) },
-        { label: "État", render: (c) => c.buyer ? badge("Acheteur", "ok") : c.suspended === "budget" ? badge("À examiner", "info") : c.suspended ? badge("IA suspendue", "warn") : c.offered ? badge("Offre présentée", "") : esc(c.status) },
+        { label: "Évitables", cls: "num", render: (c) => c.avoidable_calls ? `${nf.format(c.avoidable_calls)} (${usd(c.avoidable_usd)})` : "—" },
+        { label: "État", render: (c) => c.buyer ? badge("Acheteur", "ok") : c.suspended === "budget" ? badge("À examiner", "info") : c.suspended ? badge("IA suspendue", "warn") : c.would_suspend ? badge("Suspendu en simulation", "info") : c.offered ? badge("Offre présentée", "") : esc(c.status) },
+      ] })}</div></details>
+      <details class="advanced"><summary>Conversations à reprendre par un humain (${nf.format((st.human_review || []).length)})</summary><div class="adv-body">
+      ${dataTable({ caption: "Conversations à reprendre", empty: "Aucune conversation à reprendre.", rows: st.human_review || [], columns: [
+        { label: "Contact", render: (c) => esc(c.title || "Sans nom") },
+        { label: "Raison", render: (c) => esc(c.reason) },
+        { label: "Appels IA", cls: "num", render: (c) => nf.format(c.calls) },
+        { label: "Coût", cls: "num", render: (c) => usd(c.usd) },
+      ] })}</div></details>
+      <details class="advanced"><summary>Refus explicites (${nf.format((st.refusals || []).length)})</summary><div class="adv-body">
+      ${dataTable({ caption: "Refus explicites", empty: "Aucun refus enregistré.", rows: st.refusals || [], columns: [
+        { label: "Contact", render: (c) => esc(c.title || "Sans nom") },
+        { label: "Catégorie", render: (c) => esc(c.status) },
+        { label: "Appels IA (30 j)", cls: "num", render: (c) => nf.format(c.calls) },
+        { label: "Coût", cls: "num", render: (c) => usd(c.usd) },
       ] })}</div></details>`}
     </section>
     <section class="panel" style="margin-top:16px"><div class="panel-head"><div><h2>Budget IA par contact et première offre</h2>

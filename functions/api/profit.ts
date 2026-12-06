@@ -47,7 +47,7 @@ export function validateProfitSettings(b: Record<string, unknown>, current: stri
 
 // ---------- Statistiques ----------
 export type ProfitInput = {
-  chats: { id: number; title: string | null; contact_status: string | null; ai_suspended: boolean; ai_suspended_source: string | null; do_not_contact?: boolean }[];
+  chats: { id: number; title: string | null; contact_status: string | null; ai_suspended: boolean; ai_suspended_source: string | null; do_not_contact?: boolean; handoff_open?: boolean }[];
   usage: { chat_id: number | null; estimated_usd: number | null; error_category: string | null }[];
   offeredChatIds: number[];                 // offres présentées (funnel_events offer_presented / stars_offer_presented)
   orders: { chat_id: number; status: string; star_count: number }[];
@@ -55,7 +55,26 @@ export type ProfitInput = {
   manualSales: { chat_id: number | null; amount_cents: number | null }[];               // saisies à la main, non vérifiées
   simulatedChatIds: number[];               // contacts que le mode simulation aurait suspendus
   softOfferChatIds: number[];               // contacts à qui l'évocation unique a été faite
+  /** Seuils à évaluer (réglages enregistrés) : estimation des appels qu'ils auraient évités sur la période. */
+  limits?: { maxCalls: number | null; maxUsd: number | null; interestFactor: number };
 };
+
+/**
+ * Appels IA qu'un budget par contact aurait évités sur la période (estimation, jamais une économie réalisée) :
+ * pour chaque contact sans achat, dès que ses appels ou son coût atteignent la limite (élargie s'il a montré un intérêt),
+ * les appels suivants n'auraient pas eu lieu. Même règle que le moteur (budgetDecision), appliquée appel par appel.
+ */
+export function avoidableCalls(seq: number[], limitCalls: number | null, limitUsd: number | null): { calls: number; usd: number } {
+  let spent = 0;
+  for (let i = 0; i < seq.length; i++) {
+    if ((limitCalls !== null && i >= limitCalls) || (limitUsd !== null && spent >= limitUsd)) {
+      const rest = seq.slice(i);
+      return { calls: rest.length, usd: rest.reduce((t, x) => t + x, 0) };
+    }
+    spent += seq[i];
+  }
+  return { calls: 0, usd: 0 };
+}
 
 const PAID = ["paid", "delivered", "delivery_failed"];
 const INTEREST = ["INTERESTED", "OFFER_SENT", "CUSTOMER"];
@@ -63,15 +82,16 @@ const REFUSAL = ["NOT_PAID", "OFFER_DECLINED", "COMMERCIAL_OPTOUT"];
 const r6 = (x: number) => Math.round(x * 1e6) / 1e6;
 
 export function profitSummary(i: ProfitInput) {
-  const per = new Map<number, { calls: number; usd: number; unpriced: number }>();
+  const per = new Map<number, { calls: number; usd: number; unpriced: number; seq: number[] }>();
   let totalUsd = 0, unpriced = 0, calls = 0;
   for (const u of i.usage) {
     calls++;
     const isPriced = u.error_category !== "price_missing";
     if (isPriced) totalUsd += Number(u.estimated_usd ?? 0); else unpriced++;
     if (u.chat_id === null) continue;
-    const p = per.get(u.chat_id) ?? { calls: 0, usd: 0, unpriced: 0 };
+    const p = per.get(u.chat_id) ?? { calls: 0, usd: 0, unpriced: 0, seq: [] };
     p.calls++; if (isPriced) p.usd += Number(u.estimated_usd ?? 0); else p.unpriced++;
+    p.seq.push(isPriced ? Number(u.estimated_usd ?? 0) : 0);
     per.set(u.chat_id, p);
   }
   const paidOrders = i.orders.filter((o) => PAID.includes(o.status));
@@ -86,12 +106,30 @@ export function profitSummary(i: ProfitInput) {
   const starsRevenue = paidOrders.reduce((t, o) => t + Number(o.star_count ?? 0), 0);
   const sales = paidOrders.length + i.payments.length;
   const withCost = [...per.values()].filter((p) => p.calls > 0);
+  const simulated = new Set(i.simulatedChatIds);
+  const L = i.limits ?? null;
+  let avoidCalls = 0, avoidUsd = 0, avoidContacts = 0;
   const contacts = i.chats.map((c) => {
-    const p = per.get(c.id) ?? { calls: 0, usd: 0, unpriced: 0 };
+    const p = per.get(c.id) ?? { calls: 0, usd: 0, unpriced: 0, seq: [] as number[] };
+    const status = c.contact_status ?? "ACTIVE";
+    const buyer = buyers.has(c.id);
+    const interested = INTEREST.includes(status) || offered.has(c.id);
+    // Un acheteur n'a jamais de limite ; un contact intéressé a la limite élargie.
+    const k = interested ? (L?.interestFactor ?? 1) : 1;
+    const av = !L || buyer ? { calls: 0, usd: 0 } : avoidableCalls(p.seq,
+      L.maxCalls === null || L.maxCalls <= 0 ? null : Math.round(L.maxCalls * k),
+      L.maxUsd === null || L.maxUsd <= 0 ? null : L.maxUsd * k);
+    if (av.calls) { avoidCalls += av.calls; avoidUsd += av.usd; avoidContacts++; }
+    const suspended = c.ai_suspended ? (c.ai_suspended_source === "budget" ? "budget" : c.ai_suspended_source === "owner" ? "owner" : "refusal") : null;
+    // Reprise humaine : demande d'intervention ouverte, ou contact intéressé que le budget arrête (ou arrêterait).
+    const review = c.handoff_open ? "Intervention demandée"
+      : buyer && suspended === "budget" ? "Acheteur suspendu pour budget"
+      : interested && !buyer && (suspended === "budget" || simulated.has(c.id) || av.calls > 0) ? "Intéressé, budget atteint"
+      : null;
     return {
-      chat_id: c.id, title: c.title, status: c.contact_status ?? "ACTIVE", calls: p.calls, usd: p.unpriced ? null : r6(p.usd),
-      suspended: c.ai_suspended ? (c.ai_suspended_source === "budget" ? "budget" : c.ai_suspended_source === "owner" ? "owner" : "refusal") : null,
-      offered: offered.has(c.id), buyer: buyers.has(c.id),
+      chat_id: c.id, title: c.title, status, calls: p.calls, usd: p.unpriced ? null : r6(p.usd),
+      suspended, offered: offered.has(c.id), buyer, refused: REFUSAL.includes(status), would_suspend: simulated.has(c.id),
+      avoidable_calls: av.calls, avoidable_usd: r6(av.usd), review,
     };
   }).sort((a, b) => (b.usd ?? 0) - (a.usd ?? 0) || b.calls - a.calls);
   // Marge : calculable seulement pour un chiffre d'affaires en dollars (le coût IA est en dollars) ; rien n'est converti.
@@ -121,5 +159,9 @@ export function profitSummary(i: ProfitInput) {
     // Frais connus et inconnus : la marge ci-dessus ne déduit que le coût IA mesuré.
     unknown_costs: ["Commission Telegram / Stars et taux de conversion Stars → $", "Frais des prestataires de paiement", "Hébergement Supabase et autres abonnements"],
     contacts: contacts.slice(0, 50),
+    // Estimation à seuils constants sur la période : appels qui n'auraient pas eu lieu (aucune vente n'est supposée).
+    savings_estimate: L ? { calls: avoidCalls, usd: r6(avoidUsd), contacts: avoidContacts, share_of_calls: calls ? Math.round((avoidCalls / calls) * 1000) / 10 : 0, limits: L } : null,
+    refusals: contacts.filter((c) => c.refused).slice(0, 50).map((c) => ({ chat_id: c.chat_id, title: c.title, status: c.status, calls: c.calls, usd: c.usd })),
+    human_review: contacts.filter((c) => c.review).slice(0, 30).map((c) => ({ chat_id: c.chat_id, title: c.title, status: c.status, reason: c.review, calls: c.calls, usd: c.usd })),
   };
 }
