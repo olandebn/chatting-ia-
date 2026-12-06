@@ -158,3 +158,39 @@ export function retryBlockReason(error: string | null): string | null {
   if (/forbidden|deactivated|blocked|bloqué/i.test(e)) return "Le contact n'est plus joignable par le bot.";
   return null;
 }
+
+// ---------- Nouveau message du contact pendant un envoi ----------
+//
+// Pendant qu'une réponse A est « sending », un nouveau message du contact programme une réponse B
+// (l'index « une réponse ouverte par discussion » ne couvre que scheduled/generating). Sans précaution,
+// B serait générée sans voir A (A n'est inscrite dans l'historique qu'après la réponse de Telegram) :
+// réponse redondante. B est donc remise en file tant que A est en cours d'envoi. Aucun message n'est perdu :
+// le lot de B est relu au moment où elle est réellement traitée.
+
+/** Délai avant de reprendre une réponse dont la discussion a un envoi en cours (l'envoi dure au plus 15 s). */
+export const DEFER_WHILE_SENDING_MS = 15_000;
+
+export type OpenSibling = { id: number; status: string };
+
+/** Nouvelle échéance si une autre réponse de la même discussion est en cours d'envoi, sinon null (traiter maintenant). */
+export function deferWhileSending(selfId: number, siblings: OpenSibling[], now: number): string | null {
+  return siblings.some((s) => s.id !== selfId && s.status === "sending") ? new Date(now + DEFER_WHILE_SENDING_MS).toISOString() : null;
+}
+
+/** Dernier envoi au résultat incertain de la discussion (texte tel qu'enregistré avant l'appel Telegram). */
+export type UncertainSend = { at: string; text: string | null; verifiedByOwner: boolean };
+export type OutboundBoundary = { at: string | null; virtualAi: { role: "ai"; text: string; at: string } | null };
+
+/**
+ * Frontière « déjà répondu » de la discussion.
+ * Un envoi incertain compte comme une réponse : les messages du contact qu'il couvrait ne sont pas traités
+ * une seconde fois (pas de doublon), et son texte entre dans l'historique pour que l'IA ne le répète pas.
+ * Il n'est jamais renvoyé. Si le propriétaire indique qu'il n'est pas arrivé, la réponse passe en « failed »
+ * et cette frontière disparaît : les messages concernés sont de nouveau traités.
+ */
+export function outboundBoundary(lastOutAt: string | null, uncertain: UncertainSend | null): OutboundBoundary {
+  if (!uncertain || (lastOutAt && Date.parse(lastOutAt) >= Date.parse(uncertain.at))) return { at: lastOutAt, virtualAi: null };
+  // Vérifié « arrivé » par le propriétaire : le texte est déjà dans l'historique (inséré à l'heure de l'envoi).
+  const virtualAi = uncertain.text && !uncertain.verifiedByOwner ? { role: "ai" as const, text: uncertain.text, at: uncertain.at } : null;
+  return { at: uncertain.at, virtualAi };
+}
