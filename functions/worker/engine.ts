@@ -7,7 +7,7 @@ import { ProviderUnavailable } from "./providers.ts";
 import { type CommercialState, detectRefusal, isAckOnly, nextStatus, offerAllowed, type Refusal, refusalAck } from "./commercial.ts";
 import { classifyNoPay } from "./nopay.ts";
 import { type BudgetVerdict, ContactBudgetReached, mentionsPaidContent, type Qualification, qualifyCommercial, SOFT_OFFER_GUIDANCE, turnShowsInterest } from "./profit.ts";
-import { offerSellable, offerText, type PresentResult, type StarOffer } from "./stars.ts";
+import { chooseStarOffer, offerSellable, offerText, type PresentResult, type StarOffer } from "./stars.ts";
 import { catalogGuidance, type OfferLink, sellableFacts } from "./offer_truth.ts";
 import { conversationFacts, type Facts, finalCheck, matchSpec, SPEC_LABEL, stripInternalNotes } from "./truth.ts";
 import type { PhotoSpec } from "./understand.ts";
@@ -262,8 +262,9 @@ export function decideTurn(s: TurnState): Plan {
   if (explicit) {
     plan.context = "commercial_interest";
     plan.statusEvent = cs.optout ? "optin" : "explicit_interest";
+    // La bonne offre du catalogue selon la demande (photo, nombre de photos, pack nommé), sans appel IA.
     const star = s.starsEnabled
-      ? (s.starOffers ?? []).find((o) => !offerSellable(o) && offerAllowed({ ...cs, optout: false }, true, o.id).ok) ?? null
+      ? chooseStarOffer((s.starOffers ?? []).filter((o) => !offerSellable(o) && offerAllowed({ ...cs, optout: false }, true, o.id).ok), a.raw)
       : null;
     if (star) {
       const before = plan.actions.length;
@@ -326,6 +327,19 @@ export function decideTurn(s: TurnState): Plan {
     }
   } else if (!plan.wantsOffer && !plan.starsOffer && plan.context === "normal") {
     if (["compliment", "light_flirt"].includes(intent)) plan.context = "flirt";
+  }
+  // Photo demandée mais aucune photo gratuite ne peut partir (toutes vues, quota du jour, aucune gratuite) :
+  // l'offre Stars adaptée est présentée à la place, sans appel IA. Jamais après un refus, un « ne plus contacter »,
+  // un indice de minorité ou une situation sensible (validateAction), ni quand la précision demandée n'existe pas.
+  const photoBlocked = wantKind === "photo" && !plan.starsOffer && !plan.wantsOffer
+    && !plan.actions.some((x) => x.type === "SEND_FREE_PHOTO") && plan.freeMediaRule !== "spec_unavailable";
+  if (photoBlocked && s.starsEnabled && !cs.optout && !cs.doNotContact && !s.declined) {
+    const star = chooseStarOffer((s.starOffers ?? []).filter((o) => !offerSellable(o) && offerAllowed(cs, true, o.id).ok), a.raw);
+    if (star) {
+      const before = plan.actions.length;
+      add({ type: "PRESENT_STARS_OFFER", offer_id: star.id });
+      if (plan.actions.length > before) { plan.starsOffer = star; plan.context = "commercial_interest"; plan.statusEvent ??= "explicit_interest"; }
+    }
   }
   if (plan.context === "flirt") plan.guidance.push("Ton léger et taquin possible, sans compliment tout fait ni question systématique.");
   plan.guidance.push(catalogGuidance(sellableOf(s)));

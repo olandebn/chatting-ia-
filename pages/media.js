@@ -1,9 +1,9 @@
 // Bibliothèque média : catalogue IA (gratuit / payant), photo d'aperçu, coffre privé.
 // Protections conservées : quotas et anti-répétition côté serveur ; « envoyée » = confirmé par Telegram (media_send_history.sent).
-import { sb, state, q, fail, previewSalesCall, mediaCatalogCall } from "../core.js";
+import { sb, state, q, fail, previewSalesCall, mediaCatalogCall, isAdmin } from "../core.js";
 import { $, $$, esc, icon, toast, nf, fmtDate, pageHeader, tabs, statCard, emptyState, loadingState, errorState, alertBox, badge, searchInput, segmented, bindSegmented, modal, drawer, confirmDialog, promptDialog, dataTable, busy } from "../ui.js";
 
-const TABS = [["catalogue", "Catalogue IA"], ["apercu", "Photo d'aperçu"], ["coffre", "Coffre privé"]];
+const TABS = [["catalogue", "Catalogue IA"], ["produits", "Produits Stars"], ["apercu", "Photo d'aperçu"], ["coffre", "Coffre privé"]];
 const DESC_HINT = "Mots reconnus : selfie, de face, de dos, miroir, visage / portrait / sourire, tenue / robe / jupe / pyjama, lingerie / maillot, pieds. Sans mot correspondant, l'IA répond honnêtement qu'elle n'a pas ce type de photo.";
 
 // Mots-clés en un clic : exactement le vocabulaire que l'IA reconnaît (truth.ts DESC_RE). Rien n'est rempli automatiquement :
@@ -27,6 +27,7 @@ export async function viewMedia(main, tab) {
     ${tabs(TABS, active, "#/app/medias", "Sections de la bibliothèque")}<div id="tab-body"></div>`;
   const body = $("#tab-body");
   if (active === "catalogue") return catalogTab(body);
+  if (active === "produits") return productsTab(body);
   if (active === "apercu") return previewTab(body);
   return vaultTab(body);
 }
@@ -75,7 +76,7 @@ async function catalogTab(body) {
       return !s || [m.caption, m.description, m.storage_path].filter(Boolean).join(" ").toLowerCase().includes(s);
     });
   };
-  const typeBadges = (m) => `${m.tier === "paid" ? badge("Payant", "info") : badge("Gratuit", "ok")}${m.active ? "" : badge("Inactif", "")}`;
+  const typeBadges = (m) => `${m.tier === "paid" ? badge("Payant", "info") : badge("Gratuit", "ok")}${(m.offer_ids || []).length ? badge("Stars", "warn") : ""}${m.active ? "" : badge("Inactif", "")}`;
   const draw = () => {
     const list = visible(), box = $("#mc-items");
     if (!items.length) { box.innerHTML = emptyState("Aucun média", "Sans média, l'IA dit simplement qu'elle n'a pas de photo à envoyer.", `<button type="button" class="btn-primary btn-sm" id="empty-add">${icon("upload")}Ajouter un média</button>`, "image"); $("#empty-add").addEventListener("click", () => addMedia(() => catalogTab(body))); return; }
@@ -356,4 +357,149 @@ async function vaultTab(body) {
     }));
   }
   if (photoVaultPin) await gallery(); else gate();
+}
+
+// ---------- Produits Stars : photos → offre → aperçu → publication ----------
+// Parcours : ajouter les photos directement dans un produit, vérifier le nombre, voir le prix, prévisualiser, publier.
+// La base refuse toute publication incomplète (trigger star_offers_guard) et retire de la vente une offre qui le devient.
+const PRODUCT_COLS = "id,title,description,star_count,delivery,active,adult_only,required_media,star_offer_media(media_id,position)";
+/** Même règle que la base (star_offer_problem) : affichée avant la publication. */
+export function productProblem(o, mediaById) {
+  if (o.adult_only) return "Contenu réservé aux adultes : jamais vendu en Telegram Stars";
+  if (o.delivery !== "invoice_link") return "Livraison « média payant » non vérifiable : passe l'offre en « Photos livrées après paiement »";
+  const links = o.star_offer_media || [];
+  const ok = links.filter((l) => { const m = mediaById.get(l.media_id); return m && m.active && m.tier === "paid"; }).length;
+  if (ok < o.required_media) return `Il manque ${o.required_media - ok} photo(s) : ${ok} sur ${o.required_media}`;
+  if (links.length > o.required_media) return `Trop de photos : ${links.length} pour ${o.required_media}`;
+  if (ok !== links.length) return "Une photo liée est inactive ou gratuite";
+  return null;
+}
+function telegramPreview(o, photos, terms) {
+  const lines = [`${o.title} — ${o.star_count} ⭐`, o.description, "Paiement en Telegram Stars via le bouton ci-dessous ; le contenu arrive ici dès que Telegram confirme le paiement."];
+  if (terms) lines.push(String(terms).slice(0, 200));
+  return `<div class="stack" style="gap:12px">
+    <p class="small muted" style="margin:0">1. Ce que voit le client (aucune photo avant paiement) :</p>
+    <div style="max-width:420px;background:var(--surface-2,#f4f6f9);border:1px solid var(--border);border-radius:14px;padding:12px 14px">
+      <div style="white-space:pre-line;font-size:14px">${esc(lines.join("\n"))}</div>
+      <div style="margin-top:10px;text-align:center;border:1px solid var(--border);border-radius:10px;padding:8px;font-weight:600">Payer ${esc(String(o.star_count))} ⭐</div></div>
+    <p class="small muted" style="margin:0">2. Après la confirmation officielle de Telegram : ${esc(String(photos.length))} photo(s) envoyée(s) une à une dans la conversation, protégées contre le transfert, chacune une seule fois.</p>
+    <div class="media-grid" style="grid-template-columns:repeat(auto-fill,minmax(80px,1fr));gap:6px">${photos.map((m) => m.url ? `<img src="${esc(m.url)}" alt="" style="width:100%;aspect-ratio:1;object-fit:cover;border-radius:8px">` : "").join("")}</div></div>`;
+}
+async function productsTab(body) {
+  body.innerHTML = loadingState("Chargement des produits…");
+  let offers, items;
+  try {
+    [offers, { items }] = await Promise.all([
+      q(sb.from("star_offers").select(PRODUCT_COLS).order("star_count").order("id")),
+      mediaCatalogCall({ action: "list" }),
+    ]);
+  } catch (e) { body.innerHTML = errorState("Produits indisponibles : " + e.message, "retry"); $("#retry").addEventListener("click", () => productsTab(body)); return; }
+  items = items ?? [];
+  const byId = new Map(items.map((m) => [m.id, m]));
+  const s = state.settings || {};
+  const admin = isAdmin();
+  const card = (o) => {
+    const links = [...(o.star_offer_media || [])].sort((a, b) => a.position - b.position);
+    const photos = links.map((l) => byId.get(l.media_id)).filter(Boolean);
+    const problem = productProblem(o, byId);
+    const full = links.length >= o.required_media;
+    const status = o.active ? badge("En vente", "ok", true) : problem ? badge("Incomplet", "warn", true) : badge("Prêt à publier", "info", true);
+    return `<section class="panel" data-product="${o.id}">
+      <div class="panel-head"><div><h2>${esc(o.title)} · ${esc(nf.format(o.star_count))} ⭐</h2><p>${esc(o.description)}</p></div>${status}</div>
+      <div class="row" style="gap:10px;flex-wrap:wrap;margin-bottom:10px">
+        ${badge(`${photos.length} / ${o.required_media} photo${o.required_media > 1 ? "s" : ""}`, full && !problem ? "ok" : "warn")}
+        <span class="small muted">${o.required_media > 1 ? "Pack" : "Photo à l'unité"} · livrée après paiement confirmé par Telegram</span></div>
+      ${problem && !o.active ? `<p class="small" style="color:var(--warn);margin:0 0 10px">${esc(problem)}</p>` : ""}
+      <div class="media-grid" style="grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;margin-bottom:12px">
+        ${photos.map((m) => `<div class="media-card ${m.active ? "" : "inactive"}" style="position:relative">${m.url ? `<img src="${esc(m.url)}" alt="" style="width:100%;aspect-ratio:1;object-fit:cover">` : `<div class="dropzone">Aperçu indisponible</div>`}
+          <button type="button" class="btn-sm" data-unlink="${o.id}:${m.id}" style="margin:6px" ${o.active ? "disabled title=\"Retire d'abord l'offre de la vente\"" : ""}>Retirer</button></div>`).join("")}
+        ${Array.from({ length: Math.max(0, o.required_media - photos.length) }, () => `<div class="dropzone" style="aspect-ratio:1;display:grid;place-items:center;font-size:12px">Photo manquante</div>`).join("")}
+      </div>
+      <div class="row" style="gap:8px;flex-wrap:wrap">
+        <label class="btn btn-sm ${full || o.active ? "disabled" : "btn-primary"}" ${full || o.active ? 'aria-disabled="true"' : ""}>${icon("upload")}Ajouter des photos
+          <input type="file" accept="image/jpeg,image/png,image/webp" multiple data-upload="${o.id}" hidden ${full || o.active ? "disabled" : ""}></label>
+        <button type="button" class="btn-sm" data-preview="${o.id}">Prévisualiser</button>
+        <button type="button" class="btn-sm" data-edit-product="${o.id}" ${o.active ? "disabled" : ""}>${icon("edit")}Prix et texte</button>
+        ${o.active ? `<button type="button" class="btn-sm btn-danger" data-unpublish="${o.id}">Retirer de la vente</button>`
+          : `<button type="button" class="btn-primary btn-sm" data-publish="${o.id}" ${problem ? `disabled title="${esc(problem)}"` : ""}>Publier</button>`}
+      </div></section>`;
+  };
+  body.innerHTML = `${!s.stars_enabled ? alertBox("info", `Ventes Stars <strong>désactivées pour les clients</strong> : une offre publiée n'est proposée qu'au compte de test autorisé${s.stars_test_tg_user_id ? "" : " (aucun configuré)"}. L'ouverture à tous se fait dans <a href="#/app/offres/configuration">Offres › Configuration</a>.`) : alertBox("ok", "Ventes Stars ouvertes : une offre publiée peut être proposée à tout contact qui demande une photo, un pack ou un prix (jamais après un refus).")}
+    <details class="advanced" style="margin:14px 0"><summary>Comment ça marche</summary><div class="adv-body small">
+      <p>1. Ajoute les photos dans le produit (elles deviennent « payantes » et l'IA ne les envoie jamais gratuitement). 2. Vérifie le nombre. 3. Prévisualise. 4. Publie.</p>
+      <p>Le client paie avec le bouton Telegram Stars ; Telegram confirme le paiement au bot, puis les photos partent une à une dans la conversation, chacune une seule fois. Une offre incomplète ne peut pas être publiée, et elle est retirée de la vente si une de ses photos est désactivée ou supprimée.</p>
+      <p style="margin:0">Elyna se présente comme créatrice virtuelle assistée par une IA dans chaque offre. Les contenus réservés aux adultes ne sont jamais vendus en Stars ; aucune offre n'est faite à une personne dont la minorité est suspectée.</p></div></details>
+    ${admin ? `<div class="form-actions start" style="margin-bottom:14px"><button type="button" class="btn-sm" id="new-product">${icon("plus")}Nouveau produit</button></div>` : ""}
+    ${offers.length ? `<div class="stack">${offers.map(card).join("")}</div>` : emptyState("Aucun produit", "Crée un produit (photo à l'unité ou pack) puis ajoute ses photos.", "", "star")}`;
+  const reload = () => productsTab(body);
+  const find = (id) => offers.find((o) => String(o.id) === String(id));
+
+  $$("[data-upload]", body).forEach((inp) => inp.addEventListener("change", async () => {
+    const o = find(inp.dataset.upload);
+    const files = [...(inp.files || [])];
+    if (!files.length) return;
+    const room = o.required_media - (o.star_offer_media || []).length;
+    if (files.length > room) toast(`Seules ${room} photo(s) manquent : les ${room} premières sont ajoutées`, true);
+    const bad = files.find((f) => f.size > 5242880 || !["image/jpeg", "image/png", "image/webp"].includes(f.type));
+    if (bad) return toast(`« ${bad.name} » : JPG, PNG ou WebP de 5 Mo maximum`, true);
+    let added = 0;
+    for (const f of files.slice(0, room)) {
+      const form = new FormData();
+      form.append("file", f); form.append("tier", "paid"); form.append("offer_id", String(o.id)); form.append("description", o.title);
+      try { const r = await mediaCatalogCall(form); if (r.warning) toast(r.warning, true); else added++; }
+      catch (e) { fail(e); break; }
+    }
+    if (added) toast(`${added} photo(s) ajoutée(s) à « ${o.title} »`);
+    reload();
+  }));
+  $$("[data-unlink]", body).forEach((b) => b.addEventListener("click", async () => {
+    const [oid, mid] = b.dataset.unlink.split(":").map(Number);
+    if (!(await confirmDialog({ title: "Retirer cette photo du produit ?", message: "Elle reste dans ta bibliothèque, en photo payante (l'IA ne l'envoie pas gratuitement).", confirmLabel: "Retirer" }))) return;
+    try { await q(sb.from("star_offer_media").delete().eq("offer_id", oid).eq("media_id", mid)); toast("Photo retirée du produit"); reload(); } catch (e) { fail(e); }
+  }));
+  $$("[data-preview]", body).forEach((b) => b.addEventListener("click", () => {
+    const o = find(b.dataset.preview);
+    const photos = (o.star_offer_media || []).sort((x, y) => x.position - y.position).map((l) => byId.get(l.media_id)).filter(Boolean);
+    modal({ title: `Aperçu Telegram · ${o.title}`, size: "lg", body: telegramPreview(o, photos, s.stars_terms_text), foot: `<button type="button" data-close>Fermer</button>` });
+  }));
+  $$("[data-publish]", body).forEach((b) => b.addEventListener("click", async () => {
+    const o = find(b.dataset.publish);
+    const photos = (o.star_offer_media || []).map((l) => byId.get(l.media_id)).filter(Boolean);
+    const { el, close } = modal({ title: `Publier « ${o.title} » à ${o.star_count} ⭐ ?`, size: "lg",
+      body: `${telegramPreview(o, photos, s.stars_terms_text)}<p class="hint">${s.stars_enabled ? "Les ventes sont ouvertes : l'offre pourra être proposée aux contacts qui la demandent." : "Ventes fermées aux clients : seul le compte de test autorisé pourra la recevoir."}</p>`,
+      foot: `<button type="button" data-close>Annuler</button><button type="button" class="btn-primary" data-ok>Publier</button>` });
+    $("[data-ok]", el).addEventListener("click", (ev) => busy(ev.currentTarget, async () => {
+      try { await q(sb.from("star_offers").update({ active: true, updated_at: new Date().toISOString() }).eq("id", o.id)); toast(`« ${o.title} » est publiée`); close(); reload(); }
+      catch (e) { fail(e); } // la base refuse une offre incomplète, avec la raison
+    }));
+  }));
+  $$("[data-unpublish]", body).forEach((b) => b.addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    if (!(await confirmDialog({ title: "Retirer ce produit de la vente ?", message: "Les commandes déjà payées restent livrées normalement.", confirmLabel: "Retirer de la vente" }))) return;
+    await busy(btn, async () => { try { await q(sb.from("star_offers").update({ active: false, updated_at: new Date().toISOString() }).eq("id", Number(b.dataset.unpublish))); toast("Produit retiré de la vente"); reload(); } catch (e) { fail(e); } });
+  }));
+  const productForm = (o) => {
+    const { el, close } = modal({ title: o ? `Modifier « ${o.title} »` : "Nouveau produit Stars",
+      body: `<form id="pf-form" class="form-grid">
+        <div class="field"><label for="pf-title">Nom (32 caractères max)</label><input id="pf-title" maxlength="32" required value="${esc(o?.title || "")}"></div>
+        <div class="field"><label for="pf-stars">Prix en Stars</label><input id="pf-stars" type="number" min="1" max="10000" required value="${o?.star_count ?? ""}"></div>
+        <div class="field"><label for="pf-count">Nombre de photos</label><input id="pf-count" type="number" min="1" max="20" required value="${o?.required_media ?? 1}"></div>
+        <div class="field wide"><label for="pf-desc">Description affichée avant l'achat (255 caractères max)</label><input id="pf-desc" maxlength="255" required value="${esc(o?.description || "")}"></div>
+        <p class="hint wide">Livraison : photos envoyées dans la conversation après la confirmation officielle du paiement par Telegram. Décris honnêtement le contenu : aucune promesse que les photos ne tiennent pas.</p></form>`,
+      foot: `<button type="button" data-close>Annuler</button><button type="submit" form="pf-form" class="btn-primary">${o ? "Enregistrer" : "Créer"}</button>` });
+    $("#pf-form", el).addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fields = { title: $("#pf-title", el).value.trim(), description: $("#pf-desc", el).value.trim(), star_count: Number($("#pf-stars", el).value), required_media: Number($("#pf-count", el).value) };
+      if (o && fields.required_media < (o.star_offer_media || []).length) return toast(`Retire d'abord des photos : ${(o.star_offer_media || []).length} déjà liées`, true);
+      await busy(e.submitter, async () => {
+        try {
+          if (o) await q(sb.from("star_offers").update({ ...fields, updated_at: new Date().toISOString() }).eq("id", o.id));
+          else await q(sb.from("star_offers").insert({ user_id: state.session.user.id, ...fields, delivery: "invoice_link", active: false, adult_only: false }));
+          toast(o ? "Produit enregistré" : "Produit créé (non publié)"); close(); reload();
+        } catch (err) { fail(err); }
+      });
+    });
+  };
+  $("#new-product")?.addEventListener("click", () => productForm(null));
+  $$("[data-edit-product]", body).forEach((b) => b.addEventListener("click", () => productForm(find(b.dataset.editProduct))));
 }

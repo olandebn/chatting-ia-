@@ -45,9 +45,10 @@ function bindOrderLinks(root, reload) {
 
 // ---------- Vue d'ensemble ----------
 async function overviewTab(body) {
-  const [orders, dash] = await Promise.all([
+  const [orders, dash, profit] = await Promise.all([
     q(sb.from("star_orders").select(ORDER_COLS).order("created_at", { ascending: false }).limit(500)),
     q(sb.rpc("commercial_dashboard", { p_days: 30 })).catch(() => null),
+    api("profit_stats", { days: 30 }).catch(() => null),
   ]);
   const s = state.settings;
   const paid = orders.filter((o) => PAID_STATUSES.includes(o.status));
@@ -63,18 +64,58 @@ async function overviewTab(body) {
       ${dash ? statCard({ label: "Offres présentées (30 j)", value: nf.format(dash.offers_presented), sub: `${nf.format(dash.declines)} refus respectés` }) : ""}
       ${dash ? statCard({ label: "Contacts intéressés", value: nf.format(dash.by_status?.INTERESTED || 0), sub: `${nf.format(dash.by_status?.CUSTOMER || 0)} client(s)`, href: "#/app/conversations/offres" }) : ""}
     </div>
+    ${salesPanel(paid, stars, profit, s)}
     <section class="card card-flush" style="margin-top:16px"><div class="panel-head" style="padding:16px 20px 0"><div><h2>Dernières transactions</h2><p>Une commande n'est considérée payée qu'après confirmation officielle de Telegram.</p></div>
       <a class="btn btn-sm" href="#/app/offres/transactions">Tout voir</a></div>
       ${dataTable({ caption: "Dernières transactions", rows: orders.slice(0, 8), columns: orderColumns(false), empty: "Aucune commande pour l'instant.", ...orderRow })}</section>
     ${dash ? `<p class="hint">Refus actuels : ${nf.format(dash.by_status?.OFFER_DECLINED || 0)} offre refusée, ${nf.format(dash.by_status?.COMMERCIAL_OPTOUT || 0)} sans sollicitation, ${nf.format(dash.by_status?.DO_NOT_CONTACT || 0)} à ne plus contacter · relances évitées : ${nf.format(dash.followups_avoided)}.</p>` : ""}`;
   bindOrderLinks(body, () => overviewTab(body));
+  $("#star-value-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const raw = $("#star-value").value.trim().replace(",", ".");
+    const v = raw === "" ? null : Number(raw);
+    if (v !== null && !(v >= 0 && v <= 1)) return toast("Valeur entre 0 et 1 USD par Star", true);
+    await busy(e.submitter, async () => { try { await saveSettings({ star_value_usd: v }, "Hypothèse enregistrée"); overviewTab(body); } catch (err) { fail(err); } });
+  });
+}
+
+// Ventes réelles (confirmées par Telegram) séparées des commandes non payées ; aucun montant converti ni deviné.
+function salesPanel(paid, stars, profit, s) {
+  const top = new Map();
+  for (const o of paid) { const k = o.star_offers?.title || "Offre supprimée"; const t = top.get(k) || { n: 0, stars: 0 }; t.n++; t.stars += Number(o.star_count) || 0; top.set(k, t); }
+  const topRows = [...top.entries()].sort((a, b) => b[1].n - a[1].n || b[1].stars - a[1].stars);
+  const usd = (v, d = 4) => v === null || v === undefined ? "—" : `${Number(v).toFixed(d)} $`;
+  const cur = Object.entries(profit?.revenue_by_currency || {});
+  const value = s.star_value_usd === null || s.star_value_usd === undefined ? null : Number(s.star_value_usd);
+  const aiCost = profit?.ai_cost_usd ?? null;
+  const net = value === null || aiCost === null ? null : Math.round((stars * value - aiCost) * 100) / 100;
+  return `<div class="grid-2" style="margin-top:16px">
+    <section class="panel"><div class="panel-head"><div><h2>Ventes réelles (30 j)</h2><p>Uniquement les paiements confirmés officiellement ; les commandes non payées sont comptées à part.</p></div></div>
+      <ul class="list small">
+        <li>Chiffre d'affaires en Stars : <strong>${nf.format(profit?.revenue_stars ?? stars)} ⭐</strong></li>
+        ${cur.map(([c, v]) => `<li>Chiffre d'affaires ${esc(c)} (paiements confirmés) : <strong>${esc(String(v))} ${esc(c)}</strong></li>`).join("")}
+        <li>Ventes confirmées (Stars + autres paiements) : <strong>${nf.format(profit?.confirmed_sales ?? paid.length)}</strong> · acheteurs : ${nf.format(profit?.buyers ?? 0)}</li>
+        ${profit?.unverified_manual_sales ? `<li class="muted">${nf.format(profit.unverified_manual_sales)} vente(s) saisie(s) à la main, non vérifiée(s) : exclue(s) des totaux.</li>` : ""}</ul>
+      <h3 class="small" style="margin:12px 0 6px">Produits les plus vendus</h3>
+      ${topRows.length ? `<ul class="list small">${topRows.slice(0, 5).map(([k, t]) => `<li>${esc(k)} : ${nf.format(t.n)} vente(s), ${nf.format(t.stars)} ⭐</li>`).join("")}</ul>` : `<p class="small muted" style="margin:0">Aucune vente confirmée pour l'instant.</p>`}</section>
+    <section class="panel"><div class="panel-head"><div><h2>Coûts IA et rentabilité (30 j)</h2><p>Coût NoTrack mesuré ; la valeur d'une Star est une hypothèse que tu fixes.</p></div></div>
+      <ul class="list small">
+        <li>Coût IA total : <strong>${usd(aiCost)}</strong>${profit?.ai_unpriced_calls ? ` (${nf.format(profit.ai_unpriced_calls)} appel(s) sans prix connu)` : ""}</li>
+        <li>Coût NoTrack par contact : <strong>${usd(profit?.cost_per_contact_usd)}</strong> (${nf.format(profit?.contacts_with_ai ?? 0)} contacts)</li>
+        <li>Coût IA par vente : <strong>${usd(profit?.cost_per_sale_usd)}</strong></li>
+        <li>Rentabilité estimée : <strong>${net === null ? "hypothèse à renseigner" : `${net.toFixed(2)} $`}</strong>${net === null ? "" : ` = ${nf.format(stars)} ⭐ × ${value} $ − ${usd(aiCost, 2)}`}</li></ul>
+      <form id="star-value-form" class="row" style="gap:8px;align-items:end;margin-top:8px">
+        <div class="field" style="margin:0"><label for="star-value">Hypothèse : valeur nette d'1 Star pour toi (USD)</label>
+          <input id="star-value" inputmode="decimal" placeholder="à vérifier sur ton relevé Telegram" value="${value === null ? "" : esc(String(value))}" style="max-width:220px"></div>
+        <button type="submit" class="btn-sm">Enregistrer</button></form>
+      <p class="hint">Non déduits : ${esc((profit?.unknown_costs || ["Commission Telegram et conversion des Stars", "Frais de paiement", "Hébergement"]).join(" ; "))}. Aucune conversion n'est faite automatiquement.</p></section></div>`;
 }
 
 // ---------- Offres ----------
 async function offersTab(body) {
   const okLinks = !!state.overview.plan?.buy;
   const [offers, media, links] = await Promise.all([
-    q(sb.from("star_offers").select("id,title,description,star_count,delivery,active,adult_only,star_offer_media(media_id,position)").order("star_count")).catch(() => null),
+    q(sb.from("star_offers").select("id,title,description,star_count,delivery,active,adult_only,required_media,star_offer_media(media_id,position)").order("star_count")).catch(() => null),
     q(sb.from("media_items").select("id,storage_path,tier,caption,description,active").eq("tier", "paid").order("id")).catch(() => []),
     q(sb.from("links").select("*").order("created_at", { ascending: false })),
   ]);
@@ -85,8 +126,8 @@ async function offersTab(body) {
       ${offers === null ? `<p class="hint" style="padding:0 20px 16px">Indisponible tant que la migration Stars n'est pas appliquée.</p>` : dataTable({ caption: "Offres Stars", rows: offers, empty: "Aucune offre. Crée une offre et lie-lui des photos payantes.", rowAttrs: (o) => `data-offer="${o.id}"`, columns: [
         { label: "Offre", render: (o) => `<div class="cell-title">${esc(o.title)}</div><div class="cell-sub">${esc(o.description)}</div>` },
         { label: "Prix", cls: "num", render: (o) => `${nf.format(o.star_count)} ⭐` },
-        { label: "Livraison", render: (o) => o.delivery === "paid_media" ? "Média payant (débloqué par Telegram)" : "Pack après paiement" },
-        { label: "Médias liés", cls: "num", render: (o) => `${(o.star_offer_media || []).length}${o.adult_only ? `<div class="cell-sub">18+ : non vendu en Stars</div>` : ""}` },
+        { label: "Livraison", render: (o) => o.delivery === "paid_media" ? `Média payant Telegram<div class="cell-sub" style="color:var(--warn)">non vérifiable : ne peut pas être publié</div>` : "Photos livrées après paiement" },
+        { label: "Photos", cls: "num", render: (o) => `${(o.star_offer_media || []).length} / ${o.required_media ?? 1}${o.adult_only ? `<div class="cell-sub">18+ : non vendu en Stars</div>` : ""}` },
         { label: "Statut", render: (o) => `<label class="switch"><input type="checkbox" data-st-active="${o.id}" ${o.active ? "checked" : ""}><span class="track"></span><span class="sr-only">Offre active</span>${o.active ? "Active" : "Inactive"}</label>` },
         { label: "", render: (o) => `<div class="row" style="flex-wrap:nowrap;justify-content:flex-end"><button type="button" class="btn-sm" data-st-edit="${o.id}">${icon("edit")}Modifier</button><button type="button" class="btn-ghost btn-icon btn-danger" data-st-del="${o.id}" aria-label="Supprimer l'offre ${esc(o.title)}">${icon("trash")}</button></div>` },
       ] })}</section>
@@ -110,25 +151,30 @@ async function offersTab(body) {
         <div class="field"><label for="st-title">Titre (32 caractères max)</label><input id="st-title" maxlength="32" required value="${esc(o?.title || "")}"></div>
         <div class="field"><label for="st-stars">Prix en Stars</label><input id="st-stars" type="number" min="1" max="10000" required value="${o?.star_count ?? ""}"></div>
         <div class="field wide"><label for="st-desc">Description affichée avant l'achat (255 caractères max)</label><input id="st-desc" maxlength="255" required value="${esc(o?.description || "")}"></div>
-        <div class="field"><label for="st-delivery">Livraison</label><select id="st-delivery"><option value="paid_media" ${o?.delivery !== "invoice_link" ? "selected" : ""}>Média payant (débloqué par Telegram)</option><option value="invoice_link" ${o?.delivery === "invoice_link" ? "selected" : ""}>Pack après paiement</option></select></div>
+        <div class="field"><label for="st-delivery">Livraison</label><select id="st-delivery"><option value="invoice_link" ${o?.delivery !== "paid_media" ? "selected" : ""}>Photos livrées après paiement (paiement confirmé au bot)</option><option value="paid_media" ${o?.delivery === "paid_media" ? "selected" : ""}>Média payant Telegram (non vérifiable, ne peut pas être publié)</option></select></div>
+        <div class="field"><label for="st-count">Nombre de photos</label><input id="st-count" type="number" min="1" max="20" required value="${o?.required_media ?? 1}"></div>
         <div class="field" style="align-self:end"><label class="check"><input type="checkbox" id="st-adult" ${o?.adult_only ? "checked" : ""}> Réservé aux adultes (ne sera pas vendu en Stars)</label></div>
         <fieldset class="wide" style="border:1px solid var(--border);border-radius:var(--r);padding:10px 12px;margin:0"><legend class="small" style="padding:0 4px">Médias payants inclus (10 max)</legend>
           ${media.length ? `<div class="media-grid" style="grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px">${media.map((m) => `<label class="check" style="margin:0;align-items:center"><input type="checkbox" name="st-media" value="${m.id}" ${selected.has(m.id) ? "checked" : ""}> <span>${mediaName(m)}${m.active ? "" : ' <span class="muted">(inactif)</span>'}</span></label>`).join("")}</div>`
             : `<p class="small muted" style="margin:0">Ajoute d'abord des photos « Payante » dans la <a href="#/app/medias">Bibliothèque média</a>.</p>`}</fieldset>
-        <p class="hint wide">« Média payant » : les photos restent floutées par Telegram jusqu'au paiement. « Pack après paiement » : bouton de paiement Telegram, livraison dès la confirmation. Une offre n'est présentée que si le contact demande explicitement un prix ou un achat, jamais après un refus.</p></form>`,
+        <p class="hint wide">Le client paie avec le bouton Telegram Stars ; les photos partent dans la conversation dès que Telegram confirme le paiement au bot, chacune une seule fois. Une offre n'est publiable que si elle contient exactement le nombre de photos annoncé. Pour ajouter des photos simplement : <a href="#/app/medias/produits">Bibliothèque média › Produits Stars</a>.</p></form>`,
       foot: `<button type="button" data-close>Annuler</button><button type="submit" form="st-form" class="btn-primary">${o ? "Enregistrer" : "Créer l'offre"}</button>` });
     $("#st-form", el).addEventListener("submit", async (e) => {
       e.preventDefault();
       const ids = $$('input[name="st-media"]:checked', el).map((x) => Number(x.value));
       if (!ids.length) return toast("Choisis au moins un média payant", true);
-      if (ids.length > 10) return toast("10 médias maximum par offre", true);
-      const fields = { title: $("#st-title", el).value.trim(), description: $("#st-desc", el).value.trim(), star_count: Number($("#st-stars", el).value), delivery: $("#st-delivery", el).value, adult_only: $("#st-adult", el).checked };
+      if (ids.length > 20) return toast("20 photos maximum par offre", true);
+      const fields = { title: $("#st-title", el).value.trim(), description: $("#st-desc", el).value.trim(), star_count: Number($("#st-stars", el).value), delivery: $("#st-delivery", el).value, adult_only: $("#st-adult", el).checked, required_media: Number($("#st-count", el).value) };
+      if (ids.length > fields.required_media) return toast(`${ids.length} photos cochées pour ${fields.required_media} annoncée(s)`, true);
       await busy($('[form="st-form"]', el), async () => {
         try {
           let id = o?.id;
-          if (o) { await q(sb.from("star_offers").update({ ...fields, updated_at: new Date().toISOString() }).eq("id", o.id)); await q(sb.from("star_offer_media").delete().eq("offer_id", o.id)); }
-          else id = (await q(sb.from("star_offers").insert({ user_id: state.session.user.id, ...fields }).select("id").single())).id;
-          await q(sb.from("star_offer_media").insert(ids.map((media_id, position) => ({ offer_id: id, media_id, position }))));
+          // Seules les différences sont écrites : une offre publiée et toujours complète reste en vente.
+          if (o) await q(sb.from("star_offers").update({ ...fields, updated_at: new Date().toISOString() }).eq("id", o.id));
+          else id = (await q(sb.from("star_offers").insert({ user_id: state.session.user.id, ...fields, active: false }).select("id").single())).id;
+          const removed = [...selected].filter((m) => !ids.includes(m)), added = ids.filter((m) => !selected.has(m));
+          if (removed.length) await q(sb.from("star_offer_media").delete().eq("offer_id", id).in("media_id", removed));
+          if (added.length) { const start = (o?.star_offer_media || []).reduce((mx, x) => Math.max(mx, x.position + 1), 0); await q(sb.from("star_offer_media").insert(added.map((media_id, i) => ({ offer_id: id, media_id, position: start + i })))); }
           toast(o ? "Offre enregistrée" : "Offre créée"); close(); reload();
         } catch (err) { fail(err); }
       });

@@ -60,15 +60,32 @@ export function paymentDeps(): PaymentDeps {
     async deliver(o) {
       if (!o.connection_id) throw new Error("Connexion Business indisponible");
       if (!o.media.length) throw new Error("Aucun média associé à l'offre");
+      let sentNow = 0;
       for (const m of o.media) {
         // Chaque média d'une commande n'est envoyé qu'une fois (identifiant d'opération unique).
         const op = `star:${o.id}:${m.id}`;
         const { error: rerr } = await db.from("conversation_actions").insert({ user_id: (o as any).user_id, chat_id: o.chat_id, operation_id: op, action: "DELIVER_STARS_ORDER", status: "reserved", media_ref: m.ref });
-        if (rerr?.code === "23505") continue;
-        if (rerr) throw new Error(rerr.message);
-        const { data: signed } = await db.storage.from(BUCKET).createSignedUrl(m.ref, 300);
-        if (!signed?.signedUrl) throw new Error("Média indisponible dans le stockage");
-        const res = await tg(m.kind === "video" ? "sendVideo" : "sendPhoto", { business_connection_id: o.connection_id, chat_id: o.tg_chat_id, [m.kind === "video" ? "video" : "photo"]: signed.signedUrl, protect_content: true });
+        if (rerr?.code === "23505") {
+          // Déjà réservé : livré → on passe ; échec certain (Telegram a refusé) → on reprend la réservation ;
+          // réservé sans issue connue → envoi incertain : jamais renvoyé automatiquement (pas de double livraison).
+          const { data: prev } = await db.from("conversation_actions").select("status").eq("operation_id", op).maybeSingle();
+          if (prev?.status === "executed") continue;
+          if (prev?.status !== "failed") throw new Error(`Envoi incertain d'une photo (${op}) : à vérifier dans la conversation avant tout renvoi`);
+          const { data: retook } = await db.from("conversation_actions").update({ status: "reserved", error: null, updated_at: new Date().toISOString() })
+            .eq("operation_id", op).eq("status", "failed").select("id");
+          if ((retook ?? []).length !== 1) throw new Error(`Photo ${op} déjà en cours d'envoi`);
+        } else if (rerr) throw new Error(rerr.message);
+        if (sentNow++) await new Promise((r) => setTimeout(r, 1100)); // rythme Telegram : une photo par seconde dans une discussion
+        let res: any;
+        try {
+          const { data: signed } = await db.storage.from(BUCKET).createSignedUrl(m.ref, 300);
+          if (!signed?.signedUrl) throw new Error("Média indisponible dans le stockage");
+          res = await tg(m.kind === "video" ? "sendVideo" : "sendPhoto", { business_connection_id: o.connection_id, chat_id: o.tg_chat_id, [m.kind === "video" ? "video" : "photo"]: signed.signedUrl, protect_content: true });
+        } catch (e) {
+          // Refus certain (erreur avant ou de Telegram) : la photo pourra être reprise par la vérification des paiements.
+          await db.from("conversation_actions").update({ status: "failed", error: String((e as Error).message ?? e).slice(0, 500), updated_at: new Date().toISOString() }).eq("operation_id", op);
+          throw e;
+        }
         await db.from("conversation_actions").update({ status: "executed", telegram_message_id: res.message_id, updated_at: new Date().toISOString() }).eq("operation_id", op);
         await db.from("media_send_history").insert({ user_id: (o as any).user_id, contact_id: o.chat_id, media_id: m.id, media_ref: m.ref, kind: "paid_media", delivery_status: "sent", telegram_message_id: res.message_id, operation_id: op });
         await db.from("messages").insert({ user_id: (o as any).user_id, chat_id: o.chat_id, tg_message_id: res.message_id, role: "ai", text: "[Média payant livré après paiement Stars]" });
@@ -142,6 +159,7 @@ export async function reconcileStars(user_id: string) {
     }
     matched.push({ order_id: m.order.id, status_before: m.order.status, transaction_type: m.tx.source?.transaction_type, amount: m.tx.amount, date: m.tx.date, newly_confirmed: newly, problem: m.problem });
   }
+  const redelivered = await completePaidDeliveries(user_id);
   const botBalance = await tg("getMyStarBalance", {}).then((r: any) => r?.amount ?? null).catch(() => null);
   let businessBalance: number | string | null = null;
   const { data: link } = await db.from("telegram_links").select("telegram_user_id").eq("user_id", user_id).maybeSingle();
@@ -152,7 +170,32 @@ export async function reconcileStars(user_id: string) {
     .gte("created_at", since).order("created_at", { ascending: false }).limit(20);
   const { data: diag } = await db.from("star_payment_events").select("kind,detail,created_at").eq("kind", "diagnostic")
     .gte("created_at", since).order("created_at", { ascending: false }).limit(10);
-  return { bot_transactions_seen: tx.length, matched, bot_balance: botBalance, business_balance: businessBalance, recent_events: recent ?? [], diagnostics: diag ?? [] };
+  return { bot_transactions_seen: tx.length, matched, redelivered, bot_balance: botBalance, business_balance: businessBalance, recent_events: recent ?? [], diagnostics: diag ?? [] };
+}
+
+/**
+ * Termine la livraison des commandes PAYÉES (preuve Telegram déjà enregistrée) restées incomplètes :
+ * webhook interrompu, erreur d'envoi. Chaque photo n'est envoyée qu'une fois (identifiant d'opération unique),
+ * donc relancer ne renvoie jamais une photo déjà partie. Aucune commande non payée n'est touchée.
+ */
+export async function completePaidDeliveries(user_id: string | null, minAgeMs = 60_000, maxAgeMs: number | null = null, limit = 20): Promise<{ order_id: string; ok: boolean; error?: string }[]> {
+  const before = new Date(Date.now() - minAgeMs).toISOString();
+  let qy = db.from("star_orders").select("id,payload").in("status", ["paid", "delivery_failed"]).eq("delivery", "invoice_link")
+    .not("telegram_payment_charge_id", "is", null).lte("paid_at", before)
+    // Envoi incertain : vérification humaine, jamais de nouvelle tentative automatique.
+    .or("error.is.null,error.not.like.Envoi incertain*").order("paid_at").limit(limit);
+  if (user_id) qy = qy.eq("user_id", user_id);
+  if (maxAgeMs !== null) qy = qy.gte("paid_at", new Date(Date.now() - maxAgeMs).toISOString());
+  const { data: orders } = await qy;
+  const d = paymentDeps();
+  const out: { order_id: string; ok: boolean; error?: string }[] = [];
+  for (const o of orders ?? []) {
+    const full = await d.findOrder(o.payload);
+    if (!full) continue;
+    try { await d.deliver(full); await d.markDelivered(o.id); out.push({ order_id: o.id, ok: true }); }
+    catch (e) { const msg = String((e as Error).message ?? e); await d.markDeliveryFailed(o.id, msg); out.push({ order_id: o.id, ok: false, error: msg.slice(0, 200) }); }
+  }
+  return out;
 }
 
 // ---------- Envoi manuel d'une offre Stars au compte de test autorisé ----------
@@ -161,7 +204,7 @@ export async function sendTestOffer(user_id: string, isAdmin: boolean, chatId: n
   const [{ data: settings }, { data: chat }, { data: o }, { data: link }] = await Promise.all([
     db.from("bot_settings").select("stars_test_tg_user_id,stars_terms_text").eq("user_id", user_id).maybeSingle(),
     db.from("chats").select("id,tg_chat_id,title,do_not_contact").eq("id", chatId).eq("user_id", user_id).maybeSingle(),
-    db.from("star_offers").select("id,title,description,star_count,delivery,active,adult_only,star_offer_media(position,media_items(id,storage_path,kind,active))")
+    db.from("star_offers").select("id,title,description,star_count,delivery,active,adult_only,required_media,star_offer_media(position,media_items(id,storage_path,kind,active))")
       .eq("id", offerId).eq("user_id", user_id).maybeSingle(),
     db.from("telegram_links").select("telegram_user_id").eq("user_id", user_id).maybeSingle(),
   ]);
@@ -170,6 +213,7 @@ export async function sendTestOffer(user_id: string, isAdmin: boolean, chatId: n
     : { data: null };
   const offer: StarOffer | null = o ? {
     id: o.id, title: o.title, description: o.description, star_count: o.star_count, delivery: o.delivery, active: o.active, adult_only: o.adult_only,
+    required_media: o.required_media ?? undefined,
     media: ((o as any).star_offer_media ?? []).filter((x: any) => x.media_items?.active).sort((x: any, y: any) => x.position - y.position)
       .map((x: any) => ({ id: x.media_items.id, ref: x.media_items.storage_path, kind: x.media_items.kind })),
   } : null;
