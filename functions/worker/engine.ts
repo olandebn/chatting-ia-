@@ -8,7 +8,7 @@ import { type CommercialState, detectRefusal, isAckOnly, nextStatus, offerAllowe
 import { classifyNoPay } from "./nopay.ts";
 import { type BudgetVerdict, ContactBudgetReached, mentionsPaidContent, type Qualification, qualifyCommercial, SOFT_OFFER_GUIDANCE, turnShowsInterest } from "./profit.ts";
 import { offerSellable, offerText, type PresentResult, type StarOffer } from "./stars.ts";
-import { conversationFacts, type Facts, finalCheck, matchSpec, SPEC_LABEL } from "./truth.ts";
+import { conversationFacts, type Facts, finalCheck, matchSpec, SPEC_LABEL, stripInternalNotes } from "./truth.ts";
 import type { PhotoSpec } from "./understand.ts";
 import { isAbort, TelegramSendError } from "./send_state.ts";
 export { TelegramSendError } from "./send_state.ts";
@@ -364,6 +364,13 @@ export type TurnResult = {
 };
 
 export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
+  // Toute réponse du modèle passe par ici : une note interne recopiée n'est jamais envoyée.
+  const llm = async (g: string[], o?: { contactCap?: number | null }) => {
+    const raw = await d.llm(g, o);
+    const clean = stripInternalNotes(raw);
+    if (raw && clean !== raw.trim()) await d.track("quality_fix", { issues: ["internal_note"] });
+    return clean;
+  };
   const plan = decideTurn(s);
   const base = { context: plan.context, intent: plan.analysis.intent.intent };
   const recentAi = s.recent.filter((m) => m.role === "ai").map((m) => m.text).slice(-8).reverse();
@@ -458,7 +465,7 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
     let generated: string | null = null;
     try {
       try {
-        generated = await d.llm(plan.guidance, contactCap !== null ? { contactCap } : undefined);
+        generated = await llm(plan.guidance, contactCap !== null ? { contactCap } : undefined);
       } catch (e) {
         if (e instanceof ContactBudgetReached) return await suspendForBudget(e.reason);
         throw e;
@@ -467,7 +474,7 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
         let q = qualityFix(generated, recentAiWide, { maxEmojis: s.maxEmojis });
         if (!q.text && (q.issues.includes("near_duplicate") || q.issues.includes("empty_after_fix"))) {
           // Une seule régénération, avec la consigne d'éviter la tournure répétée (pas de phrase toute faite à la place).
-          const again = await d.llm([...plan.guidance, `Ta réponse ressemblait trop à un message déjà envoyé (« ${recentAi[0]?.slice(0, 80) ?? ""} »). Formule autrement, avec une autre ouverture.`]);
+          const again = await llm([...plan.guidance, `Ta réponse ressemblait trop à un message déjà envoyé (« ${recentAi[0]?.slice(0, 80) ?? ""} »). Formule autrement, avec une autre ouverture.`]);
           q = again ? qualityFix(again, recentAiWide, { maxEmojis: s.maxEmojis }) : q;
         }
         if (q.issues.length) await d.track("quality_fix", { issues: q.issues });
@@ -498,11 +505,15 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
     if (v.violations.length) {
       await d.track("claim_blocked", { violations: v.violations });
       await d.log({ ...base, operation_id: null, action: "SEND_TEXT", status: "refused", error: `Affirmation non confirmée bloquée : ${v.violations.join(", ")}`, detail: { blocked_text: text.slice(0, 300) } });
-      text = v.text || null;
+      // Après une fausse annonce de photo, le sujet EST la photo : « voilà », « tiens », « c'est en route » désignent un envoi.
+      // Le reste du message et la régénération sont donc revalidés dans ce contexte (sinon « Voilà 🤭 » passait).
+      const photoBlocked = v.violations.some((x) => x.startsWith("photo") || x === "preview_referenced");
+      const ctx2 = photoBlocked ? { ...ctx, photoContext: true } : ctx;
+      text = v.text && (!photoBlocked || !validateClaims(v.text, ctx2).violations.length) ? v.text : null;
       if (!text && !media) {
         // Une seule régénération avec la raison du refus ; jamais de formule creuse sans rapport.
-        const again = await d.llm([...plan.guidance, "Ta réponse précédente annonçait ou promettait quelque chose qui n'a pas eu lieu ou qui est impossible (photo, lien, appel…). Réécris-la sans rien annoncer ni promettre : réponds simplement et honnêtement à la personne."]).catch(() => null);
-        const v2 = again ? validateClaims(qualityFix(again, recentAi, { maxEmojis: s.maxEmojis }).text ?? "", ctx) : null;
+        const again = await llm([...plan.guidance, "Ta réponse précédente annonçait ou promettait quelque chose qui n'a pas eu lieu ou qui est impossible (photo, lien, appel…). Réécris-la sans rien annoncer ni promettre : réponds simplement et honnêtement à la personne."]).catch(() => null);
+        const v2 = again ? validateClaims(qualityFix(again, recentAi, { maxEmojis: s.maxEmojis }).text ?? "", ctx2) : null;
         text = v2 && !v2.violations.length && v2.text ? v2.text : plan.fallback ? pickFallback(plan.fallback, recentAi) : null;
       }
     }
