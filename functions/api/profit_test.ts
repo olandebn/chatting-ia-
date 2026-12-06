@@ -1,6 +1,6 @@
 // deno test functions/api/profit_test.ts
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert@1";
-import { profitSummary, validateProfitSettings } from "./profit.ts";
+import { avoidableCalls, profitSummary, validateProfitSettings } from "./profit.ts";
 
 Deno.test("réglages : validation stricte, simulation par défaut possible, activation sans limite refusée", () => {
   const ok = validateProfitSettings({ contact_budget_mode: "simulate", contact_max_calls: "15", contact_max_usd: "0,03", contact_interest_factor: 2, soft_offer_enabled: true, soft_offer_after_messages: 6 });
@@ -75,4 +75,35 @@ Deno.test("statistiques : devises séparées, jamais converties ; commandes non 
   assertEquals(s.revenue_stars, 100);           // seule la commande payée
   assertEquals(s.confirmed_sales, 4);            // 1 commande Stars payée + 3 paiements confirmés
   assertEquals(s.margin_usd, null);              // aucun revenu en $ : aucune marge inventée (pas de conversion €→$)
+});
+
+Deno.test("économie estimée : appels après la limite, acheteurs jamais limités, limite élargie pour les intéressés", () => {
+  assertEquals(avoidableCalls([0.001, 0.001, 0.001, 0.001], 2, null), { calls: 2, usd: 0.002 });
+  assertEquals(avoidableCalls([0.02, 0.02, 0.02], null, 0.03), { calls: 1, usd: 0.02 }); // 0,04 dépensés ≥ 0,03 avant le 3e
+  assertEquals(avoidableCalls([0.001, 0.001], 15, 0.03), { calls: 0, usd: 0 });
+  const usage = (chat: number, n: number) => Array.from({ length: n }, () => ({ chat_id: chat, estimated_usd: 0.001, error_category: null }));
+  const s = profitSummary({
+    chats: [
+      { id: 1, title: "Acheteur", contact_status: "CUSTOMER", ai_suspended: false, ai_suspended_source: null },
+      { id: 2, title: "Neutre", contact_status: "ACTIVE", ai_suspended: false, ai_suspended_source: null },
+      { id: 3, title: "Intéressé", contact_status: "INTERESTED", ai_suspended: false, ai_suspended_source: null },
+      { id: 4, title: "Refus", contact_status: "NOT_PAID", ai_suspended: true, ai_suspended_source: "auto_refusal" },
+      { id: 5, title: "Aide", contact_status: "ACTIVE", ai_suspended: false, ai_suspended_source: null, handoff_open: true },
+    ],
+    usage: [...usage(1, 40), ...usage(2, 20), ...usage(3, 35), ...usage(4, 3), ...usage(5, 2)],
+    offeredChatIds: [], orders: [], payments: [{ chat_id: 1, amount: 5, currency: "eur" }], manualSales: [],
+    simulatedChatIds: [], softOfferChatIds: [], limits: { maxCalls: 15, maxUsd: 0.03, interestFactor: 2 },
+  });
+  const by = (id: number) => s.contacts.find((c) => c.chat_id === id)!;
+  assertEquals(by(1).avoidable_calls, 0);  // acheteur : aucune limite
+  assertEquals(by(2).avoidable_calls, 5);  // 20 − 15
+  assertEquals(by(3).avoidable_calls, 5);  // 35 − 30 (×2)
+  assertEquals(s.savings_estimate!.calls, 10);
+  assertEquals(s.savings_estimate!.contacts, 2);
+  assertEquals(s.savings_estimate!.share_of_calls, 10);
+  assertEquals(s.refusals.map((r) => r.chat_id), [4]);
+  assertEquals(s.human_review.map((r) => [r.chat_id, r.reason]).sort(), [[3, "Intéressé, budget atteint"], [5, "Intervention demandée"]]);
+  assertEquals(s.confirmed_sales, 1); // l'économie n'invente aucune vente
+  // Sans seuils connus : pas d'estimation affichée.
+  assertEquals(profitSummary({ chats: [], usage: [], offeredChatIds: [], orders: [], payments: [], manualSales: [], simulatedChatIds: [], softOfferChatIds: [] }).savings_estimate, null);
 });

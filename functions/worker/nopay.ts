@@ -37,8 +37,8 @@ const PAY_INFO = R(String.raw`\b(?:(?:j'ai|je n'ai) (?:pas|toujours pas) encore 
 const NO_PAY: { kind: string; re: RegExp }[] = [
   { kind: "no_pay", re: R(String.raw`\bje (?:ne )?(?:veux|vais|compte|souhaite) (?:pas|rien|jamais|absolument pas) (?:te |t')?(?:payer|acheter|depenser|rien (?:payer|acheter|depenser))\b`) },
   { kind: "no_pay", re: R(String.raw`\bje (?:ne )?(?:veux|vais) (?:rien|pas) (?:te |t')?(?:acheter|payer)\b`) },
-  { kind: "no_pay", re: R(String.raw`\b(?:j'|je (?:n')?)(?:acheterai|payerai|paierai) (?:rien|jamais|pas|aucun)\b`) },
-  { kind: "no_pay", re: R(String.raw`\b(?:je (?:n')?|j')(?:achete|paie|paye) (?:rien|jamais)\b`) },
+  { kind: "no_pay", re: R(String.raw`\b(?:j'|je (?:ne |n')?)(?:acheterai|payerai|paierai) (?:rien|jamais|pas|aucun)\b`) },
+  { kind: "no_pay", re: R(String.raw`\b(?:je (?:ne |n')?|j')(?:achete|paie|paye) (?:rien|jamais)\b`) },
   { kind: "no_pay", re: R(String.raw`\bje (?:ne )?(?:paie|paye|payerai|paierai|achete|acheterai) pas\b`) },
   { kind: "no_pay", re: R(String.raw`\b(?:pas|aucune) (?:envie|intention|question) (?:de |d')(?:payer|depenser|acheter|sortir (?:de l'argent|un centime|un euro))\b`) },
   { kind: "free_only", re: R(String.raw`\b(?:gratuit ou rien|que (?:du |le )?gratuit|seulement (?:du |le )?gratuit|je (?:veux|prends) (?:que|seulement) (?:du |le )?gratuit)\b`) },
