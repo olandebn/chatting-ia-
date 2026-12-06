@@ -16,16 +16,21 @@ export function normalizeNoPay(text: string): string {
     .replace(/\bj ?veux\b/g, "je veux").replace(/\bjveu\b/g, "je veux").replace(/\bveu\b/g, "veux")
     .replace(/\bj ?vais\b/g, "je vais").replace(/\bchui[s]?\b/g, "je suis").replace(/\bjsuis\b/g, "je suis")
     .replace(/\bpa\b/g, "pas").replace(/\bpo\b/g, "pas").replace(/\bmrc\b/g, "merci").replace(/\bnn\b/g, "non")
-    .replace(/\bjai\b/g, "j'ai");
+    .replace(/\bjai\b/g, "j'ai")
+    .replace(/\bj ?(paie|paye|payerai|paierai)\b/g, "je $1").replace(/\bjach(ete|eterai)\b/g, "j'ach$1")
+    .replace(/\bjsp\b/g, "je sais pas");
 }
 
 const R = (s: string) => new RegExp(s, "u");
 
 // --- Signaux qui empêchent toute suspension (intérêt, report, question, difficulté, simple information) ---
-const POSTPONE = R(String.raw`\b(?:pas (?:maintenant|tout de suite|aujourd'hui|ce soir|pour l'instant|pour le moment)|plus tard|demain|tout a l'heure|la semaine prochaine|ce week ?end|fin du mois|en fin de mois|quand (?:j'aurai|je serai|je toucherai|j'aurais)|apres (?:ma|mon|le|la) (?:paye|paie|salaire|virement)|je reviens|je te redis|je te dis (?:plus tard|demain)|je verrai|on verra|je reflechis|laisse ?moi (?:reflechir|le temps))\b`);
+const POSTPONE = R(String.raw`\b(?:pas (?:maintenant|tout de suite|aujourd'hui|ce soir|pour l'instant|pour le moment)|plus tard|demain|tout a l'heure|la semaine prochaine|ce week ?end|fin du mois|en fin de mois|quand (?:j'aurai|je serai|je toucherai|j'aurais)|apres (?:ma|mon|le|la) (?:paye|paie|salaire|virement)|je reviens|je te redis|je te dis (?:plus tard|demain)|je verrai|on verra|je reflechis|laisse ?moi (?:reflechir|le temps)|je (?:ne )?sais pas (?:trop|encore|si)|j'hesite|peut ?etre)\b`);
 const FUTURE_PAY = R(String.raw`\b(?:je (?:te )?(?:(?:paierai|payerai|vais payer|vais acheter|vais prendre|vais te payer)(?! (?:jamais|rien|pas|aucun))|achete(?:rai)? (?:demain|ce soir|bientot|plus tard))|je (?:te )?paye (?:demain|ce soir|bientot|plus tard|tout a l'heure)|je (?:le |la |les )?prends|je veux (?:bien )?(?:acheter|payer|prendre|le pack|l'offre))\b`);
 const PRICE_Q = R(String.raw`\b(?:combien|quel (?:est le )?prix|quels? tarifs?|c'est quoi (?:le prix|les prix|tes prix|tes tarifs)|ca coute|ca fait combien|t'as quoi comme|tu proposes quoi|y a quoi)\b`);
 const PAY_DIFFICULTY = R(String.raw`\b(?:pas de (?:carte|cb|paypal|compte bancaire|moyen de paiement)|(?:j'ai|je n'ai) (?:pas|plus) de (?:carte|cb|paypal)|carte (?:bancaire )?(?:refusee|bloquee|expiree)|paiement (?:refuse|bloque|echoue)|comment (?:on |je |tu )?(?:paie|paye|payer|fait pour payer)|ca (?:marche|passe|fonctionne) pas|j'arrive pas a (?:payer|acheter)|je n'arrive pas a (?:payer|acheter)|pas reussi a (?:payer|acheter)|probleme (?:de|pour) (?:paiement|payer)|bug)\b`);
+// Manque de moyens : ce n'est pas un refus. Il ne suspend jamais à lui seul, mais n'efface pas un refus explicite
+// dans le même message (« j'ai pas d'argent, je n'achète rien » reste un refus).
+const NO_MONEY = R(String.raw`\b(?:pas (?:les|assez de) moyens|pas (?:d'argent|de thune|de sous|un rond)|fauchee?|a sec)\b`);
 const PAY_INFO = R(String.raw`\b(?:(?:j'ai|je n'ai) (?:pas|toujours pas) encore (?:paye|achete|regle)|pas encore (?:paye|achete|regle))\b`);
 
 // --- Refus explicites (suspension) ---
@@ -35,10 +40,12 @@ const NO_PAY: { kind: string; re: RegExp }[] = [
   { kind: "no_pay", re: R(String.raw`\b(?:j'|je (?:n')?)(?:acheterai|payerai|paierai) (?:rien|jamais|pas|aucun)\b`) },
   { kind: "no_pay", re: R(String.raw`\b(?:je (?:n')?|j')(?:achete|paie|paye) (?:rien|jamais)\b`) },
   { kind: "no_pay", re: R(String.raw`\bje (?:ne )?(?:paie|paye|payerai|paierai|achete|acheterai) pas\b`) },
-  { kind: "no_pay", re: R(String.raw`\b(?:pas|aucune) (?:envie|intention|question) de (?:payer|depenser|acheter|sortir (?:de l'argent|un centime|un euro))\b`) },
+  { kind: "no_pay", re: R(String.raw`\b(?:pas|aucune) (?:envie|intention|question) (?:de |d')(?:payer|depenser|acheter|sortir (?:de l'argent|un centime|un euro))\b`) },
+  { kind: "free_only", re: R(String.raw`\b(?:gratuit ou rien|que (?:du |le )?gratuit|seulement (?:du |le )?gratuit|je (?:veux|prends) (?:que|seulement) (?:du |le )?gratuit)\b`) },
   { kind: "no_pay", re: R(String.raw`\b(?:hors de question|pas question) (?:que je (?:paie|paye|achete)|de payer|d'acheter)\b`) },
   { kind: "chat_only", re: R(String.raw`\bjuste (?:discuter|parler|papoter|causer|echanger)\b.{0,25}\b(?:pas|sans|rien) (?:acheter|payer|depenser)\b`) },
   { kind: "chat_only", re: R(String.raw`\b(?:pas|sans) (?:acheter|payer)\b.{0,25}\bjuste (?:discuter|parler|papoter|causer)\b`) },
+  { kind: "chat_only", re: R(String.raw`\bje (?:suis|viens) (?:la |ici )?(?:juste|seulement|que|uniquement) pour (?:parler|discuter|papoter|causer|tchatter|echanger)\b`) },
   { kind: "not_interested_paid", re: R(String.raw`\b(?:pas|plus|aucunement|vraiment pas) interess(?:e|ee|es|ees) par (?:tes|vos|les|ton|ta|ce|cette|ces) (?:photos?|contenus?|offres?|medias?|videos?|packs?|trucs?|services?)(?: (?:payant|payante|payants|payantes|prives?|exclusifs?))?\b`) },
   { kind: "not_interested_paid", re: R(String.raw`\b(?:tes|vos|les) (?:photos?|contenus?|offres?|packs?|videos?) payant(?:e|s|es)?\b.{0,30}\b(?:pas interess|non merci|ca m'interesse pas|sans moi|je passe)`) },
   { kind: "too_expensive_refusal", re: R(String.raw`\b(?:trop cher|c'est cher|hors de prix)\b.{0,30}\b(?:non merci|sans moi|je passe|pas pour moi|laisse tomber|je prends pas|je vais pas (?:payer|acheter|prendre)|non)\b`) },
@@ -79,6 +86,9 @@ export function classifyNoPay(text: string, ctx: { offerPending: boolean }): NoP
   }
 
   // 3. Refus court (« non merci », « pas intéressé ») : seulement s'il répond à une offre qui vient d'être présentée.
+  const broke = firstMatch(NO_MONEY, t);
+  if (broke) return { suspend: false, signal: "payment_difficulty", kind: null, reason: "Manque de moyens, pas un refus", matched: broke };
+
   const short = firstMatch(SHORT_REFUSAL_AFTER_OFFER, t);
   if (short) {
     return ctx.offerPending

@@ -107,7 +107,7 @@ async function handleCallback(q: any) {
   if (!a || !chat) return answer("Discussion introuvable");
   if (chat.ai_suspended) {
     await db.from("replies").update({ status: "cancelled", error: "IA suspendue (Pas payé) : brouillon annulé" }).eq("id", r.id).eq("status", "draft");
-    await editMsg(`⏸️ Brouillon annulé : l'IA est suspendue pour ${chat.title ?? "ce contact"} (Pas payé). Réponds-lui toi-même si tu le souhaites.`);
+    await editMsg(`⏸️ Brouillon annulé : l'IA est suspendue pour ${chat.title ?? "ce contact"} (${chat.ai_suspended_source === "budget" ? "À examiner" : "Pas payé"}). Réponds-lui toi-même si tu le souhaites.`);
     return answer("IA suspendue : brouillon annulé");
   }
   if (a.quota_used >= a.plan.msg_quota) return answer("Quota de messages atteint");
@@ -232,7 +232,7 @@ async function handleBusinessMessage(m: any) {
       if (bc.user_chat_id) {
         await tg("sendMessage", {
           chat_id: bc.user_chat_id,
-          text: `🔔 ${chat.title ?? "Un contact"} (classé « Pas payé ») semble vouloir reprendre :\n« ${text.slice(0, 200)} »\n\nL'IA reste suspendue. Réponds-lui toi-même ou réactive l'IA depuis sa fiche.`,
+          text: `🔔 ${chat.title ?? "Un contact"} (${chat.ai_suspended_source === "budget" ? "« À examiner »" : "classé « Pas payé »"}) semble vouloir reprendre :\n« ${text.slice(0, 200)} »\n\nL'IA reste suspendue. Réponds-lui toi-même ou réactive l'IA depuis sa fiche.`,
         }).catch(() => {});
       }
     }

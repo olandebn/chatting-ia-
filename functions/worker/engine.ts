@@ -6,6 +6,7 @@ import { COMMERCIAL_INTENTS, type IntentResult, qualityFix } from "./v4.ts";
 import { ProviderUnavailable } from "./providers.ts";
 import { type CommercialState, detectRefusal, isAckOnly, nextStatus, offerAllowed, type Refusal, refusalAck } from "./commercial.ts";
 import { classifyNoPay } from "./nopay.ts";
+import { type BudgetVerdict, mentionsPaidContent, type Qualification, qualifyCommercial, SOFT_OFFER_GUIDANCE } from "./profit.ts";
 import { offerSellable, offerText, type PresentResult, type StarOffer } from "./stars.ts";
 import { conversationFacts, type Facts, finalCheck, matchSpec, SPEC_LABEL } from "./truth.ts";
 import type { PhotoSpec } from "./understand.ts";
@@ -34,6 +35,8 @@ export type TurnState = {
   starsEnabled?: boolean;        // ventes en Telegram Stars activées par le propriétaire
   starOffers?: StarOffer[];      // offres Stars configurées (prix fixés dans le tableau de bord)
   termsLine?: string | null;     // rappel des conditions affiché avant l'achat
+  budget?: BudgetVerdict | null; // budget IA par contact (calculé avant le tour, sans appel IA)
+  softOffer?: boolean;           // évocation unique des contenus payants autorisée (réglage + historique du contact)
 };
 
 export type StatusEvent = Parameters<typeof nextStatus>[1];
@@ -59,6 +62,8 @@ export type Plan = {
   photoTalk: boolean;               // la discussion porte sur une photo : « voilà », « tiens » sont des annonces
   honestNotSent: boolean;           // le contact n'a rien reçu et rien n'est parti : on le reconnaît
   suspend: { kind: string; reason: string } | null; // V6 Pas paye : refus commercial explicite, IA suspendue, aucun envoi
+  qualification: Qualification;    // état commercial lu dans ce lot (intérêt, prix, hésitation, neutre, refus…)
+  softOffer: boolean;              // l'assistante peut évoquer une fois les contenus payants (sans prix ni lien)
 };
 
 const PARIS_HM = new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit" });
@@ -81,7 +86,7 @@ const SAFE: Record<string, string> = {
 
 export function decideTurn(s: TurnState): Plan {
   const a = analyzeBatch(s.batch, s.recent);
-  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null, refusal: null, statusEvent: null, starsOffer: null, avoidedReason: null, facts: null, photoTalk: false, honestNotSent: false, suspend: null };
+  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null, refusal: null, statusEvent: null, starsOffer: null, avoidedReason: null, facts: null, photoTalk: false, honestNotSent: false, suspend: null, qualification: "neutral", softOffer: false };
   const vctx = {
     paymentConfirmed: s.confirmedPayments.length > 0, confirmedPaymentIds: s.confirmedPayments.map((p) => p.id),
     safetyHigh: a.safety.level === "high", underage: s.underageHistory || a.safety.categories.includes("minor"),
@@ -107,6 +112,7 @@ export function decideTurn(s: TurnState): Plan {
   const intent = a.intent.intent;
   const cs: CommercialState = s.commercial ?? { status: "ACTIVE", optout: false, doNotContact: false, declinedOfferIds: [] };
   const recentAiTexts0 = s.recent.filter((m) => m.role === "ai").map((m) => m.text.trim());
+  plan.qualification = qualifyCommercial(a.raw, { intent, status: cs.status, offerPending: !!s.offerPending, confirmedPurchase: s.confirmedPayments.length > 0, doNotContact: cs.doNotContact });
 
   // 2. Demande d'arrêt déjà enregistrée : un simple « ok / merci » n'appelle aucune réponse (aucun appel IA).
   if (cs.doNotContact && isAckOnly(a.raw)) {
@@ -313,6 +319,12 @@ export function decideTurn(s: TurnState): Plan {
   // Juste après une vraie photo, « voilà », « revoilà », « tiens » seraient lus comme un nouvel envoi : contexte photo.
   const lastOutMsg = [...s.recent].reverse().find((m) => m.role !== "contact");
   if (lastOutMsg && /^\[(?:Photo envoyée|Aperçu envoyé)\]|^\[photo\]$/iu.test(lastOutMsg.text.trim())) plan.photoTalk = true;
+  // Évocation unique des contenus payants : seulement dans une discussion ordinaire, quand le modèle écrit de toute façon
+  // (aucun appel en plus), jamais pendant une demande de média, un sujet de paiement, un refus ou une situation sensible.
+  const quietTurn = (plan.context === "normal" || plan.context === "flirt") && !plan.wantsOffer && !plan.starsOffer && !plan.fixedText
+    && !plan.actions.length && !a.call && !a.meeting && !a.whatsapp && !vctx.underage && !cs.optout && !cs.doNotContact && !s.declined
+    && !s.confirmedPayments.length && ["neutral", "hesitant"].includes(plan.qualification);
+  if (s.softOffer && quietTurn) { plan.softOffer = true; plan.guidance.push(SOFT_OFFER_GUIDANCE); }
   return plan;
 }
 
@@ -341,6 +353,8 @@ export interface Deps {
   setStatus?(ev: StatusEvent, reason: string): Promise<void>;
   presentStars?(offer: StarOffer): Promise<PresentResult>;
   suspendAI?(s: { kind: string; reason: string }): Promise<{ cancelled: number }>;
+  /** Budget IA par contact atteint : IA suspendue (« À examiner »), sans changer la catégorie commerciale. */
+  suspendBudget?(reason: string): Promise<{ cancelled: number }>;
 }
 
 export type TurnResult = {
@@ -421,6 +435,19 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
   }
   if (!text && plan.fixedText) text = plan.fixedText;
   if (text) await d.track("ai_call_avoided", { reason: plan.avoidedReason ?? (isOffer ? "offer_text" : "fixed_text") });
+  // Budget IA par contact : contrôlé juste avant l'appel au modèle (les réponses sans modèle ne coûtent rien).
+  // Un intérêt clair dans ce lot (prix, achat) l'emporte : la réponse part, l'offre exacte a priorité.
+  const clearInterest = plan.context === "commercial_interest" || ["interested", "price_question", "customer"].includes(plan.qualification);
+  if (!text && s.budget && s.budget.verdict !== "allow" && !clearInterest) {
+    const detail = { reason: s.budget.reason, limit_calls: s.budget.limitCalls, limit_usd: s.budget.limitUsd, qualification: plan.qualification };
+    if (s.budget.verdict === "suspend") {
+      const r = d.suspendBudget ? await d.suspendBudget(s.budget.reason ?? "Budget IA par contact atteint") : { cancelled: 0 };
+      await d.log({ ...base, operation_id: `${d.replyId}:SUSPEND_AI_BUDGET`, action: "SUSPEND_AI_BUDGET", status: "executed", detail: { ...detail, cancelled: r.cancelled } });
+      await d.track("ai_call_avoided", { reason: "budget_suspended" });
+      return { outcome: "skipped", text: null, plan, reason: `IA suspendue (À examiner) : ${s.budget.reason}` };
+    }
+    await d.track("budget_would_suspend", detail); // simulation : rien ne change pour le contact
+  }
   if (!text) {
     let generated: string | null = null;
     try {
@@ -543,6 +570,8 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
   try {
     const res = await d.sendText(text!, op);
     await d.log({ ...base, operation_id: op, action, status: "executed", telegram_message_id: res.message_id });
+    // Évocation unique : comptée dès qu'une réponse est partie avec la consigne (au plus une fois, mentionnée ou non).
+    if (plan.softOffer) await d.track("soft_offer_attempt", { mentioned: mentionsPaidContent(text!) });
     return { outcome: "sent", text, plan };
   } catch (e) {
     // Arrêt volontaire (suspension, intervention du propriétaire) : rien n'est parti, on remonte tel quel.

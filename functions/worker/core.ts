@@ -14,6 +14,7 @@ import { isAuthorizedTestChat, presentStarsOffer, type StarOffer, starsActiveFor
 import { annotateForModel } from "./truth.ts";
 import { abortError, deferWhileSending, isAbort, outboundBoundary, reconcileStale, STALE_SENDING_MS, telegramCall, type UncertainSend } from "./send_state.ts";
 import type { QueueSample } from "./queue_metrics.ts";
+import { budgetDecision, parseProfitSettings, softOfferDue } from "./profit.ts";
 
 export const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -576,7 +577,7 @@ export async function processReply(reply: any): Promise<string> {
   const finish = (status: string, error?: string) =>
     db.from("replies").update({ status, error: error ?? null }).eq("id", reply.id).in("status", ["generating", "sending"]);
 
-  if (chat.ai_suspended) { await finish("cancelled", `${SUSPENDED_MARKER} (Pas payé) : aucune réponse automatique`); return "suspended"; }
+  if (chat.ai_suspended) { await finish("cancelled", `${SUSPENDED_MARKER} (${chat.ai_suspended_source === "budget" ? "À examiner" : "Pas payé"}) : aucune réponse automatique`); return "suspended"; }
   if (mode === "off" || mode === "observation") { await finish("skipped", "Mode observation / IA arrêtée"); return "skipped"; }
   if (chat.paused_until && new Date(chat.paused_until).getTime() > Date.now()) {
     await db.from("replies").update({ status: "scheduled", due_at: chat.paused_until }).eq("id", reply.id).eq("status", "generating");
@@ -761,7 +762,7 @@ async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation",
   const usage = new Map<string, number>();
   for (const g of globalSent ?? []) usage.set(g.media_ref, (usage.get(g.media_ref) ?? 0) + 1);
   const catalog: MediaItem[] = (items ?? []).map((i: any) => ({ id: i.id, ref: i.storage_path, kind: i.kind, tier: i.tier, caption: i.caption, label: i.description ?? null, link_id: i.link_id, globalSent: usage.get(i.storage_path) ?? 0 }));
-  return {
+  const st: TurnState = {
     mode, batch, recent,
     freeMediaEnabled: !!(setup?.enabled && setup?.auto_enabled),
     catalog, deliveries,
@@ -774,6 +775,47 @@ async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation",
     handoffOpen: !!chat.handoff_open,
     maxEmojis: Number(a.settings?.quality_max_emojis ?? 1),
     ...(await loadCommercial(a, chat)),
+  };
+  return { ...st, ...(await loadProfit(a, chat, st)) };
+}
+
+// Budget IA par contact et évocation unique des offres : tout est relu en base, sans appel au modèle.
+// En cas d'erreur de lecture, on n'applique ni budget ni évocation (jamais de suspension sur une donnée incertaine).
+async function loadProfit(a: Account, chat: any, st: TurnState): Promise<Pick<TurnState, "budget" | "softOffer">> {
+  const p = parseProfitSettings(a.settings);
+  if (p.mode === "off" && !p.softOfferEnabled) return { budget: null, softOffer: false };
+  const resetAt: string | null = chat.ai_budget_reset_at ?? null;
+  let usageQ = db.from("ai_usage").select("estimated_usd,error_category").eq("chat_id", chat.id).eq("outcome", "ok").order("id").limit(5000);
+  if (resetAt) usageQ = usageQ.gt("created_at", resetAt);
+  const [usage, contactCount, offerEv, orders, softEv, links, everPaid] = await Promise.all([
+    usageQ,
+    db.from("messages").select("id", { count: "exact", head: true }).eq("chat_id", chat.id).eq("role", "contact"),
+    db.from("funnel_events").select("id", { count: "exact", head: true }).eq("chat_id", chat.id).in("kind", ["offer_presented", "stars_offer_presented"]),
+    db.from("star_orders").select("status").eq("chat_id", chat.id).limit(200),
+    db.from("funnel_events").select("id").eq("chat_id", chat.id).eq("kind", "soft_offer_attempt").limit(1).maybeSingle(),
+    db.from("links").select("id,price_label").eq("user_id", a.user_id).eq("active", true).limit(50),
+    db.from("payments").select("id").eq("chat_id", chat.id).eq("status", "confirmed").limit(1).maybeSingle(),
+  ]);
+  if (usage.error || contactCount.error || offerEv.error || orders.error || softEv.error || links.error) {
+    console.error("loadProfit", usage.error?.message ?? contactCount.error?.message ?? offerEv.error?.message ?? orders.error?.message ?? softEv.error?.message ?? links.error?.message);
+    return { budget: null, softOffer: false };
+  }
+  const rows = usage.data ?? [];
+  // Coût cumulé : null si un appel n'a pas de tarif (on ne présente jamais un coût partiel comme complet).
+  const priced = rows.every((r: any) => r.error_category !== "price_missing");
+  const usd = priced ? rows.reduce((t: number, r: any) => t + Number(r.estimated_usd ?? 0), 0) : null;
+  const PAID = ["paid", "delivered", "delivery_failed"];
+  const purchased = st.confirmedPayments.length > 0 || !!everPaid.data || (orders.data ?? []).some((o: any) => PAID.includes(o.status)) || chat.contact_status === "CUSTOMER";
+  const cs = st.commercial!;
+  const interest = ["INTERESTED", "OFFER_SENT"].includes(cs.status);
+  const offersPresented = (offerEv.count ?? 0) + (orders.data ?? []).length;
+  const offersAvailable = (links.data ?? []).some((l: any) => !!l.price_label) || (!!st.starsEnabled && (st.starOffers ?? []).length > 0);
+  return {
+    budget: p.mode === "off" ? null : budgetDecision(p, { calls: rows.length, usd, confirmedPurchase: purchased, interest }),
+    softOffer: softOfferDue(p, {
+      contactMessages: contactCount.count ?? 0, offersPresented, softOfferDone: !!softEv.data, status: cs.status,
+      optout: cs.optout, declined: st.declined, underage: st.underageHistory, purchased, offersAvailable,
+    }),
   };
 }
 
@@ -1028,6 +1070,23 @@ function buildDeps(a: Account, chat: any, mode: string, reply: { id: number; cre
       await track(a.user_id, chat.id, "ai_suspended_not_paid", { detail: { kind: sp.kind, reason: sp.reason } });
       await notifyOwner(a, `⏸️ ${chat.title ?? "Un contact"} classé « Pas payé » : l'IA ne lui répond plus.\n${sp.reason}\n\nSes messages restent visibles dans Conversations. Tu peux lui répondre toi-même ou réactiver l'IA depuis sa fiche.`);
       return { cancelled: Number((data as any)?.cancelled ?? 0) };
+    },
+    // Budget par contact atteint : l'IA se tait (« À examiner »), la catégorie commerciale ne change pas.
+    // Ce n'est pas un refus : aucun « Pas payé », aucune relance ; seul le propriétaire réactive.
+    async suspendBudget(reason) {
+      const now = new Date().toISOString();
+      const { data: moved, error } = await db.from("chats").update({ ai_suspended: true, ai_suspended_at: now, ai_suspended_reason: reason.slice(0, 300), ai_suspended_source: "budget", resume_requested_at: null })
+        .eq("id", chat.id).eq("ai_suspended", false).select("id");
+      if (error) throw new Error("Suspension (budget) impossible : " + error.message); // aucun appel IA, aucune réponse
+      const { data: cancelledReplies } = await db.from("replies").update({ status: "cancelled", error: "IA suspendue (À examiner) : budget par contact atteint" })
+        .eq("chat_id", chat.id).in("status", ["scheduled", "generating", "draft"]).neq("id", replyId).select("id");
+      if ((moved ?? []).length) {
+        const status = chat.contact_status ?? "ACTIVE";
+        await db.from("contact_status_events").insert({ user_id: a.user_id, chat_id: chat.id, from_status: status, to_status: status, reason: `IA suspendue (À examiner) : ${reason}`.slice(0, 300), source: "system" });
+        await track(a.user_id, chat.id, "ai_suspended_budget", { detail: { reason } });
+        await notifyOwner(a, `🔍 ${chat.title ?? "Un contact"} est « À examiner » : ${reason}.\nL'IA ne lui répond plus automatiquement (ce n'est pas un refus : sa catégorie ne change pas).\n\nSes messages restent visibles dans Conversations. Réponds-lui toi-même ou réactive l'IA depuis sa fiche.`);
+      }
+      return { cancelled: (cancelledReplies ?? []).length };
     },
     async presentStars(offer) {
       if (!a.connection) return { ok: false, reason: "Pas de connexion Business" };
