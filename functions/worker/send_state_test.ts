@@ -271,3 +271,16 @@ Deno.test("brouillon déjà annulé (IA suspendue, propriétaire intervenu) → 
   assertEquals(!r.ok && r.status, "busy");
   assertEquals(w.sends, 0);
 });
+
+// ---------- Vérification manuelle : jamais une livraison confirmée sans preuve Telegram ----------
+
+Deno.test("API resolve_unconfirmed : « arrivé » ne passe jamais en « sent » ni en « executed » (aucune preuve Telegram)", async () => {
+  const src = await Deno.readTextFile(new URL("../api/index.ts", import.meta.url));
+  const block = src.slice(src.indexOf('case "resolve_unconfirmed"'), src.indexOf('case "retry_failed"'));
+  assert(block.length > 200, "bloc resolve_unconfirmed introuvable");
+  assert(!/status:\s*"sent"/.test(block), "aucune conversion en « sent »");
+  assert(!/status:\s*"executed"/.test(block), "aucune action marquée « executed »");
+  assert(!/tg_message_id:\s*(?![\s]|null)/.test(block), "aucun identifiant Telegram inventé");
+  assert(/\.eq\("user_id", uid\)/.test(block), "réservé au propriétaire de la réponse");
+  assert((block.match(/\.eq\("status", "unconfirmed"\)/g) ?? []).length >= 2, "écritures conditionnelles (un seul clic gagne)");
+});

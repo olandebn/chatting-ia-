@@ -242,7 +242,9 @@ async function showChat(c, ui) {
   if (c.handoff_open) banners.push(alertBox("warn", `<strong>Intervention humaine nécessaire</strong>${c.handoff_reason ? " : " + esc(c.handoff_reason) : ""}. L'IA ne répond plus à cette discussion. <button type="button" class="btn-sm" id="handoff-close">Rendre la main à l'IA</button>`, "hand"));
   if (last?.status === "scheduled") banners.push(alertBox("info", `Réponse de l'IA prévue vers ${esc(fmtDate(last.due_at))}. <button type="button" class="btn-sm" id="cancel">Annuler cette réponse</button>`, "clock"));
   if (last?.status === "sending") banners.push(alertBox("info", `Réponse de l'IA en cours d'envoi à Telegram.`, "clock"));
-  if (last?.status === "unconfirmed") banners.push(alertBox("warn", `<strong>Envoi non confirmé</strong> : Telegram n'a pas répondu à temps, la dernière réponse de l'IA est peut-être arrivée, peut-être pas. Aucun nouvel essai automatique. Vérifie la conversation dans Telegram puis indique le résultat.
+  const uncVerified = last?.status === "unconfirmed" && /^Vérifié manuellement/.test(last.error || "");
+  if (uncVerified) banners.push(alertBox("info", `Envoi non confirmé par Telegram. ${esc(last.error)}.`, "info"));
+  if (last?.status === "unconfirmed" && !uncVerified) banners.push(alertBox("warn", `<strong>Envoi non confirmé</strong> : Telegram n'a pas répondu à temps, la dernière réponse de l'IA est peut-être arrivée, peut-être pas. Aucun nouvel essai automatique. Vérifie la conversation dans Telegram puis indique le résultat.
     <span class="row" style="margin-top:6px;gap:6px"><button type="button" class="btn-sm" id="unc-yes">${icon("check")}Il est bien arrivé</button><button type="button" class="btn-sm" id="unc-no">Il n'est pas arrivé</button></span>`, "alert"));
   if (last?.status === "failed") banners.push(alertBox("err", `Dernière réponse non envoyée : ${esc(last.error || "erreur inconnue")} <button type="button" class="btn-sm" id="retry">Réessayer</button>`));
 
@@ -284,7 +286,7 @@ async function showChat(c, ui) {
     if (await confirmDialog({ title: "Rendre la main à l'IA ?", message: "La situation a été traitée ? L'IA pourra de nouveau répondre à ce contact.", confirmLabel: "Rendre la main" })) upd({ handoff_open: false }, "L'IA peut de nouveau répondre");
   });
   $("#retry")?.addEventListener("click", (e) => busy(e.currentTarget, async () => { try { await api("retry_failed", { reply_id: last.id }); toast("Réponse reprogrammée"); showChat(c, ui); } catch (err) { fail(err); } }));
-  const resolveUnc = (delivered) => (e) => busy(e.currentTarget, async () => { try { await api("resolve_unconfirmed", { reply_id: last.id, delivered }); toast(delivered ? "Envoi confirmé" : "Marqué comme non reçu : tu peux réessayer ou répondre toi-même"); showChat(c, ui); } catch (err) { fail(err); } });
+  const resolveUnc = (delivered) => (e) => busy(e.currentTarget, async () => { try { await api("resolve_unconfirmed", { reply_id: last.id, delivered }); toast(delivered ? "Noté : arrivé selon toi (reste non confirmé par Telegram)" : "Marqué comme non reçu : tu peux réessayer ou répondre toi-même"); showChat(c, ui); } catch (err) { fail(err); } });
   $("#unc-yes")?.addEventListener("click", resolveUnc(true));
   $("#unc-no")?.addEventListener("click", resolveUnc(false));
   $("#cancel")?.addEventListener("click", (e) => busy(e.currentTarget, async () => { try { await api("cancel_scheduled", { chat_id: c.id }); toast("Réponse annulée"); showChat(c, ui); } catch (err) { fail(err); } }));

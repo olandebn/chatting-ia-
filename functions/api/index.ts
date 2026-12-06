@@ -15,6 +15,9 @@ async function isAdmin(uid: string) {
   return !!data?.is_admin;
 }
 
+// Préfixe des réponses incertaines déjà vérifiées par le propriétaire (le statut reste « unconfirmed »).
+const MANUAL_CHECK = "Vérifié manuellement";
+
 const OWNER_CATEGORIES = ["ACTIVE", "INTERESTED", "OFFER_DECLINED", "COMMERCIAL_OPTOUT", "NOT_PAID", "DO_NOT_CONTACT"];
 
 async function ownChat(uid: string, chatId: unknown) {
@@ -63,30 +66,33 @@ Deno.serve(async (req) => {
       }
       // ----- Vérification manuelle d'un envoi incertain (Telegram ne permet pas de relire la conversation) -----
       case "resolve_unconfirmed": {
-        const { data: r } = await db.from("replies").select("id,chat_id,status").eq("id", body.reply_id).eq("user_id", uid).maybeSingle();
-        if (!r || r.status !== "unconfirmed") return json({ error: "Aucun envoi incertain pour cette réponse" }, 404);
+        // Le statut « unconfirmed » n'est JAMAIS converti en livraison confirmée sans preuve Telegram (message_id).
+        // « Arrivé » : la réponse reste « unconfirmed », marquée comme vérifiée par le propriétaire (sans preuve).
+        // « Pas arrivé » : échec confirmé par le propriétaire (« failed »), rien n'est renvoyé automatiquement.
+        // Mises à jour conditionnelles (comparer-et-écrire sur statut + motif lus) : deux clics simultanés → une seule décision.
+        const id = Number(body.reply_id);
+        if (!Number.isSafeInteger(id)) return json({ error: "Réponse invalide" }, 400);
+        if (typeof body.delivered !== "boolean") return json({ error: "Indique si le message est arrivé (delivered: true ou false)" }, 400);
+        const { data: r } = await db.from("replies").select("id,chat_id,status,error").eq("id", id).eq("user_id", uid).maybeSingle();
+        if (!r || r.status !== "unconfirmed" || String(r.error ?? "").startsWith(MANUAL_CHECK)) return json({ error: "Aucun envoi incertain à vérifier pour cette réponse" }, 404);
+        const now = new Date().toISOString();
         const { data: acts } = await db.from("conversation_actions").select("operation_id,detail").eq("reply_id", r.id).in("status", ["reserved", "unconfirmed"]).order("created_at", { ascending: false }).limit(1);
         const act = acts?.[0];
         const text = typeof act?.detail?.text === "string" ? act.detail.text : null;
-        const now = new Date().toISOString();
-        if (body.delivered === true) {
-          // Le propriétaire a vu le message dans Telegram : envoi confirmé (sans message_id, inconnu).
-          const { data: done } = await db.from("replies").update({ status: "sent", sent_text: text, sent_at: now, error: "Confirmé manuellement par le propriétaire" })
-            .eq("id", r.id).eq("status", "unconfirmed").select("id");
-          if (!done?.length) return json({ error: "Déjà traité" }, 409);
-          if (act) await db.from("conversation_actions").update({ status: "executed", error: "Confirmé manuellement", updated_at: now }).eq("operation_id", act.operation_id);
+        if (body.delivered) {
+          const { data: done } = await db.from("replies").update({ error: `${MANUAL_CHECK} : arrivé selon le propriétaire (${now.slice(0, 16)} UTC), sans preuve Telegram` })
+            .eq("id", r.id).eq("user_id", uid).eq("status", "unconfirmed").filter("error", r.error == null ? "is" : "eq", r.error ?? null).select("id");
+          if (!done?.length) return json({ error: "Déjà vérifié" }, 409);
+          if (act) await db.from("conversation_actions").update({ status: "unconfirmed", error: "Vérifié manuellement : arrivé selon le propriétaire (sans preuve Telegram)", detail: { ...(act.detail ?? {}), manual_check: { delivered: true, at: now } }, updated_at: now }).eq("operation_id", act.operation_id);
+          // Historique de la conversation (contexte de l'IA) : le texte vu par le propriétaire, sans identifiant Telegram.
           if (text) await db.from("messages").insert({ user_id: uid, chat_id: r.chat_id, tg_message_id: null, role: "ai", text });
-          return json({ ok: true, status: "sent" });
+          return json({ ok: true, status: "unconfirmed", verified: "delivered_by_owner" });
         }
-        if (body.delivered === false) {
-          // Non reçu : échec confirmé par le propriétaire. Rien n'est renvoyé automatiquement.
-          const { data: done } = await db.from("replies").update({ status: "failed", error: "Non reçu selon le propriétaire : rien n'a été renvoyé" })
-            .eq("id", r.id).eq("status", "unconfirmed").select("id");
-          if (!done?.length) return json({ error: "Déjà traité" }, 409);
-          if (act) await db.from("conversation_actions").update({ status: "failed", error: "Non reçu selon le propriétaire", updated_at: now }).eq("operation_id", act.operation_id);
-          return json({ ok: true, status: "failed" });
-        }
-        return json({ error: "Indique si le message est arrivé (delivered: true ou false)" }, 400);
+        const { data: done } = await db.from("replies").update({ status: "failed", error: "Non reçu selon le propriétaire : rien n'a été renvoyé" })
+          .eq("id", r.id).eq("user_id", uid).eq("status", "unconfirmed").filter("error", r.error == null ? "is" : "eq", r.error ?? null).select("id");
+        if (!done?.length) return json({ error: "Déjà vérifié" }, 409);
+        if (act) await db.from("conversation_actions").update({ status: "failed", error: "Non reçu selon le propriétaire", detail: { ...(act.detail ?? {}), manual_check: { delivered: false, at: now } }, updated_at: now }).eq("operation_id", act.operation_id);
+        return json({ ok: true, status: "failed" });
       }
       // ----- Nouvelle tentative d'une réponse en échec (bouton « Réessayer ») -----
       case "retry_failed": {
