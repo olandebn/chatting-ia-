@@ -2,13 +2,16 @@
 
 Branche : `feat/ai-commercial-budget`.
 
-**État au 6 décembre 2026, 17 h 23 UTC (déployé avec ton accord, en simulation) :**
-migration `contact_ai_budget` appliquée (mode `simulate`, 15 appels, 0,03 $, ×2, évocation désactivée) ;
-worker **v43** et webhook **v19** déployés depuis `b7f840a` ; API **v22** déployée depuis `b7f840a` + le commit
-`44fc879` (centre Qualité IA, déjà en production en v21 ; seul conflit : les imports de `api/index.ts`).
-Retour arrière : worker v42, webhook v18, API v21 (les nouvelles colonnes peuvent rester, l'ancien code les ignore).
-Le tableau de bord (réglages, rentabilité, filtre « À examiner ») est publié sur GitHub Pages (fusion de cette
-branche dans `main`, avec ton accord, le 6 décembre 2026).
+**État au 6 décembre 2026, 18 h 05 UTC (déployé avec ton accord, en simulation) :**
+worker **v44**, webhook **v20**, API **v23** déployés depuis `main` (`d6f13fd`, PR #9) ; l'API contient aussi le centre
+Qualité IA tel qu'il était en production (`44fc879`, sans les protections CPU `167ef71`). Code déployé vérifié fichier par
+fichier contre `main`. Migrations appliquées : `contact_ai_budget` (mode `simulate`) et `event_kinds` (types d'événements
+`budget_would_suspend`, `soft_offer_attempt`, `ai_suspended_budget`, `ai_suspended_not_paid`, `resume_requested`,
+`ai_resumed`, `ai_resumed_purchase` : jusque-là refusés, la simulation n'enregistrait rien avant 18 h 03 UTC).
+Retour arrière : worker v43, webhook v19, API v22. Tableau de bord publié sur GitHub Pages.
+
+Le passage en mode actif exige une confirmation explicite côté serveur (`confirm_active`), en plus de la fenêtre de
+confirmation et du droit administrateur ; le navigateur n'a aucun droit d'écriture sur ces réglages.
 
 ## Durcissement (après validation de la stratégie)
 

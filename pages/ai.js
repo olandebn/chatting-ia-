@@ -412,7 +412,7 @@ async function profitSection(box) {
     if (mode === "on" && s.contact_budget_mode !== "on" && !(await confirmDialog({ title: "Activer le budget par contact ?", message: "Les contacts qui atteignent leur budget sans achat ni intérêt clair ne recevront plus de réponse automatique (catégorie « À examiner »). Leurs messages restent visibles et tu peux réactiver l'IA contact par contact.", confirmLabel: "Activer" }))) return;
     await busy(e.submitter, async () => {
       try {
-        await api("profit_settings_save", { contact_budget_mode: mode, contact_max_calls: $("#pf-calls").value, contact_max_usd: $("#pf-usd").value, contact_interest_factor: $("#pf-factor").value, soft_offer_enabled: $("#pf-soft").checked, soft_offer_after_messages: $("#pf-after").value });
+        await api("profit_settings_save", { contact_budget_mode: mode, contact_max_calls: $("#pf-calls").value, contact_max_usd: $("#pf-usd").value, contact_interest_factor: $("#pf-factor").value, soft_offer_enabled: $("#pf-soft").checked, soft_offer_after_messages: $("#pf-after").value, confirm_active: mode === "on" });
         toast("Réglages de rentabilité enregistrés"); profitSection(box);
       } catch (err) { fail(err); }
     });

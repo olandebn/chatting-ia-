@@ -9,7 +9,12 @@ Deno.test("réglages : validation stricte, simulation par défaut possible, acti
   assertThrows(() => validateProfitSettings({ ...ok, contact_max_calls: 2.5 }));
   assertThrows(() => validateProfitSettings({ ...ok, contact_interest_factor: 0.5 }));
   assertThrows(() => validateProfitSettings({ ...ok, soft_offer_after_messages: 1 }));
-  assertThrows(() => validateProfitSettings({ ...ok, contact_budget_mode: "on", contact_max_calls: null, contact_max_usd: null }));
+  assertThrows(() => validateProfitSettings({ ...ok, contact_budget_mode: "on", contact_max_calls: null, contact_max_usd: null, confirm_active: true }));
+  // Mode actif : jamais sans confirmation explicite (formulaire pré-rempli, appel incomplet, valeur par défaut).
+  assertThrows(() => validateProfitSettings({ ...ok, contact_budget_mode: "on" }, "simulate"), Error, "non confirmée");
+  assertThrows(() => validateProfitSettings({ ...ok, contact_budget_mode: "on", confirm_active: "true" }, "simulate"), Error, "non confirmée");
+  assertEquals(validateProfitSettings({ ...ok, contact_budget_mode: "on", confirm_active: true }, "simulate").contact_budget_mode, "on");
+  assertEquals(validateProfitSettings({ ...ok, contact_budget_mode: "on" }, "on").contact_budget_mode, "on"); // déjà actif : simple mise à jour des seuils
   assertEquals(validateProfitSettings({ ...ok, contact_max_usd: "" }).contact_max_usd, null);
 });
 
