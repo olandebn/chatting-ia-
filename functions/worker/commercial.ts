@@ -1,10 +1,10 @@
 // Relais IA V4 — respect des refus commerciaux et statuts clients (logique pure, testable).
 // Principe : un refus n'est jamais discuté. « Trop cher » ferme l'offre concernée ; un refus général d'acheter
 // coupe toute sollicitation jusqu'à une nouvelle demande explicite ; « ne me contacte plus » coupe tout envoi automatique.
+import { UB } from "./wordboundary.ts";
 import { normalizeFr } from "./understand.ts";
 
 // \b ne gère pas les lettres accentuées en JS : frontières Unicode explicites.
-const UB = String.raw`(?:(?<![\p{L}\p{N}])(?=[\p{L}\p{N}])|(?<=[\p{L}\p{N}])(?![\p{L}\p{N}]))`;
 const U = (r: RegExp) => new RegExp(r.source.replaceAll(String.raw`\b`, UB), "iu");
 // On teste le texte brut (minuscules) et sa version normalisée (français SMS).
 const forms = (text: string) => { const raw = String(text || "").toLowerCase().replace(/[’`]/g, "'").replace(/\s+/g, " ").trim(); return [raw, normalizeFr(text)]; };

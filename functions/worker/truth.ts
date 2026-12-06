@@ -2,6 +2,7 @@
 // Le modèle ne voit que du texte : s'il a écrit « voilà » sans qu'aucune photo parte, il finit par y croire.
 // Ce module reconstruit les FAITS à partir de l'historique (envois réellement confirmés, demandes non satisfaites,
 // « je n'ai rien reçu », annonces fausses) et choisit un média qui correspond vraiment à la demande.
+import { UB } from "./wordboundary.ts";
 import { isSystemFallback, type MediaItem, photoClaimKinds } from "./actions.ts";
 import { analyzeBatch, type Msg, type PhotoSpec, SPEC_RE } from "./understand.ts";
 
@@ -70,7 +71,6 @@ export const SPEC_LABEL: Record<PhotoSpec, string> = {
 export function describe(m: MediaItem): string { return `${m.label ?? ""} ${m.caption ?? ""}`.toLowerCase(); }
 // Vocabulaire d'une DESCRIPTION de photo (« selfie de face », « devant le miroir », « portrait souriant »),
 // distinct de celui d'une demande (« ton visage »). Volontairement strict : « devant le miroir » n'est pas « de face ».
-const UB = String.raw`(?:(?<![\p{L}\p{N}])(?=[\p{L}\p{N}])|(?<=[\p{L}\p{N}])(?![\p{L}\p{N}]))`;
 const d = (x: RegExp) => new RegExp(x.source.replaceAll(String.raw`\b`, UB), "iu");
 export const DESC_RE: Record<PhotoSpec, RegExp> = {
   front: d(/\b(de face|vue de face|face (?:à|a) l'objectif|face cam[ée]ra)\b/),

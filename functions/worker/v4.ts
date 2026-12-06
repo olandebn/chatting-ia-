@@ -1,5 +1,6 @@
 // Relais IA V4 — logique de conversion pure (sans réseau, testable).
 // Classification d'intention, contrôle qualité des réponses, décision d'offre, catégorie d'erreur IA.
+import { UB } from "./wordboundary.ts";
 
 export type Intent =
   | "first_contact" | "small_talk" | "compliment" | "humor" | "light_flirt"
@@ -30,7 +31,6 @@ const RULES: { intent: Intent; re: RegExp; conf: number }[] = [
 
 // \b de JavaScript ignore les lettres accentuées (« refusé » ne finit pas sur une frontière) :
 // on remplace chaque \b par une frontière de mot Unicode.
-const UB = String.raw`(?:(?<![\p{L}\p{N}])(?=[\p{L}\p{N}])|(?<=[\p{L}\p{N}])(?![\p{L}\p{N}]))`;
 const COMPILED = RULES.map((r) => ({ ...r, re: new RegExp(r.re.source.replaceAll(String.raw`\b`, UB), "iu") }));
 
 const NEGATED_MEDIA = new RegExp(String.raw`(?:^|\s)(?:(?:pas|sans|jamais|aucune?)\s+(?:besoin\s+|envie\s+)?|plus\s+(?:besoin|envie)\s+)(?:de\s+|d'|d’)?(?:tes\s+|ta\s+|ton\s+|une\s+|des\s+|la\s+|les\s+|autre\s+)?(?:photos?|selfies?|images?|pics?|vid[ée]os?)(?=$|[,.!?\s])`, "iu");
