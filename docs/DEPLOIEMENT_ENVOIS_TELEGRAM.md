@@ -4,7 +4,8 @@ Branche `fix/telegram-unconfirmed`. **Rien n'est déployé sans autorisation exp
 Aucun secret dans ce document : les commandes utilisent la session CLI déjà connectée.
 
 Versions en production avant le déploiement : worker **v39** (commit `57018df`), API **v18**, webhook **v16**.
-État au 6 décembre 2026, 02:05 UTC : migration appliquée, worker **v40** déployé (commit `12c2a87`), API et webhook non déployés.
+État au 6 décembre 2026, 02:18 UTC : migration appliquée ; worker **v41**, webhook **v17** et API **v19** déployés depuis le commit `53d95b4` ; tableau de bord publié à la fusion dans `main` (GitHub Pages).
+Retour arrière immédiat possible : worker v39 ou v40, webhook v16, API v18.
 
 ## Principe
 
