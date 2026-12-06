@@ -7,7 +7,8 @@ import { generateWithFallback, ProviderUnavailable } from "./providers.ts";
 import type { Delivery, MediaItem } from "./actions.ts";
 import type { Msg } from "./understand.ts";
 import { memoryPromptLines, memoryRow, parseMemory, sameMemory, updateMemory } from "./memory.ts";
-import { budgetAllows, circuitAfter, circuitAllows, dayStartUtc, MAX_QUEUE_HOURS, parsePrice, type ProviderState, quotaByRank, quotaWithoutReservation, usageRow } from "./budget.ts";
+import { budgetAllows, circuitAfter, circuitAllows, dayStartUtc, MAX_QUEUE_HOURS, parsePrice, type ProviderState, usageRow } from "./budget.ts";
+import { type Reservation, reserveCall, settleReservation, type UsageStore } from "./reservation.ts";
 import { nextStatus, type ContactStatus } from "./commercial.ts";
 import { isAuthorizedTestChat, presentStarsOffer, type StarOffer, starsActiveFor } from "./stars.ts";
 import { annotateForModel } from "./truth.ts";
@@ -371,7 +372,32 @@ async function logUsage(a: Account, chat: any, provider: string, model: string, 
   if (error) console.error("ai_usage", error.message);
 }
 
-type Reservation = { ok: boolean; reason: string | null; retry: boolean; until: string | null; usageId: number | null };
+/** ai_usage vu par le module de réservation : écritures conditionnelles (outcome = 'reserved'), donc rejouables sans effet. */
+const usageStore: UsageStore = {
+  async sweepExpired(userId, cutoff) {
+    const { data, error } = await db.from("ai_usage").update({ outcome: "released", error_category: "expired" })
+      .eq("user_id", userId).eq("outcome", "reserved").lt("created_at", cutoff).select("id");
+    if (error) { console.error("ai_usage sweep", error.message); return null; }
+    if (data?.length) console.warn("ai_usage", `${data.length} réservation(s) abandonnée(s) libérée(s)`);
+    return data?.length ?? 0;
+  },
+  async insertReserved(row) {
+    const { data, error } = await db.from("ai_usage").insert({ ...row, model: "", outcome: "reserved" }).select("id").single();
+    if (error || !data) { console.error("ai_usage reserve", error?.message); return null; }
+    return Number((data as any).id);
+  },
+  async countForCap(userId, dayStart, liveSince, upTo) {
+    let q = db.from("ai_usage").select("id", { count: "exact", head: true }).eq("user_id", userId).gte("created_at", dayStart)
+      .or(`outcome.eq.ok,and(outcome.eq.reserved,created_at.gte."${liveSince}")`);
+    if (upTo) q = q.lte("id", upTo);
+    const { count, error } = await q;
+    return error || count === null ? null : count;
+  },
+  async settleIfReserved(id, outcome, category) {
+    const { error } = await db.from("ai_usage").update({ outcome, error_category: category }).eq("id", id).eq("outcome", "reserved");
+    if (error) console.error("ai_usage settle", error.message);
+  },
+};
 
 /** Somme du coût estimé du jour, paginée (l'API renvoie au plus 1 000 lignes par requête). null si la lecture échoue. */
 async function usdToday(userId: string, dayStart: string): Promise<number | null> {
@@ -401,31 +427,7 @@ async function reserveAiCall(a: Account, chat: any, replyId: number, provider: s
     const b = budgetAllows({ calls: 0, usd }, { maxCalls: null, maxUsd });
     if (!b.ok) return { ok: false, reason: b.reason, retry: false, until: tomorrow, usageId: null };
   }
-  const counted = (upTo?: number) => {
-    let q = db.from("ai_usage").select("id", { count: "exact", head: true }).eq("user_id", a.user_id).in("outcome", ["ok", "reserved"]).gte("created_at", dayStart);
-    if (upTo) q = q.lte("id", upTo);
-    return q;
-  };
-  const { data: res, error } = await db.from("ai_usage").insert({ user_id: a.user_id, chat_id: chat.id, reply_id: replyId, provider, model: "", outcome: "reserved" }).select("id").single();
-  if (error || !res) {
-    console.error("ai_usage reserve", error?.message);
-    const { count, error: cErr } = await counted();
-    const d = quotaWithoutReservation(cErr ? null : (count ?? 0), max);
-    return { ok: d.ok, reason: d.reason, retry: d.retry, until: d.ok ? null : soon, usageId: null };
-  }
-  const id = Number((res as any).id);
-  if (max === null || max < 0) return { ok: true, reason: null, retry: false, until: null, usageId: id };
-  const { count, error: cErr } = await counted(id);
-  if (cErr || count === null) {
-    await db.from("ai_usage").update({ outcome: "released", error_category: "count_failed" }).eq("id", id);
-    return { ok: false, reason: "Comptage des appels IA indisponible : réponse différée de quelques minutes", retry: true, until: soon, usageId: null };
-  }
-  const d = quotaByRank(count, max);
-  if (!d.ok) {
-    await db.from("ai_usage").update({ outcome: "refused", error_category: "daily_cap" }).eq("id", id);
-    return { ok: false, reason: d.reason, retry: false, until: tomorrow, usageId: null };
-  }
-  return { ok: true, reason: null, retry: false, until: null, usageId: id };
+  return await reserveCall(usageStore, { userId: a.user_id, chatId: chat.id, replyId, provider, maxCalls: max, now: Date.now() });
 }
 
 // Messages du contact arrivés depuis la dernière réponse (IA ou propriétaire) : traités en un seul lot.
@@ -796,12 +798,15 @@ function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
       const q = await reserveAiCall(a, chat, replyId, primaryName);
       if (!q.ok) throw new ProviderUnavailable("provider_error", q.reason!, [], q.retry ? "telemetry" : "budget", q.until);
       const usageId = q.usageId;
-      const backupName = (await cfg("ai_fallback_provider")) || "";
-      const dailyMax = Number((await cfg("ai_fallback_daily_max")) || 100);
-      const { data: lastContact } = await db.from("messages").select("text").eq("chat_id", chat.id).eq("role", "contact").order("created_at", { ascending: false }).limit(1).maybeSingle();
-      const call = (p: string) => () => generateReply(a, chat, true, { provider: p, guidance, usageId });
+      // Toute sortie, normale ou non, clôt la réservation : « ok » si l'appel a été journalisé, sinon libérée (finally).
+      let failed = true;
       let r: Awaited<ReturnType<typeof generateWithFallback>>;
+      let lastContact: { text?: unknown } | null = null;
       try {
+        const backupName = (await cfg("ai_fallback_provider")) || "";
+        const dailyMax = Number((await cfg("ai_fallback_daily_max")) || 100);
+        ({ data: lastContact } = await db.from("messages").select("text").eq("chat_id", chat.id).eq("role", "contact").order("created_at", { ascending: false }).limit(1).maybeSingle());
+        const call = (p: string) => () => generateReply(a, chat, true, { provider: p, guidance, usageId });
         r = await generateWithFallback(
           { name: primaryName, call: call(primaryName) },
           backupName && ["anthropic", "openai", "notrack"].includes(backupName) ? { name: backupName, call: call(backupName) } : null,
@@ -820,10 +825,11 @@ function buildDeps(a: Account, chat: any, mode: string, replyId: number): Deps {
             },
           },
         );
-      } catch (e) {
-        // Aucun appel abouti : la réservation est libérée (les échecs du fournisseur ont leur propre ligne « error »).
-        if (usageId) await db.from("ai_usage").update({ outcome: "released", error_category: "call_failed" }).eq("id", usageId).eq("outcome", "reserved");
-        throw e;
+        failed = false;
+      } finally {
+        // Sans effet si logUsage a déjà transformé la réservation en appel « ok ». Sinon : échec (call_failed)
+        // ou aucune demande au fournisseur, par exemple rien à répondre (no_call). Les échecs ont leur propre ligne « error ».
+        await settleReservation(usageStore, usageId, failed);
       }
       if (pst?.consecutive_failures) await db.from("ai_provider_state").upsert({ provider: r.provider, ...circuitAfter(null, "ok", Date.now()), updated_at: new Date().toISOString() });
       if (r.usedFallback) await track(a.user_id, chat.id, "ai_fallback_used", { detail: { provider: r.provider } });

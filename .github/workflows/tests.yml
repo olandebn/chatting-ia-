@@ -1,0 +1,44 @@
+# Tests et vérification des types des fonctions Supabase, à chaque Pull Request et sur main.
+#
+# Sécurité :
+# - aucun secret : le workflow n'en lit aucun et n'utilise pas `pull_request_target` ;
+# - jeton GitHub en lecture seule, non conservé après le checkout ;
+# - tests lancés SANS permission réseau (--allow-net absent) : aucun appel possible à Supabase, Telegram ou NoTrack.
+#   Deno télécharge les dépendances (jsr, npm) lui-même, hors de ces permissions.
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deno:
+    name: Deno (types + tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: functions
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: 2.9.8
+
+      - name: Vérification des types (toutes les fonctions)
+        run: deno check */index.ts
+
+      - name: Tests (sans réseau, sans secret)
+        run: deno test --allow-read --allow-env worker api

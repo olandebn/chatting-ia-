@@ -65,27 +65,8 @@ function validTokens(n: number | null): number | null {
   return n !== null && Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
 }
 
-/** Plafond d'appels sans condition de course : chaque appel réserve d'abord une ligne ai_usage (« reserved »),
- *  puis prend son rang parmi les lignes du jour (ok + reserved) d'id inférieur ou égal au sien.
- *  Les rangs sont uniques : sur N appels simultanés à la limite, seuls ceux dont le rang ≤ plafond passent. */
-export function quotaByRank(rank: number, maxCalls: number | null): { ok: boolean; reason: string | null } {
-  if (maxCalls === null || maxCalls < 0) return { ok: true, reason: null };
-  return rank <= maxCalls ? { ok: true, reason: null } : { ok: false, reason: `Plafond quotidien atteint : ${maxCalls}/${maxCalls} appels IA` };
-}
-
-/** Télémétrie indisponible (réservation impossible) : on ne bloque pas toutes les conversations pour une erreur ponctuelle,
- *  mais on reste prudent : l'appel n'est autorisé que si le comptage a réussi et laisse une marge de 10 %. */
-export function quotaWithoutReservation(counted: number | null, maxCalls: number | null): { ok: boolean; reason: string | null; retry: boolean } {
-  if (maxCalls === null || maxCalls < 0) return { ok: true, reason: null, retry: false };
-  if (counted === null) return { ok: false, reason: "Comptage des appels IA indisponible : réponse différée de quelques minutes", retry: true };
-  if (counted < Math.floor(maxCalls * 0.9)) return { ok: true, reason: null, retry: false };
-  return { ok: false, reason: `Plafond quotidien presque atteint (${counted}/${maxCalls}) et comptage incertain : réponse différée`, retry: true };
-}
-
-/** Début de la journée de comptage (UTC), identique au plafond affiché. */
-export function dayStartUtc(now: number): string {
-  const d = new Date(now); d.setUTCHours(0, 0, 0, 0); return d.toISOString();
-}
+// Plafond d'appels, réservation et journée de comptage : voir reservation.ts (réexportés pour les appels existants).
+export { dayStartUtc, quotaByRank, quotaWithoutReservation } from "./reservation.ts";
 
 /** Délai maximal d'attente d'une réponse en file : au-delà, la réponse est abandonnée (le message reste visible). */
 export const MAX_QUEUE_HOURS = 24;
