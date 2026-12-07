@@ -5,6 +5,7 @@ import { detectResumeRequest } from "../worker/nopay.ts";
 import { budgetOfferRequest } from "../worker/budget_offer.ts";
 import { budgetSuspensionLiftable } from "../worker/profit.ts";
 import { handleStarsUpdate, logPaymentDiagnostics } from "../worker/stars_db.ts";
+import { starsTextsFor } from "../worker/stars.ts";
 
 const HELP =
   "Bonjour 👋 Je suis l'assistant Relais IA.\n\n" +
@@ -60,7 +61,10 @@ async function handlePrivate(m: any) {
 
   // Exigences Telegram pour les paiements en Stars : conditions, support, assistance paiement.
   if (/^\/(terms|paysupport|support)\b/.test(text)) {
-    const { data: s } = await db.from("bot_settings").select("stars_terms_text,stars_support_text").eq("stars_enabled", true).limit(1).maybeSingle();
+    // Vente ouverte, ou mode test pour le compte de test autorisé : les textes du propriétaire (pas le repli générique).
+    const { data: rows } = await db.from("bot_settings").select("stars_enabled,stars_test_tg_user_id,stars_terms_text,stars_support_text")
+      .or(`stars_enabled.eq.true,stars_test_tg_user_id.eq.${Number(from.id)}`).limit(10);
+    const s = starsTextsFor(rows ?? [], Number(from.id));
     if (text.startsWith("/terms")) return reply(s?.stars_terms_text || "Conditions d'achat : contenus numériques payés en Telegram Stars, livrés dans la discussion après confirmation du paiement par Telegram. Pour toute question : /paysupport");
     return reply(s?.stars_support_text || "Pour un problème de paiement en Stars, écris ici ta question avec la date de l'achat : le propriétaire te répondra. Un remboursement est possible en cas de contenu non livré.");
   }

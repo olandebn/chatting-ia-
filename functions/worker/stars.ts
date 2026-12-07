@@ -150,6 +150,8 @@ export interface PaymentDeps {
   deliver(order: StarOrder & { media: StarOffer["media"]; tg_chat_id: number; connection_id: string | null }): Promise<void>;
   answerPreCheckout(id: string, ok: boolean, error?: string): Promise<void>;
   onPaid(order: StarOrder & { user_id: string }): Promise<void>;
+  /** Paiement confirmé mais livraison en échec : le propriétaire est prévenu une fois (les reprises automatiques restent silencieuses). */
+  onDeliveryFailed?(order: StarOrder & { user_id: string }, error: string): Promise<void>;
 }
 
 export type PaymentOutcome = "pre_checkout_ok" | "pre_checkout_rejected" | "paid_delivered" | "paid_delivery_failed" | "paid_by_telegram" | "duplicate" | "unknown" | "refunded" | "ignored";
@@ -191,7 +193,10 @@ export async function handlePaymentUpdate(u: any, d: PaymentDeps): Promise<Payme
       await d.markDelivered(o.id);
       return "paid_delivered";
     } catch (e) {
-      await d.markDeliveryFailed(o.id, String((e as Error).message ?? e));
+      const err = String((e as Error).message ?? e);
+      await d.markDeliveryFailed(o.id, err);
+      // L'alerte ne doit jamais empêcher l'enregistrement de l'échec ni faire rejouer le paiement.
+      await d.onDeliveryFailed?.(o, err).catch(() => {});
       return "paid_delivery_failed";
     }
   }
@@ -224,6 +229,19 @@ export async function handlePaymentUpdate(u: any, d: PaymentDeps): Promise<Payme
     return fresh ? "refunded" : "duplicate";
   }
   return "ignored";
+}
+
+// ---------- Commandes /terms et /paysupport ----------
+export type StarsTextRow = { stars_enabled: boolean | null; stars_test_tg_user_id: number | string | null; stars_terms_text: string | null; stars_support_text: string | null };
+/**
+ * Textes de conditions et d'assistance à afficher : ceux du compte dont la vente Stars est ouverte, sinon, en mode test,
+ * ceux du compte dont la personne qui écrit au bot est le compte de test autorisé (elle reçoit des offres Stars : elle doit
+ * voir les vraies conditions). Personne d'autre ne voit les textes d'un compte fermé à la vente (repli générique).
+ */
+export function starsTextsFor(rows: StarsTextRow[], tgUserId: number): StarsTextRow | null {
+  return rows.find((r) => r.stars_enabled === true)
+    ?? rows.find((r) => r.stars_test_tg_user_id !== null && Number(r.stars_test_tg_user_id) === Number(tgUserId))
+    ?? null;
 }
 
 // ---------- Mode test : un seul contact choisi par l'administrateur ----------
