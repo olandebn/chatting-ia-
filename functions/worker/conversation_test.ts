@@ -90,7 +90,9 @@ function assertNoFalseClaim(c: { sent: Sent[] }) {
 // ================= Rejeu intégral de la conversation réelle (5 déc. 2026, 14:10–14:29) =================
 
 Deno.test("rejeu réel, configuration de production : une vraie photo part, aucune fausse annonce, humain au 3e « pas reçu »", async () => {
-  const c = conversation({});
+  // La légende de la 1re photo ne coûte plus d'appel (légende fixe) : la 1re réponse enregistrée du modèle n'est plus demandée.
+  let k = 1;
+  const c = conversation({ model: () => PROD_MODEL_REPLIES[k++ % PROD_MODEL_REPLIES.length] });
   // 14:10 — demande de photo de la tenue (« esque je pourrais avoir… ») : comprise, une VRAIE photo part.
   const t1 = await c.say("Cc je suis dans la chambre seul esque je pourrais avoir une photo de ta tenue");
   assertEquals(t1.out.map((x) => x.type), ["photo"]);
@@ -115,7 +117,7 @@ Deno.test("rejeu réel, configuration de production : une vraie photo part, aucu
   const n1 = await c.say("Je l’ai pas");
   assert(/n'était pas partie|n'est pas partie|rien n'est parti|je n'en ai pas/.test(n1.out[0].text!), n1.out[0].text!);
   // Jamais « je ne t'ai rien envoyé » : une vraie photo est partie à 14:10.
-  assert(c.sent.every((x) => !/je ne t'ai rien envoyé/i.test(x.text ?? "")), "nie un envoi réel");
+  assert(c.sent.every((x) => !/je ne t'ai rien envoyé/i.test(x.text ?? "")), "nie un envoi réel : " + JSON.stringify(c.sent.map((x) => x.text)));
   await c.say("Oui set ça");
   await c.say("Non je l’ai pas reçu");
   assertEquals(c.handoffs.length, 0);
@@ -177,7 +179,9 @@ Deno.test("compréhension : langage SMS et réponses courtes, « non » n'est ja
 Deno.test("photo envoyée avec succès : la légende accompagne une vraie photo, Telegram l'a confirmée", async () => {
   const c = conversation({ model: () => "Rien que pour toi 😉" });
   const r = await c.say("tu peux m'envoyer une photo stp");
-  assertEquals(r.out, [{ type: "photo", text: "Rien que pour toi 😉", ref: "u1/catalog/free-1.jpg" }]);
+  // Demande courte : légende du propriétaire, sans appel NoTrack.
+  assertEquals(r.out, [{ type: "photo", text: "Bon allez, juste un petit aperçu pour toi 😉💕", ref: "u1/catalog/free-1.jpg" }]);
+  assertEquals(c.llmCalls, 0);
   assert(c.logs.some((l) => l.action === "SEND_FREE_PHOTO" && l.status === "executed" && l.telegram_message_id));
 });
 

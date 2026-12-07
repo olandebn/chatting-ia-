@@ -71,7 +71,8 @@ Deno.test("1. demande de photo → vraie photo envoyée, message_id enregistré,
   assertEquals(r.outcome, "sent");
   assertEquals(m.sentMedia.length, 1);
   assertEquals(m.sentMedia[0].ref, "u1/preview-a.jpg");
-  assertEquals(m.sentMedia[0].caption, "Rien que pour toi");
+  assertEquals(m.sentMedia[0].caption, "Petit aperçu 🤍"); // légende du propriétaire : aucun appel NoTrack
+  assertEquals(m.llmCalls.length, 0);
   assertEquals(m.sentTexts.length, 0); // aucun texte séparé qui affirmerait l'envoi
   const exec = m.logs.find((l) => l.action === "SEND_FREE_PHOTO" && l.status === "executed")!;
   assertEquals(exec.telegram_message_id, m.sentMedia[0].message_id);

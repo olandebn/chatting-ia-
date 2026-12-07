@@ -47,8 +47,8 @@ export function validateProfitSettings(b: Record<string, unknown>, current: stri
 
 // ---------- Statistiques ----------
 export type ProfitInput = {
-  chats: { id: number; title: string | null; contact_status: string | null; ai_suspended: boolean; ai_suspended_source: string | null; do_not_contact?: boolean; handoff_open?: boolean }[];
-  usage: { chat_id: number | null; estimated_usd: number | null; error_category: string | null }[];
+  chats: { id: number; title: string | null; contact_status: string | null; ai_suspended: boolean; ai_suspended_source: string | null; do_not_contact?: boolean; handoff_open?: boolean; ai_suspended_reason?: string | null; ai_budget_reset_at?: string | null }[];
+  usage: { chat_id: number | null; estimated_usd: number | null; error_category: string | null; created_at?: string | null }[];
   offeredChatIds: number[];                 // offres présentées (funnel_events offer_presented / stars_offer_presented)
   orders: { chat_id: number; status: string; star_count: number }[];
   payments: { chat_id: number | null; amount: number | null; currency: string | null }[]; // statut « confirmed » uniquement
@@ -56,8 +56,16 @@ export type ProfitInput = {
   simulatedChatIds: number[];               // contacts que le mode simulation aurait suspendus
   softOfferChatIds: number[];               // contacts à qui l'évocation unique a été faite
   /** Seuils à évaluer (réglages enregistrés) : estimation des appels qu'ils auraient évités sur la période. */
-  limits?: { maxCalls: number | null; maxUsd: number | null; interestFactor: number };
+  limits?: { maxCalls: number | null; maxUsd: number | null; interestFactor: number; engagedFactor?: number };
+  previewChatIds?: number[];                // preview gratuite réellement envoyée (confirmée par Telegram)
+  engagedChatIds?: number[];                // achat engagé : clic sur une offre, demande d'achat explicite, paiement commencé
+  orderStartedChatIds?: number[];           // commande commencée : clic sur un lien de paiement ou paiement Stars commencé
 };
+
+/** Niveau commercial d'un contact (même règle que le moteur) : 1 ordinaire, 2 intérêt réel, 3 achat engagé ; « client » sans limite. */
+export function contactLevel(c: { buyer: boolean; engaged: boolean; interested: boolean }): 1 | 2 | 3 | "client" {
+  return c.buyer ? "client" : c.engaged ? 3 : c.interested ? 2 : 1;
+}
 
 /**
  * Appels IA qu'un budget par contact aurait évités sur la période (estimation, jamais une économie réalisée) :
@@ -77,12 +85,17 @@ export function avoidableCalls(seq: number[], limitCalls: number | null, limitUs
 }
 
 const PAID = ["paid", "delivered", "delivery_failed"];
+const LEVEL_FACTOR = (L: NonNullable<ProfitInput["limits"]>, level: 1 | 2 | 3) =>
+  level === 3 ? Math.max(L.engagedFactor ?? 3, L.interestFactor) : level === 2 ? L.interestFactor : 1;
 const INTEREST = ["INTERESTED", "OFFER_SENT", "CUSTOMER"];
 const REFUSAL = ["NOT_PAID", "OFFER_DECLINED", "COMMERCIAL_OPTOUT"];
 const r6 = (x: number) => Math.round(x * 1e6) / 1e6;
 
 export function profitSummary(i: ProfitInput) {
   const per = new Map<number, { calls: number; usd: number; unpriced: number; seq: number[] }>();
+  // Appels comptés pour le budget : depuis la dernière réactivation (comme le moteur), dans la période lue.
+  const resetAt = new Map(i.chats.map((c) => [c.id, c.ai_budget_reset_at ?? null]));
+  const budgetCalls = new Map<number, number>();
   let totalUsd = 0, unpriced = 0, calls = 0;
   for (const u of i.usage) {
     calls++;
@@ -93,6 +106,8 @@ export function profitSummary(i: ProfitInput) {
     p.calls++; if (isPriced) p.usd += Number(u.estimated_usd ?? 0); else p.unpriced++;
     p.seq.push(isPriced ? Number(u.estimated_usd ?? 0) : 0);
     per.set(u.chat_id, p);
+    const r = resetAt.get(u.chat_id);
+    if (!r || !u.created_at || u.created_at > r) budgetCalls.set(u.chat_id, (budgetCalls.get(u.chat_id) ?? 0) + 1);
   }
   const paidOrders = i.orders.filter((o) => PAID.includes(o.status));
   const buyers = new Set<number>([...paidOrders.map((o) => o.chat_id), ...i.payments.filter((p) => p.chat_id !== null).map((p) => p.chat_id!)]);
@@ -107,6 +122,9 @@ export function profitSummary(i: ProfitInput) {
   const sales = paidOrders.length + i.payments.length;
   const withCost = [...per.values()].filter((p) => p.calls > 0);
   const simulated = new Set(i.simulatedChatIds);
+  const previewed = new Set(i.previewChatIds ?? []);
+  const engagedSet = new Set(i.engagedChatIds ?? []);
+  const started = new Set(i.orderStartedChatIds ?? []);
   const L = i.limits ?? null;
   let avoidCalls = 0, avoidUsd = 0, avoidContacts = 0;
   const contacts = i.chats.map((c) => {
@@ -114,8 +132,12 @@ export function profitSummary(i: ProfitInput) {
     const status = c.contact_status ?? "ACTIVE";
     const buyer = buyers.has(c.id);
     const interested = INTEREST.includes(status) || offered.has(c.id);
-    // Un acheteur n'a jamais de limite ; un contact intéressé a la limite élargie.
-    const k = interested ? (L?.interestFactor ?? 1) : 1;
+    const engaged = engagedSet.has(c.id) || started.has(c.id);
+    const level = contactLevel({ buyer, engaged, interested });
+    // Un acheteur n'a jamais de limite ; un contact intéressé (niveau 2) ou engagé (niveau 3) a la limite élargie.
+    const k = L ? LEVEL_FACTOR(L, level === "client" ? 1 : level) : 1;
+    const limit = L && L.maxCalls !== null && L.maxCalls > 0 && !buyer ? Math.round(L.maxCalls * k) : null;
+    const used = budgetCalls.get(c.id) ?? 0;
     const av = !L || buyer ? { calls: 0, usd: 0 } : avoidableCalls(p.seq,
       L.maxCalls === null || L.maxCalls <= 0 ? null : Math.round(L.maxCalls * k),
       L.maxUsd === null || L.maxUsd <= 0 ? null : L.maxUsd * k);
@@ -130,6 +152,9 @@ export function profitSummary(i: ProfitInput) {
       chat_id: c.id, title: c.title, status, calls: p.calls, usd: p.unpriced ? null : r6(p.usd),
       suspended, offered: offered.has(c.id), buyer, refused: REFUSAL.includes(status), would_suspend: simulated.has(c.id),
       avoidable_calls: av.calls, avoidable_usd: r6(av.usd), review,
+      level, interest: interested || engaged, engaged, preview_sent: previewed.has(c.id), order_started: started.has(c.id),
+      budget_calls: used, budget_limit: limit, budget_remaining: limit === null ? null : Math.max(0, limit - used),
+      suspension_reason: c.ai_suspended ? (c.ai_suspended_reason ?? null) : null,
     };
   }).sort((a, b) => (b.usd ?? 0) - (a.usd ?? 0) || b.calls - a.calls);
   // Marge : calculable seulement pour un chiffre d'affaires en dollars (le coût IA est en dollars) ; rien n'est converti.

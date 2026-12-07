@@ -891,14 +891,18 @@ async function loadProfit(a: Account, chat: any, st: TurnState): Promise<Pick<Tu
   const resetAt: string | null = chat.ai_budget_reset_at ?? null;
   let usageQ = db.from("ai_usage").select("estimated_usd,error_category").eq("chat_id", chat.id).eq("outcome", "ok").order("id").limit(5000);
   if (resetAt) usageQ = usageQ.gt("created_at", resetAt);
-  const [usage, contactCount, offerEv, orders, softEv, links, everPaid] = await Promise.all([
+  const [usage, contactCount, offerEv, orders, softEv, links, everPaid, engagedEv] = await Promise.all([
     usageQ,
     db.from("messages").select("id", { count: "exact", head: true }).eq("chat_id", chat.id).eq("role", "contact"),
     db.from("funnel_events").select("id", { count: "exact", head: true }).eq("chat_id", chat.id).in("kind", ["offer_presented", "stars_offer_presented"]),
-    db.from("star_orders").select("status").eq("chat_id", chat.id).limit(200),
+    db.from("star_orders").select("id,status").eq("chat_id", chat.id).limit(200),
     db.from("funnel_events").select("detail").eq("chat_id", chat.id).eq("kind", "soft_offer_attempt").limit(SOFT_OFFER_MAX_ATTEMPTS),
     db.from("links").select("id,price_label").eq("user_id", a.user_id).eq("active", true).limit(50),
     db.from("payments").select("id").eq("chat_id", chat.id).eq("status", "confirmed").limit(1).maybeSingle(),
+    // Achat engagé (niveau 3) : clic sur une offre, ou demande d'achat explicite / paiement qui échoue (intention enregistrée
+    // à chaque tour, y compris celui-ci). Jamais un compliment ni une simple réaction.
+    db.from("funnel_events").select("id").eq("chat_id", chat.id)
+      .or("kind.eq.link_click,and(kind.eq.intent,intent.in.(purchase_intent,payment_problem)),kind.eq.payment_problem").limit(1).maybeSingle(),
   ]);
   if (usage.error || contactCount.error || offerEv.error || orders.error || softEv.error || links.error) {
     console.error("loadProfit", usage.error?.message ?? contactCount.error?.message ?? offerEv.error?.message ?? orders.error?.message ?? softEv.error?.message ?? links.error?.message);
@@ -912,10 +916,17 @@ async function loadProfit(a: Account, chat: any, st: TurnState): Promise<Pick<Tu
   const purchased = st.confirmedPayments.length > 0 || !!everPaid.data || (orders.data ?? []).some((o: any) => PAID.includes(o.status)) || chat.contact_status === "CUSTOMER";
   const cs = st.commercial!;
   const interest = ["INTERESTED", "OFFER_SENT"].includes(cs.status);
+  // Paiement Stars commencé (Telegram a demandé la validation d'une de ses commandes) : achat engagé, même abandonné.
+  const orderIds = (orders.data ?? []).map((o: any) => o.id);
+  const started = orderIds.length && !engagedEv.data
+    ? await db.from("star_payment_events").select("id").eq("kind", "pre_checkout_ok").in("order_id", orderIds).limit(1).maybeSingle()
+    : { data: null, error: null };
+  // Lecture incertaine : pas de bonus (le niveau 3 n'est jamais accordé sur une donnée manquante).
+  const engaged = !engagedEv.error && !started.error && (!!engagedEv.data || !!started.data);
   const offersPresented = (offerEv.count ?? 0) + (orders.data ?? []).length;
   const offersAvailable = (links.data ?? []).some((l: any) => !!l.price_label) || (!!st.starsEnabled && (st.starOffers ?? []).length > 0);
   return {
-    budget: p.mode === "off" ? null : budgetDecision(p, { calls: rows.length, usd, confirmedPurchase: purchased, interest }),
+    budget: p.mode === "off" ? null : budgetDecision(p, { calls: rows.length, usd, confirmedPurchase: purchased, interest: interest || engaged, engaged }),
     softOffer: softOfferDue(p, {
       contactMessages: contactCount.count ?? 0, offersPresented, softOfferDone: softOfferSpent((softEv.data ?? []) as { detail: unknown }[]), status: cs.status,
       optout: cs.optout, declined: st.declined, underage: st.underageHistory, purchased, offersAvailable,

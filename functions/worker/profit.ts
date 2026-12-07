@@ -36,21 +36,25 @@ export type ProfitSettings = {
   mode: BudgetMode;               // off : rien ; simulate : on journalise ce qui serait fait ; on : suspension réelle
   maxCalls: number | null;        // appels IA par contact sans achat (null = pas de limite)
   maxUsd: number | null;          // coût IA cumulé par contact sans achat, en USD (null = pas de limite)
-  interestFactor: number;         // contact ayant montré un intérêt clair : limites multipliées (≥ 1)
+  interestFactor: number;         // niveau 2, contact ayant montré un intérêt clair : limites multipliées (≥ 1)
+  engagedFactor: number;          // niveau 3, achat engagé (demande d'achat, clic sur l'offre, paiement commencé) : ≥ interestFactor
   softOfferEnabled: boolean;      // évoquer une fois l'existence de contenus payants
   softOfferAfter: number;         // … après ce nombre de messages du contact sans offre présentée
 };
 
-export const DEFAULT_PROFIT: ProfitSettings = { mode: "off", maxCalls: 15, maxUsd: 0.03, interestFactor: 2, softOfferEnabled: false, softOfferAfter: 6 };
+export const DEFAULT_PROFIT: ProfitSettings = { mode: "off", maxCalls: 15, maxUsd: 0.03, interestFactor: 2, engagedFactor: 3, softOfferEnabled: false, softOfferAfter: 6 };
 
 export function parseProfitSettings(s: Record<string, unknown> | null | undefined): ProfitSettings {
   const n = (v: unknown, d: number | null) => (v === null || v === undefined || v === "" ? d : Number.isFinite(Number(v)) ? Number(v) : d);
   const mode = s?.contact_budget_mode;
+  const interestFactor = Math.max(1, n(s?.contact_interest_factor, DEFAULT_PROFIT.interestFactor) ?? DEFAULT_PROFIT.interestFactor);
   return {
     mode: mode === "on" || mode === "simulate" ? mode : "off",
     maxCalls: s && "contact_max_calls" in s ? n(s.contact_max_calls, null) : DEFAULT_PROFIT.maxCalls,
     maxUsd: s && "contact_max_usd" in s ? n(s.contact_max_usd, null) : DEFAULT_PROFIT.maxUsd,
-    interestFactor: Math.max(1, n(s?.contact_interest_factor, DEFAULT_PROFIT.interestFactor) ?? DEFAULT_PROFIT.interestFactor),
+    interestFactor,
+    // Réglage facultatif (absent de la base : 3, soit 45 appels et 0,09 $ avec 15 / 0,03 $). Jamais sous le niveau 2, au plus 10.
+    engagedFactor: Math.min(10, Math.max(interestFactor, n(s?.contact_engaged_factor, DEFAULT_PROFIT.engagedFactor) ?? DEFAULT_PROFIT.engagedFactor)),
     softOfferEnabled: s?.soft_offer_enabled === true,
     softOfferAfter: Math.max(2, Math.round(n(s?.soft_offer_after_messages, DEFAULT_PROFIT.softOfferAfter) ?? DEFAULT_PROFIT.softOfferAfter)),
   };
@@ -62,7 +66,10 @@ export type ContactSpend = {
   usd: number | null;       // coût cumulé correspondant (null si aucun tarif configuré : jamais de coût inventé)
   confirmedPurchase: boolean; // au moins un paiement réellement confirmé (Stars, lien, vente saisie)
   interest: boolean;        // intérêt commercial clair (statut persistant ou intention de ce tour)
+  engaged?: boolean;        // achat engagé : demande d'achat explicite, clic sur une offre, paiement Stars commencé
 };
+/** 1 : contact ordinaire ; 2 : intérêt réel ; 3 : achat engagé. Un client qui a payé n'a pas de limite. */
+export type BudgetLevel = 1 | 2 | 3;
 export type BudgetVerdict = {
   verdict: "allow" | "simulate" | "suspend"; reason: string | null; limitCalls: number | null; limitUsd: number | null;
   /** Mode actif, sans achat, avec une limite d'appels : le plafond est re-vérifié au moment de réserver l'appel (appels simultanés). */
@@ -71,6 +78,9 @@ export type BudgetVerdict = {
   calls?: number;
   /** Plafond d'appels d'un contact qui exprime un intérêt clair dans ce lot (limite × multiplicateur). Jamais illimité. */
   interestLimitCalls?: number | null;
+  /** Plafond d'appels d'un achat engagé (limite × multiplicateur « achat engagé »). Jamais illimité. */
+  engagedLimitCalls?: number | null;
+  level?: BudgetLevel;
 };
 
 /** Levée quand la réservation d'un appel dépasse le plafond du contact (deux tours simultanés à la limite). Aucun appel n'est fait. */
@@ -97,29 +107,52 @@ export function budgetSuspensionLiftable(source: string | null | undefined, purc
   return source === "budget" && purchased && !doNotContact;
 }
 
-/** Décision avant un appel IA. Un client qui a payé n'a pas de limite ; un contact intéressé a une limite élargie. */
+/** Multiplicateur d'un niveau (le niveau 3 n'est jamais inférieur au niveau 2). */
+export function levelFactor(p: ProfitSettings, level: BudgetLevel): number {
+  return level === 3 ? Math.max(p.engagedFactor, p.interestFactor) : level === 2 ? p.interestFactor : 1;
+}
+export function budgetLevel(sp: Pick<ContactSpend, "interest" | "engaged">): BudgetLevel {
+  return sp.engaged ? 3 : sp.interest ? 2 : 1;
+}
+const LEVEL_LABEL: Record<BudgetLevel, string> = { 1: "", 2: ", intérêt exprimé", 3: ", achat engagé" };
+
+/**
+ * Décision avant un appel IA. Trois niveaux, tous plafonnés : contact ordinaire (15 appels, 0,03 $), intérêt réel
+ * (× 2 : 30 appels, 0,06 $), achat engagé (× 3 : 45 appels, 0,09 $). Un client qui a payé n'a pas de limite (livraison, support).
+ */
 export function budgetDecision(p: ProfitSettings, sp: ContactSpend): BudgetVerdict {
-  const k = sp.interest ? p.interestFactor : 1;
-  const limitCalls = p.maxCalls === null || p.maxCalls <= 0 ? null : Math.round(p.maxCalls * k);
+  const level = budgetLevel(sp);
+  const k = levelFactor(p, level);
+  const calls = (f: number) => (p.maxCalls === null || p.maxCalls <= 0 ? null : Math.round(p.maxCalls * f));
+  const limitCalls = calls(k);
   const limitUsd = p.maxUsd === null || p.maxUsd <= 0 ? null : Math.round(p.maxUsd * k * 1e6) / 1e6;
-  const interestLimitCalls = p.maxCalls === null || p.maxCalls <= 0 ? null : Math.round(p.maxCalls * p.interestFactor);
-  const allow: BudgetVerdict = { verdict: "allow", reason: null, limitCalls, limitUsd, enforce: p.mode === "on" && !sp.confirmedPurchase && limitCalls !== null, calls: sp.calls, interestLimitCalls };
+  const interestLimitCalls = calls(Math.max(k, p.interestFactor));
+  const engagedLimitCalls = calls(levelFactor(p, 3));
+  const base = { limitCalls, limitUsd, enforce: p.mode === "on" && !sp.confirmedPurchase && limitCalls !== null, calls: sp.calls, interestLimitCalls, engagedLimitCalls, level };
+  const allow: BudgetVerdict = { verdict: "allow", reason: null, ...base };
   if (p.mode === "off" || sp.confirmedPurchase) return allow;
   let reason: string | null = null;
-  if (limitCalls !== null && sp.calls >= limitCalls) reason = `${sp.calls} appels IA sans achat (limite ${limitCalls}${sp.interest ? ", intérêt exprimé" : ""})`;
-  else if (limitUsd !== null && sp.usd !== null && sp.usd >= limitUsd) reason = `coût IA ${sp.usd.toFixed(4)} $ sans achat (limite ${limitUsd} $${sp.interest ? ", intérêt exprimé" : ""})`;
+  if (limitCalls !== null && sp.calls >= limitCalls) reason = `${sp.calls} appels IA sans achat (limite ${limitCalls}${LEVEL_LABEL[level]})`;
+  else if (limitUsd !== null && sp.usd !== null && sp.usd >= limitUsd) reason = `coût IA ${sp.usd.toFixed(4)} $ sans achat (limite ${limitUsd} $${LEVEL_LABEL[level]})`;
   if (!reason) return allow;
-  return { verdict: p.mode === "on" ? "suspend" : "simulate", reason: `Budget IA par contact atteint : ${reason}`, limitCalls, limitUsd, enforce: allow.enforce, calls: sp.calls, interestLimitCalls };
+  return { verdict: p.mode === "on" ? "suspend" : "simulate", reason: `Budget IA par contact atteint : ${reason}`, ...base };
 }
+
+/** Intentions qui engagent un achat (niveau 3) : demande explicite d'acheter ou paiement qui échoue. Jamais un compliment,
+ *  une réaction positive, une question de prix ou un « j'ai payé » non vérifié. */
+const ENGAGED_INTENTS = new Set(["purchase_intent", "payment_problem"]);
+export function turnShowsEngagement(intent: string): boolean { return ENGAGED_INTENTS.has(intent); }
 
 /**
  * Intérêt clair dans ce lot (prix, achat) : l'offre exacte part sans appel IA. Quand aucune offre ne peut partir
  * (délai de 24 h, catalogue vide), la réponse du modèle reste plafonnée à la limite « intérêt exprimé » (15 × 2 = 30) :
  * avant ce correctif, ce cas n'avait aucun plafond (« c'est combien ? » répété = appels illimités).
  */
-export function interestCap(b: BudgetVerdict | null | undefined): { cap: number | null; exceeded: boolean } {
+export function interestCap(b: BudgetVerdict | null | undefined, engagedNow = false): { cap: number | null; exceeded: boolean } {
   if (!b?.enforce || b.interestLimitCalls == null) return { cap: null, exceeded: false };
-  return { cap: b.interestLimitCalls, exceeded: (b.calls ?? 0) >= b.interestLimitCalls };
+  // Jamais en dessous du niveau déjà acquis : un contact au niveau 3 qui redemande un prix garde ses 45 appels.
+  const cap = Math.max(b.limitCalls ?? 0, engagedNow ? b.engagedLimitCalls ?? b.interestLimitCalls : b.interestLimitCalls);
+  return { cap, exceeded: (b.calls ?? 0) >= cap };
 }
 
 // ---------- Première évocation des offres ----------
