@@ -28,7 +28,7 @@ exception when duplicate_object then null; end $$;
 create unique index if not exists star_orders_request_once on public.star_orders (user_id, request_id) where request_id is not null;
 -- Même sélection de photos déjà proposée à ce contact et pas encore payée : aucun second envoi (complète star_orders_one_open,
 -- qui ne couvre pas les photos vendues hors pack, offer_id nul).
-create unique index if not exists star_orders_manual_one_open on public.star_orders (chat_id, (array_to_string(media_ids, ',')))
+create unique index if not exists star_orders_manual_one_open on public.star_orders (chat_id, media_ids)
   where status = 'offered' and media_ids is not null;
 
 -- Types d'événements : stars_manual_offer (nouveau) ; stars_delivery_failed et budget_closing_skipped étaient déjà
