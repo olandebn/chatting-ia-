@@ -2,6 +2,8 @@
 // Règle : un média n'est présenté « envoyé » que si Telegram l'a confirmé (statut serveur + n° de message Telegram).
 import { sb, state, q, api, fail, previewSalesCall, mediaCatalogCall, MODES, MODE_KEYS, CONTACT_STATUSES, ORDER_STATUSES, ORDER_TONES, PAID_STATUSES, chatStatus, isAdmin, money, OWNER_CATEGORIES } from "../core.js";
 import { $, $$, esc, icon, toast, nf, fmtDate, pageHeader, emptyState, loadingState, alertBox, badge, avatar, searchInput, segmented, bindSegmented, confirmDialog, dataTable, busy, promptDialog } from "../ui.js";
+import { openManualStarsOffer } from "./stars_manual.js";
+import { manualOfferBlocked, orderTimeline } from "./stars_manual_logic.js";
 
 // ---------- CRM : fiches, achats suivis, rôles ----------
 // Les montants saisis à la main ne sont JAMAIS présentés comme des paiements vérifiés.
@@ -368,10 +370,13 @@ async function loadContactMedia(c) {
 async function loadCommercialBox(c) {
   const box = $("#cc-sales"); if (!box) return;
   try {
-    const [orders, events] = await Promise.all([
-      q(sb.from("star_orders").select("id,status,star_count,delivery,created_at,paid_at,telegram_payment_charge_id,error,star_offers(title)").eq("chat_id", c.id).order("created_at", { ascending: false }).limit(20)),
+    const [orders, events, lastIn] = await Promise.all([
+      q(sb.from("star_orders").select("id,status,star_count,delivery,created_at,paid_at,delivered_at,refunded_at,telegram_payment_charge_id,error,source,title,star_offers(title)").eq("chat_id", c.id).order("created_at", { ascending: false }).limit(20)),
       q(sb.from("contact_status_events").select("from_status,to_status,reason,source,created_at").eq("chat_id", c.id).order("created_at", { ascending: false }).limit(5)),
+      q(sb.from("messages").select("created_at").eq("chat_id", c.id).eq("role", "contact").order("created_at", { ascending: false }).limit(1)).catch(() => []),
     ]);
+    // Offre manuelle : indication immédiate ; le serveur revérifie tout au moment de l'envoi.
+    const manualBlocked = manualOfferBlocked({ ...c, last_contact_at: lastIn[0]?.created_at ?? null }, state.settings);
     if (state.selectedChat !== c.id || !document.contains(box)) return;
     const optout = !!c.commercial_optout;
     // Envoi de test : administrateur ET contact = identifiant Telegram explicitement autorisé (revérifié par le serveur).
@@ -387,6 +392,8 @@ async function loadCommercialBox(c) {
         ${c.commercial_optout_reason ? `<dt>Raison</dt><dd>${esc(c.commercial_optout_reason)}</dd>` : ""}
         <dt>Total suivi</dt><dd>${money(a.manual + a.verified)} <span class="muted">(dont ${money(a.verified)} vérifiés)</span></dd></dl>
       ${c.do_not_contact ? alertBox("err", `<strong>A demandé à ne plus être contacté</strong> (${esc(fmtDate(c.do_not_contact_at))}) : aucun message automatique, sauf s'il reprend lui-même la conversation.`) : ""}
+      <div class="row" style="align-items:center"><button class="btn-sm btn-primary" id="v6-manual-offer" type="button" ${manualBlocked ? "disabled" : ""}>Envoyer une offre Stars ⭐</button>
+        ${manualBlocked ? `<span class="small muted">${esc(manualBlocked)}</span>` : ""}</div>
       <div class="row"><button class="btn-sm" id="v5-optout" type="button">${optout ? "Rétablir les propositions (s'il le demande)" : "Couper les sollicitations commerciales"}</button></div>
       ${isTestAccount ? `<div class="stack-sm" style="padding:10px;border:1px solid var(--info-line);border-radius:var(--r);background:var(--info-soft)">
           <div class="row" style="justify-content:space-between">${badge("Compte de test autorisé", "info")}<span class="small muted">Administrateur</span></div>
@@ -398,11 +405,14 @@ async function loadCommercialBox(c) {
           <div id="v5-send-result" class="small" role="status"></div><div id="v5-recon" class="small" role="status"></div></div>` : ""}
       ${c.stars_test ? `<p class="small" style="margin:0">${badge("Test Stars", "info")} Seul ce contact peut recevoir les offres Stars tant que la vente reste désactivée.</p>` : ""}
       <h4>Commandes Stars</h4>
-      ${orders.length ? `<ul class="crm-history">${orders.map((o) => `<li><span>${esc(o.star_offers?.title || "—")} · ${o.star_count} ⭐<br><span class="muted">${fmtDate(o.paid_at || o.created_at)}</span></span>
+      ${orders.length ? `<ul class="crm-history">${orders.map((o) => `<li><span>${esc(o.title || o.star_offers?.title || "—")} · ${o.star_count} ⭐ ${o.source === "manual" ? badge("envoyée par toi", "info") : badge("Elyna", "")}<br>
+          <span class="muted small">${orderTimeline(o).map((st) => `${esc(st.label)}${st.at ? ` (${esc(fmtDate(st.at))})` : ""}`).join(" → ")}</span>
+          ${o.error && o.status !== "cancelled" ? `<br><span class="small" style="color:var(--err)">${esc(o.error)}</span>` : ""}</span>
         ${badge(ORDER_STATUSES[o.status] || o.status, ORDER_TONES[o.status] || "")}
         ${PAID_STATUSES.includes(o.status) && o.delivery === "invoice_link" ? `<button class="btn-sm btn-danger" data-refund="${o.id}" type="button">Rembourser</button>` : ""}</li>`).join("")}</ul>`
         : `<p class="muted" style="margin:0">Aucune offre Stars présentée à ce contact.</p>`}
       ${events.length ? `<p class="small muted" style="margin:0">Historique : ${events.map((e) => `${esc(CONTACT_STATUSES[e.to_status]?.[0] || e.to_status)} (${esc(e.reason || e.source)}, ${fmtDate(e.created_at)})`).join(" · ")}</p>` : ""}`;
+    $("#v6-manual-offer")?.addEventListener("click", () => openManualStarsOffer(c, () => loadCommercialBox(c)));
     $("#v5-optout").addEventListener("click", async (ev) => {
       const btn = ev.currentTarget; // lu avant la confirmation (null après un await)
       const next = !optout;
