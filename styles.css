@@ -615,3 +615,14 @@ details.advanced > .adv-body { padding: 4px 14px 14px; }
 /* La fiche contact fermée ne doit jamais rester affichée (display:flex de .convo-col l'emportait sur [hidden]). */
 .convo-shell .contact-card[hidden], .convo-shell.no-card .contact-card { display: none; }
 .clamp-2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+
+/* Offre Stars manuelle : vignettes floutées (photos payantes) tant que le propriétaire ne choisit pas de les afficher. */
+.mso-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 8px; margin: 10px 0; max-height: 300px; overflow-y: auto; }
+.mso-thumb { position: relative; display: block; aspect-ratio: 1 / 1; border-radius: var(--r-sm); overflow: hidden; border: 2px solid var(--border); background: #eef1f5; cursor: pointer; margin: 0; }
+.mso-thumb.on { border-color: var(--brand); }
+.mso-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; filter: blur(14px); transform: scale(1.1); }
+.mso-revealed .mso-thumb img { filter: none; transform: none; }
+.mso-thumb input { position: absolute; top: 6px; left: 6px; z-index: 1; width: 20px; height: 20px; margin: 0; }
+.mso-num { position: absolute; right: 4px; bottom: 4px; font-size: 11px; background: rgba(0,0,0,.55); color: #fff; border-radius: 4px; padding: 0 4px; }
+.mso-summary { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r); background: var(--surface-2, #f7f8fa); font-size: 14px; }
+@media (max-width: 560px) { .mso-grid { grid-template-columns: repeat(3, 1fr); } }

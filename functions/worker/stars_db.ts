@@ -1,6 +1,7 @@
 // Relais IA V4 — branchement réel des paiements Stars (base Supabase + Telegram).
 // Utilisé par telegram-webhook. La logique de décision est dans stars.ts (testée avec des simulations).
 import { db, tg } from "./core.ts";
+import { type ManualInput, type ManualResult, orderMedia, sendManualOffer } from "./stars_manual.ts";
 import { handlePaymentUpdate, manualTestSendRefusal, matchStarTransactions, presentStarsOffer, type StarOffer, type PaymentDeps, type PaymentOutcome, paymentDiagnostic, type ReconOrder, type StarTx } from "./stars.ts";
 
 const BUCKET = "relais-preview-media";
@@ -22,19 +23,27 @@ export function paymentDeps(): PaymentDeps {
     async findOrder(payload) {
       if (!payload) return null;
       const { data: o } = await db.from("star_orders")
-        .select("id,user_id,chat_id,offer_id,payload,delivery,star_count,status,telegram_payment_charge_id,payer_tg_id,star_offers(active,star_offer_media(position,media_items(id,storage_path,kind))),chats(tg_chat_id)")
+        .select("id,user_id,chat_id,offer_id,payload,delivery,star_count,status,telegram_payment_charge_id,payer_tg_id,source,media_ids,star_offers(active,star_offer_media(position,media_items(id,storage_path,kind))),chats(tg_chat_id)")
         .eq("payload", payload).maybeSingle();
       if (!o) return null;
+      // Vente manuelle : on livre la copie figée de ce qui a été vendu (photos du propriétaire uniquement).
+      const snapIds: number[] = Array.isArray((o as any).media_ids) ? (o as any).media_ids.map(Number) : [];
+      const { data: snap } = snapIds.length
+        ? await db.from("media_items").select("id,storage_path,kind,active").eq("user_id", (o as any).user_id).eq("tier", "paid").in("id", snapIds)
+        : { data: [] as any[] };
       const { data: link } = await db.from("telegram_links").select("telegram_user_id").eq("user_id", o.user_id).maybeSingle();
       const { data: bc } = link?.telegram_user_id
         ? await db.from("business_connections").select("id").eq("telegram_user_id", link.telegram_user_id).eq("is_enabled", true).maybeSingle()
         : { data: null };
       const offer: any = (o as any).star_offers;
+      const packMedia = (offer?.star_offer_media ?? []).sort((x: any, y: any) => x.position - y.position)
+        .map((x: any) => ({ id: x.media_items.id, ref: x.media_items.storage_path, kind: x.media_items.kind }));
+      const media = orderMedia(snapIds, (snap ?? []).map((m: any) => ({ id: Number(m.id), ref: m.storage_path, kind: m.kind, active: !!m.active })), packMedia);
       return {
         ...(o as any),
-        offer_active: !!offer?.active,
-        media: (offer?.star_offer_media ?? []).sort((x: any, y: any) => x.position - y.position)
-          .map((x: any) => ({ id: x.media_items.id, ref: x.media_items.storage_path, kind: x.media_items.kind })),
+        // Vente manuelle : vendable tant que toutes les photos vendues existent encore (le pack peut avoir changé depuis).
+        offer_active: snapIds.length ? media !== null : !!offer?.active,
+        media: (media ?? []).map((m: any) => ({ id: m.id, ref: m.ref, kind: m.kind })),
         tg_chat_id: (o as any).chats?.tg_chat_id,
         connection_id: bc?.id ?? null,
       };
@@ -260,4 +269,87 @@ export async function sendTestOffer(user_id: string, isAdmin: boolean, chatId: n
   await track(user_id, chat!.id, "stars_offer_presented", { order_id: r.orderId, offer_id: offer!.id, manual_test: true });
   return { ok: true as const, order_id: r.orderId, telegram_message_id: r.messageId, method: offer!.delivery === "paid_media" ? "sendPaidMedia" : "createInvoiceLink + sendMessage",
     caption: r.text, star_count: offer!.star_count, chat_title: chat!.title, sent_at: new Date().toISOString() };
+}
+
+// ---------- Offre Stars MANUELLE (tableau de bord → une discussion) ----------
+// Utilisé par l'action api « stars_manual_offer ». Même commande, même paiement, même livraison que la vente automatique.
+// Aucun appel IA. Le propriétaire reprend la main : l'IA marque une pause dans cette discussion, comme après un message manuel.
+export async function sendManualStarsOffer(user_id: string, chatId: number, i: ManualInput): Promise<ManualResult> {
+  const [{ data: settings }, { data: chat }, { data: link }] = await Promise.all([
+    db.from("bot_settings").select("stars_enabled,stars_test_tg_user_id,stars_terms_text,resume_minutes").eq("user_id", user_id).maybeSingle(),
+    db.from("chats").select("id,tg_chat_id,title,do_not_contact,commercial_optout,contact_status,ai_suspended,ai_suspended_source,ai_stopped").eq("id", chatId).eq("user_id", user_id).maybeSingle(),
+    db.from("telegram_links").select("telegram_user_id").eq("user_id", user_id).maybeSingle(),
+  ]);
+  const { data: bc } = link?.telegram_user_id
+    ? await db.from("business_connections").select("id,can_reply").eq("telegram_user_id", link.telegram_user_id).eq("is_enabled", true).maybeSingle()
+    : { data: null };
+  return await sendManualOffer({
+    async loadContext(inp) {
+      const [{ data: o }, { data: media }, { data: last }, { data: declines }] = await Promise.all([
+        inp.offerId !== null
+          ? db.from("star_offers").select("id,title,description,star_count,delivery,active,adult_only,required_media,archived,star_offer_media(position,media_items(id,storage_path,kind,active,tier))")
+            .eq("id", inp.offerId).eq("user_id", user_id).maybeSingle()
+          : Promise.resolve({ data: null }),
+        inp.mediaIds.length
+          ? db.from("media_items").select("id,storage_path,kind,tier,active").eq("user_id", user_id).in("id", inp.mediaIds)
+          : Promise.resolve({ data: [] as any[] }),
+        chat ? db.from("messages").select("created_at").eq("chat_id", chat.id).eq("role", "contact").order("created_at", { ascending: false }).limit(1).maybeSingle() : Promise.resolve({ data: null }),
+        chat ? db.from("offer_declines").select("offer_id").eq("chat_id", chat.id).not("offer_id", "is", null) : Promise.resolve({ data: [] as any[] }),
+      ]);
+      const offer: StarOffer | null = o && !(o as any).archived ? {
+        id: o.id, title: o.title, description: o.description, star_count: o.star_count, delivery: o.delivery, active: o.active, adult_only: o.adult_only,
+        required_media: o.required_media ?? undefined,
+        // Un pack ne vend que des photos payantes et actives.
+        media: ((o as any).star_offer_media ?? []).filter((x: any) => x.media_items?.active && x.media_items?.tier === "paid").sort((x: any, y: any) => x.position - y.position)
+          .map((x: any) => ({ id: x.media_items.id, ref: x.media_items.storage_path, kind: x.media_items.kind })),
+      } : null;
+      return {
+        starsEnabled: !!settings?.stars_enabled, testTgId: settings?.stars_test_tg_user_id ?? null,
+        chat: chat as any, connection: bc?.id ? { id: bc.id, canReply: bc.can_reply !== false } : null,
+        offer, media: (media ?? []).map((m: any) => ({ id: Number(m.id), ref: m.storage_path, kind: m.kind, tier: m.tier, active: !!m.active })),
+        lastContactAt: (last as any)?.created_at ?? null,
+        declinedOfferIds: (declines ?? []).map((x: any) => Number(x.offer_id)),
+        termsLine: settings?.stars_terms_text ? String(settings.stars_terms_text).slice(0, 200) : null,
+        now: Date.now(),
+      };
+    },
+    async findByRequest(requestId) {
+      const { data } = await db.from("star_orders").select("id,status,tg_message_id,star_count").eq("user_id", user_id).eq("request_id", requestId).maybeSingle();
+      return data ? { id: data.id, status: data.status, tg_message_id: data.tg_message_id ?? null, star_count: data.star_count } : null;
+    },
+    present: {
+      tg,
+      async mediaUrl() { throw new Error("Aucun média envoyé avant paiement"); }, // lien de facture : rien n'est montré avant paiement
+      async openOrder(of, payload, f) {
+        const { data, error } = await db.from("star_orders").insert({
+          user_id, chat_id: chat!.id, offer_id: of.id || null, payload, delivery: "invoice_link", star_count: f.star_count,
+          source: f.source, title: f.title, description: f.description, media_ids: f.media_ids, request_id: f.request_id,
+        }).select("id,chat_id,offer_id,payload,delivery,star_count,status").single();
+        if (error?.code === "23505") return "already_open";
+        if (error || !data) throw new Error("Commande impossible : " + (error?.message ?? ""));
+        return data as any;
+      },
+      async setOrderMessage(id, mid, invoiceLink) {
+        await db.from("star_orders").update({ tg_message_id: mid, invoice_link: invoiceLink }).eq("id", id);
+      },
+      async cancelOrder(id, err) {
+        // Rien n'est parti : la demande est libérée (request_id retiré) pour qu'un nouvel essai reste possible.
+        await db.from("star_orders").update({ status: "cancelled", error: err.slice(0, 300), request_id: null }).eq("id", id).eq("status", "offered");
+      },
+    },
+    async afterSent(r) {
+      const now = new Date();
+      const resume = Number(settings?.resume_minutes ?? 30);
+      const text = `[Offre Stars envoyée manuellement] ${r.offer.title} — ${r.offer.star_count} ⭐ (${r.offer.media.length} photo${r.offer.media.length > 1 ? "s" : ""})`;
+      // Message du PROPRIÉTAIRE : le worker annule toute réponse IA en cours et l'IA marque une pause (comme une réponse manuelle).
+      await db.from("messages").insert({ user_id, chat_id: r.chat.id, tg_message_id: r.messageId, role: "owner", text });
+      await db.from("chats").update({ last_message_at: now.toISOString(), last_message_preview: text.slice(0, 120), unread: 0, paused_until: new Date(now.getTime() + resume * 60_000).toISOString() }).eq("id", r.chat.id);
+      await db.from("replies").update({ status: "cancelled", error: "Offre Stars envoyée manuellement" }).eq("chat_id", r.chat.id).in("status", ["scheduled", "generating", "draft"]);
+      await db.from("events").insert({ user_id, chat_id: r.chat.id, kind: "owner" });
+      // Mêmes statistiques que les offres automatiques, avec l'origine en plus.
+      await track(user_id, r.chat.id, "stars_offer_presented", { order_id: r.orderId, offer_id: r.offer.id || null, star_count: r.offer.star_count, source: "manual" });
+      await track(user_id, r.chat.id, "stars_manual_offer", { order_id: r.orderId, offer_id: r.offer.id || null, star_count: r.offer.star_count, media_count: r.offer.media.length });
+      // Une suspension (« À examiner », « Pas payé ») n'est jamais levée par un envoi manuel.
+    },
+  }, i);
 }

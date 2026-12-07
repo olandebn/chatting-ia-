@@ -5,7 +5,9 @@ import { $, $$, esc, icon, toast, nf, fmtDate, pageHeader, tabs, statCard, empty
 import { reconcileHtml } from "./conversations.js";
 
 const TABS = [["apercu", "Vue d'ensemble"], ["offres", "Offres"], ["transactions", "Transactions"], ["configuration", "Configuration"]];
-const ORDER_COLS = "id,status,star_count,delivery,created_at,paid_at,telegram_payment_charge_id,tg_message_id,error,chat_id,chats(title),star_offers(title)";
+const ORDER_COLS = "id,status,star_count,delivery,created_at,paid_at,telegram_payment_charge_id,tg_message_id,error,chat_id,source,title,chats(title),star_offers(title)";
+// Nom du produit vendu : la copie figée d'une vente manuelle, sinon le pack.
+export const orderTitle = (o) => o.title || o.star_offers?.title || "Offre supprimée";
 
 export async function viewOffers(main, tab) {
   const active = TABS.some(([k]) => k === tab) ? tab : "apercu";
@@ -28,7 +30,7 @@ const orderRow = { rowAttrs: (o) => `data-order="${esc(o.id)}"` };
 const orderColumns = (withRefund) => [
   { label: "Date", render: (o) => `<span class="nowrap">${fmtDate(o.paid_at || o.created_at)}</span>` },
   { label: "Contact", render: (o) => `<a href="#/app/conversations" data-chat="${o.chat_id}">${esc(o.chats?.title || "Contact")}</a>` },
-  { label: "Offre", render: (o) => esc(o.star_offers?.title || "—") },
+  { label: "Offre", render: (o) => `${esc(orderTitle(o))}${o.source === "manual" ? ` ${badge("manuelle", "info")}` : ""}` },
   { label: "Montant", cls: "num", render: (o) => `${nf.format(o.star_count)} ⭐` },
   { label: "Statut", render: (o) => badge(ORDER_STATUSES[o.status] || o.status, ORDER_TONES[o.status] || "", true) },
   { label: "Référence Telegram", render: ref },
@@ -82,7 +84,7 @@ async function overviewTab(body) {
 // Ventes réelles (confirmées par Telegram) séparées des commandes non payées ; aucun montant converti ni deviné.
 function salesPanel(paid, stars, profit, s) {
   const top = new Map();
-  for (const o of paid) { const k = o.star_offers?.title || "Offre supprimée"; const t = top.get(k) || { n: 0, stars: 0 }; t.n++; t.stars += Number(o.star_count) || 0; top.set(k, t); }
+  for (const o of paid) { const k = orderTitle(o); const t = top.get(k) || { n: 0, stars: 0 }; t.n++; t.stars += Number(o.star_count) || 0; top.set(k, t); }
   const topRows = [...top.entries()].sort((a, b) => b[1].n - a[1].n || b[1].stars - a[1].stars);
   const usd = (v, d = 4) => v === null || v === undefined ? "—" : `${Number(v).toFixed(d)} $`;
   const cur = Object.entries(profit?.revenue_by_currency || {});
@@ -95,6 +97,7 @@ function salesPanel(paid, stars, profit, s) {
         <li>Chiffre d'affaires en Stars : <strong>${nf.format(profit?.revenue_stars ?? stars)} ⭐</strong></li>
         ${cur.map(([c, v]) => `<li>Chiffre d'affaires ${esc(c)} (paiements confirmés) : <strong>${esc(String(v))} ${esc(c)}</strong></li>`).join("")}
         <li>Ventes confirmées (Stars + autres paiements) : <strong>${nf.format(profit?.confirmed_sales ?? paid.length)}</strong> · acheteurs : ${nf.format(profit?.buyers ?? 0)}</li>
+        <li>Ventes Stars par origine : <strong>${nf.format(paid.filter((o) => o.source !== "manual").length)}</strong> par Elyna · <strong>${nf.format(paid.filter((o) => o.source === "manual").length)}</strong> envoyées par toi (${nf.format(paid.filter((o) => o.source === "manual").reduce((a, o) => a + (Number(o.star_count) || 0), 0))} ⭐)</li>
         ${profit?.unverified_manual_sales ? `<li class="muted">${nf.format(profit.unverified_manual_sales)} vente(s) saisie(s) à la main, non vérifiée(s) : exclue(s) des totaux.</li>` : ""}</ul>
       <h3 class="small" style="margin:12px 0 6px">Produits les plus vendus</h3>
       ${topRows.length ? `<ul class="list small">${topRows.slice(0, 5).map(([k, t]) => `<li>${esc(k)} : ${nf.format(t.n)} vente(s), ${nf.format(t.stars)} ⭐</li>`).join("")}</ul>` : `<p class="small muted" style="margin:0">Aucune vente confirmée pour l'instant.</p>`}</section>

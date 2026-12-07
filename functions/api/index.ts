@@ -1,7 +1,7 @@
 // Relais IA — actions du tableau de bord qui passent par Telegram ou le service role
 import { authUser, CORS, db, draftStore, json, loadAccount, sendBusiness, tg, cfg, setCfg, SUPABASE_URL } from "./core.ts";
 import { parseReplyId, retryBlockReason, sendValidatedDraft } from "../worker/send_state.ts";
-import { reconcileStars, sendTestOffer } from "../worker/stars_db.ts";
+import { reconcileStars, sendManualStarsOffer, sendTestOffer } from "../worker/stars_db.ts";
 import { saveStarsSettings, STARS_SETTINGS_COLUMNS } from "./stars_settings.ts";
 import { handleQuality } from "./quality.ts";
 import { PROFIT_COLUMNS, profitSummary, validateProfitSettings } from "./profit.ts";
@@ -344,6 +344,22 @@ Deno.serve(async (req) => {
         if (!Number.isInteger(chatId) || !Number.isInteger(offerId)) return json({ error: "Paramètres invalides" }, 400);
         const r = await sendTestOffer(uid, await isAdmin(uid), chatId, offerId);
         return r.ok ? json(r) : json({ error: r.error, order_id: (r as any).order_id ?? null, telegram_message_id: (r as any).telegram_message_id ?? null }, r.status);
+      }
+      // ----- Telegram Stars : offre MANUELLE du propriétaire (photo ou pack, prix au choix) dans UNE discussion -----
+      case "stars_manual_offer": {
+        const chatId = Number(body.chat_id);
+        if (!Number.isInteger(chatId)) return json({ error: "Paramètres invalides" }, 400);
+        const ids = Array.isArray(body.media_ids) ? body.media_ids.map(Number) : [];
+        if (ids.some((x: number) => !Number.isInteger(x))) return json({ error: "Paramètres invalides" }, 400);
+        const offerId = body.offer_id === null || body.offer_id === undefined || body.offer_id === "" ? null : Number(body.offer_id);
+        if (offerId !== null && !Number.isInteger(offerId)) return json({ error: "Paramètres invalides" }, 400);
+        const price = body.star_count === null || body.star_count === undefined || body.star_count === "" ? null : Number(body.star_count);
+        // Discussion du compte connecté uniquement (vérifié dans la requête : user_id = uid).
+        const r = await sendManualStarsOffer(uid, chatId, {
+          requestId: String(body.request_id ?? ""), confirmed: body.confirmed === true, offerId, mediaIds: offerId === null ? ids : [],
+          starCount: price, title: typeof body.title === "string" ? body.title : null, description: typeof body.description === "string" ? body.description : null,
+        });
+        return r.ok ? json(r) : json({ error: r.error }, r.status);
       }
       // ----- Telegram Stars : contact de test (un seul à la fois, administrateur uniquement) -----
       case "stars_test_set": {
