@@ -13,6 +13,7 @@ import { catalogGuidance, type OfferLink, sellableFacts } from "./offer_truth.ts
 import { conversationFacts, type Facts, finalCheck, matchSpec, SPEC_LABEL, stripInternalNotes } from "./truth.ts";
 import type { PhotoSpec } from "./understand.ts";
 import { isAbort, TelegramSendError } from "./send_state.ts";
+import { budgetClosingEligibility, pickBudgetClosing } from "./budget_closing.ts";
 export { TelegramSendError } from "./send_state.ts";
 
 export type Context = "normal" | "flirt" | "media_request" | "commercial_interest" | "refusal" | "payment" | "after_sale" | "distress" | "end";
@@ -551,11 +552,38 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
   const clearInterest = plan.context === "commercial_interest" || plan.qualification === "customer"
     || (["interested", "price_question"].includes(plan.qualification) && turnShowsInterest(plan.analysis.raw, plan.analysis.intent.intent, !!s.offerPending));
   const budgetDetail = () => ({ reason: s.budget?.reason ?? null, limit_calls: s.budget?.limitCalls ?? null, limit_usd: s.budget?.limitUsd ?? null, qualification: plan.qualification });
-  const suspendForBudget = async (reason: string) => {
+  const suspendForBudget = async (reason: string): Promise<TurnResult> => {
+    // Clôture : UN message fixe (aucun appel NoTrack) AVANT la suspension, sinon le contrôle d'envoi le bloquerait.
+    // Après la suspension, le moteur ne tourne plus pour ce contact : aucune boucle de réponses gratuites possible.
+    const closing = await sendBudgetClosing();
     const r = d.suspendBudget ? await d.suspendBudget(reason) : { cancelled: 0 };
-    await d.log({ ...base, operation_id: `${d.replyId}:SUSPEND_AI_BUDGET`, action: "SUSPEND_AI_BUDGET", status: "executed", detail: { ...budgetDetail(), reason, cancelled: r.cancelled } });
+    await d.log({ ...base, operation_id: `${d.replyId}:SUSPEND_AI_BUDGET`, action: "SUSPEND_AI_BUDGET", status: "executed", detail: { ...budgetDetail(), reason, cancelled: r.cancelled, closing: closing ? "sent" : "none" } });
     await d.track("ai_call_avoided", { reason: "budget_suspended" });
-    return { outcome: "skipped" as const, text: null, plan, reason: `IA suspendue (À examiner) : ${reason}` };
+    if (closing) return { outcome: "sent", text: closing, plan, reason: `IA suspendue (À examiner) après clôture : ${reason}` };
+    return { outcome: "skipped", text: null, plan, reason: `IA suspendue (À examiner) : ${reason}` };
+  };
+  const sendBudgetClosing = async (): Promise<string | null> => {
+    const lastAi = [...s.recent].reverse().find((m) => m.role === "ai")?.text ?? null;
+    const elig = budgetClosingEligibility({
+      mode: s.mode, batchText: s.batch.map((m) => m.text).join(" "), lastAi, commercial: s.commercial,
+      offerPending: !!s.offerPending, starsOfferPlanned: !!plan.starsOffer, handoffOpen: s.handoffOpen,
+      underageHistory: s.underageHistory, refusalScope: plan.refusal?.scope ?? null, purchaseInterest: clearInterest,
+    });
+    if (!elig.ok) { await d.track("budget_closing_skipped", { reason: elig.reason }); return null; }
+    const op = `${d.replyId}:BUDGET_CLOSING`;
+    if (!(await d.reserve(op))) return null; // reprise de la même réponse : jamais un second envoi
+    const closing = pickBudgetClosing(recentAiWide);
+    try {
+      const res = await d.sendText(closing, op);
+      await d.log({ ...base, operation_id: op, action: "SEND_TEXT", status: "executed", telegram_message_id: res.message_id, detail: { text: closing, kind: "budget_closing" } });
+      await d.track("ai_call_avoided", { reason: "budget_closing" });
+      return closing;
+    } catch (e) {
+      // Propriétaire intervenu, IA suspendue entre-temps, ou échec Telegram : pas de nouvel essai, la suspension a lieu.
+      const err = e instanceof TelegramSendError ? e : null;
+      await d.log({ ...base, operation_id: op, action: "SEND_TEXT", status: isAbort(e) ? "skipped" : err && !err.definite ? "unconfirmed" : "failed", error: String((e as Error)?.message ?? e).slice(0, 300) });
+      return null;
+    }
   };
   // Intérêt clair mais aucune offre possible (délai de 24 h, catalogue vide) : la réponse du modèle reste plafonnée
   // à la limite « intérêt exprimé ». Avant, ce cas n'avait aucun plafond.

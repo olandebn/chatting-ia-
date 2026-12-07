@@ -118,12 +118,12 @@ Deno.test("contact sans intention commerciale : évocation unique, sans prix ni 
   assert(!mentionsPaidContent("et toi ta journée ?"));
 });
 
-Deno.test("budget dépassé : IA suspendue « À examiner », aucun appel IA, aucun envoi, catégorie inchangée", async () => {
+Deno.test("budget dépassé : IA suspendue « À examiner », aucun appel IA, une seule clôture fixe, catégorie inchangée", async () => {
   const { d, calls } = deps();
   const r = await runTurn(d, state("mdr ouais, et toi ta journée", { budget: over }));
-  assertEquals(r.outcome, "skipped");
+  assertEquals(r.outcome, "sent"); // un message de clôture fixe, puis silence
   assertEquals(calls.budget.length, 1);
-  assertEquals([calls.llm, calls.sent.length, calls.suspended.length, calls.refusals.length, calls.statuses.length], [0, 0, 0, 0, 0]);
+  assertEquals([calls.llm, calls.sent.length, calls.suspended.length, calls.refusals.length, calls.statuses.length], [0, 1, 0, 0, 0]);
   assert(r.reason?.includes("À examiner"));
   assert(calls.tracks.includes("ai_call_avoided:budget_suspended"));
   // Simulation : rien ne change pour le contact, l'événement est seulement journalisé.

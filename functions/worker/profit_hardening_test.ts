@@ -68,9 +68,9 @@ Deno.test("statut « Intéressé » sans intérêt dans ce message : la limite �
   const over30 = budgetDecision(ON, { calls: 30, usd: 0.018, confirmedPurchase: false, interest: true });
   const { d, calls } = deps();
   const r = await runTurn(d, state("mdr ouais grave, et toi ta journée", { commercial: INTERESTED, budget: over30 }));
-  assertEquals(r.outcome, "skipped");
+  assertEquals(r.outcome, "sent"); // clôture fixe uniquement
   assertEquals(calls.budget.length, 1);
-  assertEquals([calls.llm, calls.sent.length, calls.suspended.length], [0, 0, 0]); // « À examiner », jamais « Pas payé »
+  assertEquals([calls.llm, calls.sent.length, calls.suspended.length], [0, 1, 0]); // « À examiner », jamais « Pas payé »
   // Le même contact qui exprime un intérêt réel dans ce message : l'offre réelle part, sans appel IA.
   const { d: d2, calls: c2 } = deps({ offerText: "• Pack photos — 9 €\nhttps://exemple.test/p" });
   await runTurn(d2, state("ok je veux acheter le pack", { commercial: INTERESTED, budget: over30 }));
@@ -102,8 +102,8 @@ Deno.test("appels simultanés : le plafond est re-vérifié à la réservation, 
   // Réservation refusée (l'autre tour a pris le dernier appel) : « À examiner », rien n'est envoyé, aucun appel facturé.
   const { d: d2, calls: c2 } = deps({ llmThrows: new ContactBudgetReached("Budget IA par contact atteint : 15 appels IA sans achat (limite 15)") });
   const r2 = await runTurn(d2, state("mdr ouais, et toi ta journée", { budget: atLimit }));
-  assertEquals(r2.outcome, "skipped");
-  assertEquals([c2.budget.length, c2.sent.length, c2.llm, c2.suspended.length], [1, 0, 0, 0]);
+  assertEquals(r2.outcome, "sent"); // seule la clôture fixe part, aucun appel facturé
+  assertEquals([c2.budget.length, c2.sent.length, c2.llm, c2.suspended.length], [1, 1, 0, 0]);
   // Simulation : jamais de plafond transmis, rien ne change pour le contact.
   const { d: d3, calls: c3 } = deps();
   await runTurn(d3, state("mdr ouais, et toi ta journée", { budget: budgetDecision(SIM, { calls: 14, usd: 0.0085, confirmedPurchase: false, interest: false }) }));
