@@ -626,3 +626,13 @@ details.advanced > .adv-body { padding: 4px 14px 14px; }
 .mso-num { position: absolute; right: 4px; bottom: 4px; font-size: 11px; background: rgba(0,0,0,.55); color: #fff; border-radius: 4px; padding: 0 4px; }
 .mso-summary { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r); background: var(--surface-2, #f7f8fa); font-size: 14px; }
 @media (max-width: 560px) { .mso-grid { grid-template-columns: repeat(3, 1fr); } }
+
+/* ---------- Offre Stars : rendu « ce que verra le contact » (aperçu flouté + bouton Débloquer) ---------- */
+.mso-recap{display:grid;grid-template-columns:minmax(0,300px) minmax(0,1fr);gap:16px;align-items:start}
+@media (max-width:640px){.mso-recap{grid-template-columns:1fr}}
+.tgm{max-width:300px;padding:12px;border-radius:14px;background:linear-gradient(160deg,#c7d9b8,#a9c4a0)}
+.tgm-bubble{background:#fff;border-radius:14px 14px 14px 4px;overflow:hidden;box-shadow:0 1px 1px rgba(0,0,0,.12)}
+.tgm-img{display:block;width:100%;height:auto}
+.tgm-noimg{padding:28px 12px;text-align:center;font-size:12px;color:#6b7280;background:#f3f4f6}
+.tgm-cap{padding:8px 10px 9px;font-size:14px;line-height:1.35;color:#111}
+.tgm-btn{margin-top:4px;padding:9px 10px;border-radius:10px;text-align:center;font-size:14px;font-weight:600;color:#fff;background:rgba(40,60,40,.42)}

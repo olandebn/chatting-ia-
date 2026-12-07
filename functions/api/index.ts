@@ -1,7 +1,7 @@
 // Relais IA — actions du tableau de bord qui passent par Telegram ou le service role
 import { authUser, CORS, db, draftStore, json, loadAccount, sendBusiness, tg, cfg, setCfg, SUPABASE_URL } from "./core.ts";
 import { parseReplyId, retryBlockReason, sendValidatedDraft } from "../worker/send_state.ts";
-import { reconcileStars, sendManualStarsOffer, sendTestOffer } from "../worker/stars_db.ts";
+import { reconcileStars, saveStarsPreview, sendManualStarsOffer, sendTestOffer, starsPreviewStatus } from "../worker/stars_db.ts";
 import { saveStarsSettings, STARS_SETTINGS_COLUMNS } from "./stars_settings.ts";
 import { handleQuality } from "./quality.ts";
 import { PROFIT_COLUMNS, profitSummary, validateProfitSettings } from "./profit.ts";
@@ -359,6 +359,16 @@ Deno.serve(async (req) => {
           requestId: String(body.request_id ?? ""), confirmed: body.confirmed === true, offerId, mediaIds: offerId === null ? ids : [],
           starCount: price, title: typeof body.title === "string" ? body.title : null, description: typeof body.description === "string" ? body.description : null,
         });
+        return r.ok ? json(r) : json({ error: r.error }, r.status);
+      }
+      // ----- Telegram Stars : aperçu flouté d'une offre (fabriqué par le navigateur, contrôlé ici) -----
+      case "stars_preview_status": {
+        const r = await starsPreviewStatus(uid, Array.isArray(body.media_ids) ? body.media_ids.map(Number) : []);
+        return r.ok ? json(r) : json({ error: r.error }, r.status);
+      }
+      case "stars_preview_save": {
+        if (typeof body.jpeg !== "string" || body.jpeg.length > 40_000) return json({ error: "Aperçu invalide" }, 400);
+        const r = await saveStarsPreview(uid, Array.isArray(body.media_ids) ? body.media_ids.map(Number) : [], body.jpeg);
         return r.ok ? json(r) : json({ error: r.error }, r.status);
       }
       // ----- Telegram Stars : contact de test (un seul à la fois, administrateur uniquement) -----

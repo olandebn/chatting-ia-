@@ -58,3 +58,18 @@ Deno.test("anti double envoi : identifiant de demande stable et valide ; histori
   assertEquals(orderTimeline({ status: "delivery_failed", created_at: "t0", paid_at: "t1" }).at(-1)?.label, "Échec de livraison");
   assertEquals(orderTimeline({ status: "refunded", created_at: "t0", paid_at: "t1", refunded_at: "t3" }).at(-1)?.label, "Remboursée");
 });
+
+Deno.test("aperçu Telegram : la légende montrée dans le tableau de bord est exactement celle envoyée ; détail détruit", async () => {
+  const { offerCaptionText, previewLayout } = await import("../../pages/stars_manual_logic.js");
+  const { offerCaption } = await import("../worker/stars.ts");
+  for (const [n, p] of [[1, 35], [3, 90], [10, 500]]) {
+    const media = Array.from({ length: n }, (_, i) => ({ id: i + 1, ref: "x", kind: "photo" as const }));
+    assertEquals(offerCaptionText(n, p), offerCaption({ star_count: p, media }));
+  }
+  for (const n of [1, 2, 3, 4, 7]) {
+    const L = previewLayout(n, 0.75);
+    assert(Math.max(L.W, L.H) <= 640 && Math.min(L.W, L.H) >= 64, "dimensions acceptées par le serveur");
+    assert(L.cell <= 16, "chaque photo est réduite à 16 pixels de large au plus avant agrandissement");
+    assertEquals(L.tiles.length, Math.min(n, 4));
+  }
+});

@@ -147,7 +147,7 @@ Deno.test("1. le client accepte une offre → paiement Stars disponible (prix et
   assertEquals(paid.body.business_connection_id, "bc1");
   assertEquals(paid.body.star_count, 250);
   assertEquals((paid.body.media as unknown[]).length, 2);
-  assert(String(paid.body.caption).includes("250 ⭐") && String(paid.body.caption).includes("5 photos inédites"));
+  assert(String(paid.body.caption).includes("250 ⭐") && String(paid.body.caption).includes("photos exclusives"));
   const order = [...store.orders.values()][0];
   assertEquals(paid.body.payload, order.payload);
   assertEquals(order.status, "offered"); // rien n'est livré : Telegram garde le média flouté jusqu'au paiement

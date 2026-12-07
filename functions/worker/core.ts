@@ -10,7 +10,7 @@ import { memoryPromptLines, memoryRow, parseMemory, sameMemory, updateMemory } f
 import { budgetAllows, circuitAfter, circuitAllows, dayStartUtc, MAX_QUEUE_HOURS, parsePrice, type ProviderState, usageRow } from "./budget.ts";
 import { liveSince, type Reservation, reserveCall, settleReservation, type UsageStore } from "./reservation.ts";
 import { nextStatus, type ContactStatus } from "./commercial.ts";
-import { isAuthorizedTestChat, presentStarsOffer, type StarOffer, starsActiveFor } from "./stars.ts";
+import { isAuthorizedTestChat, presentStarsOffer, previewKey, type StarOffer, starsActiveFor } from "./stars.ts";
 import { annotateForModel } from "./truth.ts";
 import { abortError, deferWhileSending, isAbort, outboundBoundary, reconcileStale, STALE_SENDING_MS, telegramCall, type UncertainSend } from "./send_state.ts";
 import type { QueueSample } from "./queue_metrics.ts";
@@ -64,6 +64,18 @@ export async function tg(method: string, body: Record<string, unknown>, token?: 
   const j = await r.json();
   if (!j.ok) throw new Error(`Telegram ${method}: ${j.description ?? r.status}`);
   return j.result;
+}
+
+// ---------- Aperçu flouté d'une offre Stars ----------
+/**
+ * URL temporaire de l'aperçu flouté préparé pour ces photos (jamais l'original), ou null s'il n'existe pas encore.
+ * 30 jours : l'URL sert aussi d'image à l'écran de paiement Telegram, qui reste ouvrable tant que l'offre l'est.
+ */
+export function starsPreviewLookup(userId: string) {
+  return async (mediaIds: number[]): Promise<{ url: string } | null> => {
+    const { data, error } = await db.storage.from("relais-preview-media").createSignedUrl(previewKey(userId, mediaIds), 30 * 86400);
+    return error || !data?.signedUrl ? null : { url: data.signedUrl };
+  };
 }
 
 // ---------- Utilisateur authentifié (tableau de bord) ----------
@@ -1227,6 +1239,7 @@ function buildDeps(a: Account, chat: any, mode: string, reply: { id: number; cre
       return await presentStarsOffer({
         connectionId: a.connection.id, tgChatId: chat.tg_chat_id,
         tg: async (m, b) => { await guard(); return tgStrict(m, b); },
+        previewUrl: starsPreviewLookup(a.user_id),
         async mediaUrl(ref) {
           const { data, error } = await db.storage.from("relais-preview-media").createSignedUrl(ref, 300);
           if (error || !data?.signedUrl) throw new Error("Média indisponible dans le stockage");
