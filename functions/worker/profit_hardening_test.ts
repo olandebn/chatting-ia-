@@ -67,15 +67,23 @@ Deno.test("seuils validés : 15 appels sans intérêt, 30 avec intérêt, 0,03 $
 Deno.test("statut « Intéressé » sans intérêt dans ce message : la limite élargie (30) s'applique, elle n'est pas supprimée", async () => {
   const over30 = budgetDecision(ON, { calls: 30, usd: 0.018, confirmedPurchase: false, interest: true });
   const { d, calls } = deps();
-  const r = await runTurn(d, state("mdr ouais grave", { commercial: INTERESTED, budget: over30 }));
+  const r = await runTurn(d, state("mdr ouais grave, et toi ta journée", { commercial: INTERESTED, budget: over30 }));
   assertEquals(r.outcome, "skipped");
   assertEquals(calls.budget.length, 1);
   assertEquals([calls.llm, calls.sent.length, calls.suspended.length], [0, 0, 0]); // « À examiner », jamais « Pas payé »
-  // Le même contact qui exprime un intérêt réel dans ce message : la réponse part.
-  const { d: d2, calls: c2 } = deps();
-  await runTurn(d2, state("ok je veux bien prendre le pack", { commercial: INTERESTED, budget: over30 }));
-  assertEquals(c2.budget.length, 0);
+  // Le même contact qui exprime un intérêt réel dans ce message : l'offre réelle part, sans appel IA.
+  const { d: d2, calls: c2 } = deps({ offerText: "• Pack photos — 9 €\nhttps://exemple.test/p" });
+  await runTurn(d2, state("ok je veux acheter le pack", { commercial: INTERESTED, budget: over30 }));
+  assertEquals([c2.budget.length, c2.llm], [0, 0]);
   assert(c2.sent.length === 1);
+  // Aucune offre possible (délai de 24 h, catalogue vide) : la limite « intérêt exprimé » (30) tient, plus d'appel illimité.
+  const { d: d4, calls: c4 } = deps();
+  await runTurn(d4, state("ok je veux bien prendre le pack", { commercial: INTERESTED, budget: over30 }));
+  assertEquals([c4.budget.length, c4.llm, c4.sent.length], [1, 0, 0]);
+  const under = budgetDecision(ON, { calls: 25, usd: 0.015, confirmedPurchase: false, interest: true });
+  const { d: d5, calls: c5 } = deps();
+  await runTurn(d5, state("ok je veux bien prendre le pack", { commercial: INTERESTED, budget: under }));
+  assertEquals([c5.caps, c5.sent.length], [[30], 1]);
   assert(turnShowsInterest("c'est combien ?", "price_question", false));
   assert(!turnShowsInterest("mdr ouais grave", "smalltalk", false));
   assert(!turnShowsInterest("je paie pas", "smalltalk", true)); // un refus n'est jamais un intérêt
@@ -89,16 +97,16 @@ Deno.test("appels simultanés : le plafond est re-vérifié à la réservation, 
   // Le moteur transmet le plafond seulement en mode actif, sans achat, sans intérêt exprimé dans ce message.
   const atLimit = budgetDecision(ON, { calls: 14, usd: 0.0085, confirmedPurchase: false, interest: false });
   const { d, calls } = deps();
-  await runTurn(d, state("mdr ouais", { budget: atLimit }));
+  await runTurn(d, state("mdr ouais, et toi ta journée", { budget: atLimit }));
   assertEquals(calls.caps, [15]);
   // Réservation refusée (l'autre tour a pris le dernier appel) : « À examiner », rien n'est envoyé, aucun appel facturé.
   const { d: d2, calls: c2 } = deps({ llmThrows: new ContactBudgetReached("Budget IA par contact atteint : 15 appels IA sans achat (limite 15)") });
-  const r2 = await runTurn(d2, state("mdr ouais", { budget: atLimit }));
+  const r2 = await runTurn(d2, state("mdr ouais, et toi ta journée", { budget: atLimit }));
   assertEquals(r2.outcome, "skipped");
   assertEquals([c2.budget.length, c2.sent.length, c2.llm, c2.suspended.length], [1, 0, 0, 0]);
   // Simulation : jamais de plafond transmis, rien ne change pour le contact.
   const { d: d3, calls: c3 } = deps();
-  await runTurn(d3, state("mdr ouais", { budget: budgetDecision(SIM, { calls: 14, usd: 0.0085, confirmedPurchase: false, interest: false }) }));
+  await runTurn(d3, state("mdr ouais, et toi ta journée", { budget: budgetDecision(SIM, { calls: 14, usd: 0.0085, confirmedPurchase: false, interest: false }) }));
   assertEquals(c3.caps, [null]);
   assertEquals(c3.sent.length, 1);
 });
@@ -140,7 +148,7 @@ Deno.test("suspensions préservées : un refus reste « Pas payé », ne plus co
   await runTurn(d, state("je paie pas", { budget: over }));
   assertEquals([calls.suspended.length, calls.budget.length, calls.sent.length], [1, 0, 0]);
   const { d: d2, calls: c2 } = deps();
-  await runTurn(d2, state("mdr ouais", { budget: over, commercial: { status: "DO_NOT_CONTACT", optout: true, doNotContact: true, declinedOfferIds: [] } }));
+  await runTurn(d2, state("mdr ouais, et toi ta journée", { budget: over, commercial: { status: "DO_NOT_CONTACT", optout: true, doNotContact: true, declinedOfferIds: [] } }));
   assertEquals(c2.offers, 0);
   assert(!c2.sent.some((t) => /exclusi|offre|pack|€/i.test(t)));
 });

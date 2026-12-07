@@ -67,6 +67,10 @@ export type BudgetVerdict = {
   verdict: "allow" | "simulate" | "suspend"; reason: string | null; limitCalls: number | null; limitUsd: number | null;
   /** Mode actif, sans achat, avec une limite d'appels : le plafond est re-vérifié au moment de réserver l'appel (appels simultanés). */
   enforce?: boolean;
+  /** Appels réussis depuis la dernière réactivation (pour le plafond « intérêt exprimé »). */
+  calls?: number;
+  /** Plafond d'appels d'un contact qui exprime un intérêt clair dans ce lot (limite × multiplicateur). Jamais illimité. */
+  interestLimitCalls?: number | null;
 };
 
 /** Levée quand la réservation d'un appel dépasse le plafond du contact (deux tours simultanés à la limite). Aucun appel n'est fait. */
@@ -98,13 +102,24 @@ export function budgetDecision(p: ProfitSettings, sp: ContactSpend): BudgetVerdi
   const k = sp.interest ? p.interestFactor : 1;
   const limitCalls = p.maxCalls === null || p.maxCalls <= 0 ? null : Math.round(p.maxCalls * k);
   const limitUsd = p.maxUsd === null || p.maxUsd <= 0 ? null : Math.round(p.maxUsd * k * 1e6) / 1e6;
-  const allow: BudgetVerdict = { verdict: "allow", reason: null, limitCalls, limitUsd, enforce: p.mode === "on" && !sp.confirmedPurchase && limitCalls !== null };
+  const interestLimitCalls = p.maxCalls === null || p.maxCalls <= 0 ? null : Math.round(p.maxCalls * p.interestFactor);
+  const allow: BudgetVerdict = { verdict: "allow", reason: null, limitCalls, limitUsd, enforce: p.mode === "on" && !sp.confirmedPurchase && limitCalls !== null, calls: sp.calls, interestLimitCalls };
   if (p.mode === "off" || sp.confirmedPurchase) return allow;
   let reason: string | null = null;
   if (limitCalls !== null && sp.calls >= limitCalls) reason = `${sp.calls} appels IA sans achat (limite ${limitCalls}${sp.interest ? ", intérêt exprimé" : ""})`;
   else if (limitUsd !== null && sp.usd !== null && sp.usd >= limitUsd) reason = `coût IA ${sp.usd.toFixed(4)} $ sans achat (limite ${limitUsd} $${sp.interest ? ", intérêt exprimé" : ""})`;
   if (!reason) return allow;
-  return { verdict: p.mode === "on" ? "suspend" : "simulate", reason: `Budget IA par contact atteint : ${reason}`, limitCalls, limitUsd, enforce: allow.enforce };
+  return { verdict: p.mode === "on" ? "suspend" : "simulate", reason: `Budget IA par contact atteint : ${reason}`, limitCalls, limitUsd, enforce: allow.enforce, calls: sp.calls, interestLimitCalls };
+}
+
+/**
+ * Intérêt clair dans ce lot (prix, achat) : l'offre exacte part sans appel IA. Quand aucune offre ne peut partir
+ * (délai de 24 h, catalogue vide), la réponse du modèle reste plafonnée à la limite « intérêt exprimé » (15 × 2 = 30) :
+ * avant ce correctif, ce cas n'avait aucun plafond (« c'est combien ? » répété = appels illimités).
+ */
+export function interestCap(b: BudgetVerdict | null | undefined): { cap: number | null; exceeded: boolean } {
+  if (!b?.enforce || b.interestLimitCalls == null) return { cap: null, exceeded: false };
+  return { cap: b.interestLimitCalls, exceeded: (b.calls ?? 0) >= b.interestLimitCalls };
 }
 
 // ---------- Première évocation des offres ----------
@@ -133,6 +148,34 @@ export function softOfferDue(p: ProfitSettings, c: SoftOfferCtx): boolean {
   if (c.optout || c.declined || c.underage || c.purchased || !c.offersAvailable) return false;
   if (!["ACTIVE", "INTERESTED"].includes(c.status)) return false;
   return c.contactMessages >= p.softOfferAfter;
+}
+
+/**
+ * Évocation unique, déterministe : une courte phrase fixe ajoutée à la réponse, qui ne nomme que ce qui existe.
+ * En production, la consigne donnée au modèle n'a produit aucune évocation sur 15 tentatives (le modèle l'ignorait) ;
+ * le plafond de 15 appels arrivait donc avant toute proposition. null : rien à proposer.
+ */
+export function softOfferLine(kinds: string[], recentAi: string[] = []): string | null {
+  const photo = kinds.includes("photo"), video = kinds.includes("video");
+  const what = photo && video ? "des photos et des vidéos exclusives" : video ? "des vidéos exclusives" : photo || kinds.includes("pack") ? "des photos exclusives" : null;
+  if (!what) return null;
+  const lines = [
+    `Au fait, j'ai aussi ${what} si t'es curieux 🤭`,
+    `Si un jour t'es curieux, j'ai aussi ${what} 😏`,
+    `Petit secret : j'ai aussi ${what}, si ça te tente 🤭`,
+  ];
+  const seen = recentAi.map((x) => x.toLowerCase());
+  return lines.find((l) => !seen.some((x) => x.includes(l.toLowerCase().slice(0, 30)))) ?? lines[0];
+}
+
+/** Ajoute la phrase d'évocation à la fin de la réponse, sans dépasser le nombre d'emojis autorisé. */
+export function appendSoftOffer(text: string, line: string, maxEmojis = 1): string {
+  const EMOJI = /\p{Extended_Pictographic}️?/gu;
+  const used = (text.match(EMOJI) ?? []).length;
+  const l = used >= maxEmojis ? line.replace(EMOJI, "").replace(/\s+$/, "") : line;
+  const t = text.trim();
+  const ends = /[.!?…]$/u.test(t) || /\p{Extended_Pictographic}️?$/u.test(t);
+  return `${t}${ends ? "" : "."} ${l}`.trim();
 }
 
 /** Consigne donnée au modèle pour l'évocation unique : naturelle, sans prix, sans lien, sans pression. */

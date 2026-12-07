@@ -6,7 +6,8 @@ import { COMMERCIAL_INTENTS, type IntentResult, qualityFix } from "./v4.ts";
 import { ProviderUnavailable } from "./providers.ts";
 import { type CommercialState, detectRefusal, isAckOnly, nextStatus, offerAllowed, type Refusal, refusalAck } from "./commercial.ts";
 import { classifyNoPay } from "./nopay.ts";
-import { type BudgetVerdict, ContactBudgetReached, mentionsPaidContent, type Qualification, qualifyCommercial, SOFT_OFFER_GUIDANCE, turnShowsInterest } from "./profit.ts";
+import { appendSoftOffer, type BudgetVerdict, ContactBudgetReached, interestCap, mentionsPaidContent, type Qualification, qualifyCommercial, softOfferLine, turnShowsInterest } from "./profit.ts";
+import { reactionNeedsNoReply } from "./reaction.ts";
 import { chooseStarOffer, offerSellable, offerText, type PresentResult, type StarOffer } from "./stars.ts";
 import { catalogGuidance, type OfferLink, sellableFacts } from "./offer_truth.ts";
 import { conversationFacts, type Facts, finalCheck, matchSpec, SPEC_LABEL, stripInternalNotes } from "./truth.ts";
@@ -162,6 +163,20 @@ export function decideTurn(s: TurnState): Plan {
     } else {
       plan.guidance.push("La personne a refusé une offre : accepte-le simplement, sans insister, sans reparler d'achat, de prix ni de contenu payant. Réponds seulement au reste de son message.");
     }
+    return plan;
+  }
+
+  // 3 bis. Simple réaction (« 🥰 », « ok merci », « avec plaisir ») à un message d'Elyna sans question : une personne réelle
+  // ne répond pas à chaque emoji. Aucune réponse, aucun appel IA (13 % des appels NoTrack en production, dont les boucles
+  // d'au revoir). Si l'évocation unique des contenus payants est due, elle part seule, en texte fixe, sans appel IA.
+  const lastOut0 = [...s.recent].reverse().find((m) => m.role !== "contact");
+  if (reactionNeedsNoReply(s.batch.filter((m) => m.role === "contact").map((m) => m.text), lastOut0, { offerPending: !!s.offerPending })) {
+    const softOk = s.softOffer && !vctx.underage && !cs.optout && !cs.doNotContact && !s.declined && !s.confirmedPayments.length
+      && ["neutral", "hesitant"].includes(plan.qualification);
+    const line = softOk ? softOfferLine(sellableOf(s).kinds, recentAiTexts0) : null;
+    if (line) { plan.softOffer = true; plan.fixedText = line; plan.avoidedReason = "soft_offer_fixed"; return plan; }
+    plan.skip = "Simple réaction à un message sans question : aucune réponse nécessaire";
+    plan.avoidedReason = "reaction_only";
     return plan;
   }
 
@@ -356,7 +371,8 @@ export function decideTurn(s: TurnState): Plan {
     && !s.confirmedPayments.length && ["neutral", "hesitant"].includes(plan.qualification)
     // Discussion vraiment ordinaire : jamais pendant une demande de photo, vidéo ou vocal, ni quand un repli est prévu.
     && SOFT_OFFER_INTENTS.includes(intent) && !plan.photoTalk && !plan.voiceTalk && !plan.fallback;
-  if (s.softOffer && quietTurn) { plan.softOffer = true; plan.guidance.push(SOFT_OFFER_GUIDANCE); }
+  // La phrase d'évocation est ajoutée telle quelle à la réponse (runTurn) : le modèle l'ignorait (0 sur 15 en production).
+  if (s.softOffer && quietTurn) plan.softOffer = true;
   return plan;
 }
 
@@ -487,12 +503,18 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
     await d.track("ai_call_avoided", { reason: "budget_suspended" });
     return { outcome: "skipped" as const, text: null, plan, reason: `IA suspendue (À examiner) : ${reason}` };
   };
+  // Intérêt clair mais aucune offre possible (délai de 24 h, catalogue vide) : la réponse du modèle reste plafonnée
+  // à la limite « intérêt exprimé ». Avant, ce cas n'avait aucun plafond.
+  const ic = interestCap(s.budget);
+  if (!text && clearInterest && ic.exceeded) {
+    return await suspendForBudget(`Budget IA par contact atteint : ${s.budget?.calls ?? 0} appels IA sans achat (limite ${ic.cap}, intérêt exprimé)`);
+  }
   if (!text && s.budget && s.budget.verdict !== "allow" && !clearInterest) {
     if (s.budget.verdict === "suspend") return await suspendForBudget(s.budget.reason ?? "Budget IA par contact atteint");
     await d.track("budget_would_suspend", budgetDetail()); // simulation : rien ne change pour le contact
   }
   // Mode actif : la réservation de l'appel re-vérifie le plafond du contact (deux tours simultanés ne le dépassent pas).
-  const contactCap = s.budget?.enforce && !clearInterest ? s.budget.limitCalls : null;
+  const contactCap = s.budget?.enforce ? (clearInterest ? ic.cap : s.budget.limitCalls) : null;
   // Réécritures (répétition, fausse annonce) : même plafond que le premier appel. À la limite, pas de réécriture
   // (repli ou rien) : la suspension « À examiner » se fera au tour suivant, jamais au milieu d'une réponse.
   const capOpt = contactCap !== null ? { contactCap } : undefined;
@@ -569,6 +591,11 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
       await d.track("quality_fix", { issues: fc.issues });
       text = fc.text ?? (plan.fallback ? pickFallback(plan.fallback, recentAi) : null);
     }
+  }
+  // Évocation unique des contenus payants : phrase fixe ajoutée à la fin, seulement si la réponse n'en parle pas déjà.
+  if (plan.softOffer && text && !isOffer && !plan.fixedText && !mentionsPaidContent(text)) {
+    const line = softOfferLine(sellableOf(s).kinds, recentAiWide);
+    if (line) text = appendSoftOffer(text, line, s.maxEmojis);
   }
   if (!text && !media) return { outcome: "nothing", text: null, plan, reason: "Aucune réponse utile" };
 

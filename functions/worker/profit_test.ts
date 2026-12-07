@@ -88,16 +88,24 @@ Deno.test("contact intéressé : jamais suspendu pour budget, la réponse part",
 });
 
 Deno.test("contact sans intention commerciale : évocation unique, sans prix ni lien, puis plus jamais", async () => {
+  const links = [{ title: "Selfie privé", price_label: "5€" }];
+  // Le modèle en parle déjà : rien n'est ajouté (pas de doublon).
   const { d, calls } = deps({ llmText: "Ah trop bien 😊 Au fait, j'ai aussi des contenus exclusifs si t'es curieux." });
-  const r = await runTurn(d, state("je rentre du taf, grosse journée", { softOffer: true }));
+  const r = await runTurn(d, state("je rentre du taf, grosse journée", { softOffer: true, offerLinks: links }));
   assertEquals(r.plan.qualification, "neutral");
   assert(r.plan.softOffer);
-  assert(calls.guidance[0].includes(SOFT_OFFER_GUIDANCE));
+  assertEquals(calls.sent, ["Ah trop bien 😊 Au fait, j'ai aussi des contenus exclusifs si t'es curieux."]);
   assert(calls.tracks.includes("soft_offer_attempt"));
-  // Sans autorisation (déjà faite, réglage coupé…) : aucune consigne commerciale.
-  const { d: d2, calls: c2 } = deps();
-  await runTurn(d2, state("je rentre du taf, grosse journée", { softOffer: false }));
-  assert(!c2.guidance[0].includes(SOFT_OFFER_GUIDANCE));
+  // Le modèle n'en parle pas (cas réel : 0 évocation sur 15 en production) : la phrase fixe est ajoutée, sans prix ni lien.
+  const { d: d1, calls: c1 } = deps({ llmText: "Ah courage 😊 Tu fais quoi ce soir ?" });
+  await runTurn(d1, state("je rentre du taf, grosse journée", { softOffer: true, offerLinks: links }));
+  assertEquals(c1.llm, 1);
+  assert(/photos exclusives/.test(c1.sent[0]) && !/\d\s?€|https?:/.test(c1.sent[0]), c1.sent[0]);
+  assert(!c1.guidance[0].includes(SOFT_OFFER_GUIDANCE)); // plus de consigne que le modèle ignorait
+  // Sans autorisation (déjà faite, réglage coupé…) : rien n'est ajouté.
+  const { d: d2, calls: c2 } = deps({ llmText: "Ah courage 😊 Tu fais quoi ce soir ?" });
+  await runTurn(d2, state("je rentre du taf, grosse journée", { softOffer: false, offerLinks: links }));
+  assertEquals(c2.sent, ["Ah courage 😊 Tu fais quoi ce soir ?"]);
   // Règle d'éligibilité : seuil de messages, une seule fois, jamais si une offre a déjà été présentée.
   const base = { contactMessages: 6, offersPresented: 0, softOfferDone: false, status: "ACTIVE", optout: false, declined: false, underage: false, purchased: false, offersAvailable: true };
   assert(softOfferDue(ON, base));
@@ -112,7 +120,7 @@ Deno.test("contact sans intention commerciale : évocation unique, sans prix ni 
 
 Deno.test("budget dépassé : IA suspendue « À examiner », aucun appel IA, aucun envoi, catégorie inchangée", async () => {
   const { d, calls } = deps();
-  const r = await runTurn(d, state("mdr ouais", { budget: over }));
+  const r = await runTurn(d, state("mdr ouais, et toi ta journée", { budget: over }));
   assertEquals(r.outcome, "skipped");
   assertEquals(calls.budget.length, 1);
   assertEquals([calls.llm, calls.sent.length, calls.suspended.length, calls.refusals.length, calls.statuses.length], [0, 0, 0, 0, 0]);
@@ -120,7 +128,7 @@ Deno.test("budget dépassé : IA suspendue « À examiner », aucun appel IA, au
   assert(calls.tracks.includes("ai_call_avoided:budget_suspended"));
   // Simulation : rien ne change pour le contact, l'événement est seulement journalisé.
   const { d: d2, calls: c2 } = deps();
-  await runTurn(d2, state("mdr ouais", { budget: overSim }));
+  await runTurn(d2, state("mdr ouais, et toi ta journée", { budget: overSim }));
   assertEquals([c2.budget.length, c2.llm, c2.sent.length], [0, 1, 1]);
   assert(c2.tracks.includes("budget_would_suspend"));
   // Mode off : aucune décision ; limite en dollars seule.
