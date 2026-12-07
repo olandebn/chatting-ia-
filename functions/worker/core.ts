@@ -14,7 +14,7 @@ import { isAuthorizedTestChat, presentStarsOffer, type StarOffer, starsActiveFor
 import { annotateForModel } from "./truth.ts";
 import { abortError, deferWhileSending, isAbort, outboundBoundary, reconcileStale, STALE_SENDING_MS, telegramCall, type UncertainSend } from "./send_state.ts";
 import type { QueueSample } from "./queue_metrics.ts";
-import { budgetDecision, ContactBudgetReached, contactRankAllows, parseProfitSettings, SOFT_OFFER_MAX_ATTEMPTS, softOfferDue, softOfferSpent } from "./profit.ts";
+import { budgetDecision, ContactBudgetReached, contactRankAllows, DECLINE_EVENT_KINDS, engagementStillValid, parseProfitSettings, SOFT_OFFER_MAX_ATTEMPTS, softOfferDue, softOfferSpent } from "./profit.ts";
 import { budgetOfferEligibility, budgetOfferOperationId, budgetOfferRequest } from "./budget_offer.ts";
 
 export const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -891,7 +891,7 @@ async function loadProfit(a: Account, chat: any, st: TurnState): Promise<Pick<Tu
   const resetAt: string | null = chat.ai_budget_reset_at ?? null;
   let usageQ = db.from("ai_usage").select("estimated_usd,error_category").eq("chat_id", chat.id).eq("outcome", "ok").order("id").limit(5000);
   if (resetAt) usageQ = usageQ.gt("created_at", resetAt);
-  const [usage, contactCount, offerEv, orders, softEv, links, everPaid, engagedEv] = await Promise.all([
+  const [usage, contactCount, offerEv, orders, softEv, links, everPaid, engagedEv, declineEv] = await Promise.all([
     usageQ,
     db.from("messages").select("id", { count: "exact", head: true }).eq("chat_id", chat.id).eq("role", "contact"),
     db.from("funnel_events").select("id", { count: "exact", head: true }).eq("chat_id", chat.id).in("kind", ["offer_presented", "stars_offer_presented"]),
@@ -901,8 +901,12 @@ async function loadProfit(a: Account, chat: any, st: TurnState): Promise<Pick<Tu
     db.from("payments").select("id").eq("chat_id", chat.id).eq("status", "confirmed").limit(1).maybeSingle(),
     // Achat engagé (niveau 3) : clic sur une offre, ou demande d'achat explicite / paiement qui échoue (intention enregistrée
     // à chaque tour, y compris celui-ci). Jamais un compliment ni une simple réaction.
-    db.from("funnel_events").select("id").eq("chat_id", chat.id)
-      .or("kind.eq.link_click,and(kind.eq.intent,intent.in.(purchase_intent,payment_problem)),kind.eq.payment_problem").limit(1).maybeSingle(),
+    db.from("funnel_events").select("created_at").eq("chat_id", chat.id)
+      .or("kind.eq.link_click,and(kind.eq.intent,intent.in.(purchase_intent,payment_problem)),kind.eq.payment_problem")
+      .order("created_at", { ascending: false }).limit(1).maybeSingle(),
+    // Dernier refus (offre, commercial, arrêt) : un engagement antérieur ne compte plus.
+    db.from("funnel_events").select("created_at").eq("chat_id", chat.id).in("kind", DECLINE_EVENT_KINDS)
+      .order("created_at", { ascending: false }).limit(1).maybeSingle(),
   ]);
   if (usage.error || contactCount.error || offerEv.error || orders.error || softEv.error || links.error) {
     console.error("loadProfit", usage.error?.message ?? contactCount.error?.message ?? offerEv.error?.message ?? orders.error?.message ?? softEv.error?.message ?? links.error?.message);
@@ -918,11 +922,14 @@ async function loadProfit(a: Account, chat: any, st: TurnState): Promise<Pick<Tu
   const interest = ["INTERESTED", "OFFER_SENT"].includes(cs.status);
   // Paiement Stars commencé (Telegram a demandé la validation d'une de ses commandes) : achat engagé, même abandonné.
   const orderIds = (orders.data ?? []).map((o: any) => o.id);
-  const started = orderIds.length && !engagedEv.data
-    ? await db.from("star_payment_events").select("id").eq("kind", "pre_checkout_ok").in("order_id", orderIds).limit(1).maybeSingle()
+  const started = orderIds.length
+    ? await db.from("star_payment_events").select("created_at").eq("kind", "pre_checkout_ok").in("order_id", orderIds).order("created_at", { ascending: false }).limit(1).maybeSingle()
     : { data: null, error: null };
-  // Lecture incertaine : pas de bonus (le niveau 3 n'est jamais accordé sur une donnée manquante).
-  const engaged = !engagedEv.error && !started.error && (!!engagedEv.data || !!started.data);
+  const lastEngaged = [engagedEv.data?.created_at, started.data?.created_at].filter(Boolean).sort().pop() ?? null;
+  // Lecture incertaine : pas de bonus (le niveau 3 n'est jamais accordé sur une donnée manquante). Refus après l'engagement,
+  // refus commercial ou « ne plus contacter » : plus de bonus.
+  const engaged = !engagedEv.error && !started.error && !declineEv.error && !cs.optout && !cs.doNotContact
+    && engagementStillValid(lastEngaged, declineEv.data?.created_at ?? null);
   const offersPresented = (offerEv.count ?? 0) + (orders.data ?? []).length;
   const offersAvailable = (links.data ?? []).some((l: any) => !!l.price_label) || (!!st.starsEnabled && (st.starOffers ?? []).length > 0);
   return {

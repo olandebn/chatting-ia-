@@ -134,3 +134,14 @@ Deno.test("parcours par contact : niveau, preview, offre, commande, budget resta
   // Budget compté depuis la dernière réactivation : 2 appels après, pas 16.
   assertEquals([by.get(5)!.calls, by.get(5)!.budget_calls, by.get(5)!.budget_remaining], [16, 2, 13]);
 });
+
+Deno.test("parcours : commande commencée puis refusée → niveau 2 ou 1, jamais 3 ; la commande reste affichée « Commencée »", () => {
+  const s = profitSummary({
+    chats: [{ id: 9, title: "Contact 9", contact_status: "OFFER_DECLINED", ai_suspended: false, ai_suspended_source: null }],
+    usage: [], offeredChatIds: [9], orders: [], payments: [], manualSales: [], simulatedChatIds: [], softOfferChatIds: [],
+    limits: { maxCalls: 15, maxUsd: 0.03, interestFactor: 2, engagedFactor: 3 },
+    engagedChatIds: [], orderStartedChatIds: [9],
+  });
+  const c = s.contacts[0];
+  assertEquals([c.level, c.budget_limit, c.order_started, c.engaged], [2, 30, true, false]);
+});

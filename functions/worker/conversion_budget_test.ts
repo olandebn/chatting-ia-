@@ -6,7 +6,7 @@ import { type ActionLog, type Deps, freeCaption, runTurn, type TurnState } from 
 import { type MediaItem, validateAction } from "./actions.ts";
 import { classifyIntent } from "./v4.ts";
 import { classifyNoPay } from "./nopay.ts";
-import { budgetDecision, contactRankAllows, DEFAULT_PROFIT, interestCap, parseProfitSettings, type ProfitSettings, turnShowsEngagement } from "./profit.ts";
+import { budgetDecision, budgetSuspensionLiftable, contactRankAllows, DEFAULT_PROFIT, engagementStillValid, interestCap, parseProfitSettings, type ProfitSettings, turnShowsEngagement } from "./profit.ts";
 
 const T0 = Date.parse("2026-12-07T18:00:00Z");
 const at = (s: number) => new Date(T0 + s * 1000).toISOString();
@@ -227,4 +227,61 @@ Deno.test("appels simultanés à la limite : la réservation refuse l'appel au-d
   assert(contactRankAllows(45, 45));
   assert(!contactRankAllows(46, 45));
   assert(!contactRankAllows(16, 15));
+});
+
+Deno.test("refus d'offre après un clic : plus de bonus de 45 ; nouvelle demande d'achat explicite ensuite : bonus rendu", () => {
+  const click = "2026-12-07T10:00:00.000Z", decline = "2026-12-07T10:05:00.000Z", askAgain = "2026-12-07T11:00:00.000Z";
+  assert(engagementStillValid(click, null));                // clic, aucun refus
+  assert(!engagementStillValid(click, decline));            // clic puis « non merci »
+  assert(engagementStillValid(askAgain, decline));          // « je veux acheter » après le refus
+  assert(!engagementStillValid(null, null));                // aucun engagement
+  // Sans engagement valable, le contact retombe au niveau de son intérêt (30) ou ordinaire (15), jamais 45.
+  assertEquals(budgetDecision(ON, { calls: 0, usd: 0, confirmedPurchase: false, interest: true, engaged: engagementStillValid(click, decline) }).limitCalls, 30);
+});
+
+Deno.test("nouvelle intention d'achat explicite après un refus non définitif : offre possible et plafond 45 pour ce tour", async () => {
+  // Refus d'une offre (pas « Pas payé ») : le contact a ensuite été remis au niveau 2 (30 appels, tous consommés).
+  const budget = budgetDecision(ON, { calls: 30, usd: 0.05, confirmedPurchase: false, interest: true, engaged: false });
+  const m = mock({ offer: { text: "Pack 5 photos : 9,90 €", linkIds: [2] } });
+  const r = await runTurn(m, state("finalement je veux acheter le pack", { budget, declined: true, commercial: { status: "OFFER_DECLINED", optout: false, doNotContact: false, declinedOfferIds: [] } }));
+  assertEquals(r.outcome, "sent");
+  assertEquals(m.sent, ["Pack 5 photos : 9,90 €"]); // l'offre réelle, sans appel NoTrack
+  assertEquals(m.llmN, 0);
+  assertEquals(m.budget, []);
+  assertEquals(m.suspended, []);
+  // Sans offre possible (délai de 24 h, catalogue vide) : la réponse part au plafond de 45, jamais au-delà.
+  const m2 = mock();
+  await runTurn(m2, state("finalement je veux acheter le pack", { budget, declined: true }));
+  assertEquals(m2.caps, [45]);
+});
+
+Deno.test("aucune réactivation automatique : seul un achat confirmé lève « À examiner » ; « Pas payé » et suspensions manuelles jamais", () => {
+  assert(budgetSuspensionLiftable("budget", true));
+  assert(!budgetSuspensionLiftable("budget", false));          // nouvelle intention d'achat sans paiement : reste « À examiner »
+  assert(!budgetSuspensionLiftable("auto_refusal", true));      // « Pas payé »
+  assert(!budgetSuspensionLiftable("owner", true));             // suspension manuelle
+  assert(!budgetSuspensionLiftable("budget", true, true));      // « ne plus contacter »
+});
+
+Deno.test("réécritures : même plafond que le premier appel ; au plafond, aucune réécriture n'est faite", async () => {
+  const budget = budgetDecision(ON, { calls: 10, usd: 0.01, confirmedPurchase: false, interest: false });
+  // Le modèle répète mot pour mot un message récent : une réécriture est demandée, avec le même plafond (15).
+  const recent = [{ role: "contact" as const, text: "salut", at: at(-200) }, { role: "ai" as const, text: "Moi je suis tranquille à la maison, je regarde une série.", at: at(-100) }];
+  const answers = ["Moi je suis tranquille à la maison, je regarde une série.", "Une soirée calme, une série et un thé."];
+  let i = 0;
+  const m = mock();
+  m.llm = async (_g, o) => { m.llmN++; m.caps.push(o?.contactCap ?? null); return answers[i++] ?? null; };
+  const s = state("tu fais quoi ce soir", { budget });
+  s.recent = [...recent, ...s.batch];
+  await runTurn(m, s);
+  assertEquals(m.caps, [15, 15]);
+  // La réservation de la réécriture refuse au plafond : aucun appel facturé de plus, aucune réponse répétée envoyée.
+  const m3 = mock();
+  let n = 0;
+  m3.llm = async (_g, o) => { n++; m3.caps.push(o?.contactCap ?? null); if (n === 2) throw new (await import("./profit.ts")).ContactBudgetReached("plafond"); return answers[0]; };
+  const s3 = state("tu fais quoi ce soir", { budget });
+  s3.recent = [...recent, ...s3.batch];
+  await runTurn(m3, s3);
+  assertEquals(n, 2);
+  assert(!m3.sent.includes(answers[0]), "la réponse répétée ne part pas");
 });

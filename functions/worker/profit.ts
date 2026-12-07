@@ -144,6 +144,19 @@ const ENGAGED_INTENTS = new Set(["purchase_intent", "payment_problem"]);
 export function turnShowsEngagement(intent: string): boolean { return ENGAGED_INTENTS.has(intent); }
 
 /**
+ * Achat engagé encore valable : le dernier signal d'engagement (clic, demande d'achat, paiement commencé) est postérieur
+ * au dernier refus d'offre, refus commercial ou « ne plus contacter ». Un « non merci » après un clic retire le bonus ;
+ * une nouvelle demande d'achat explicite après ce refus le rend.
+ */
+export function engagementStillValid(lastEngagedAt: string | null | undefined, lastDeclineAt: string | null | undefined): boolean {
+  if (!lastEngagedAt) return false;
+  if (!lastDeclineAt) return true;
+  return Date.parse(lastEngagedAt) > Date.parse(lastDeclineAt);
+}
+/** Événements qui retirent le bonus d'achat engagé. */
+export const DECLINE_EVENT_KINDS = ["declined", "commercial_optout", "do_not_contact"];
+
+/**
  * Intérêt clair dans ce lot (prix, achat) : l'offre exacte part sans appel IA. Quand aucune offre ne peut partir
  * (délai de 24 h, catalogue vide), la réponse du modèle reste plafonnée à la limite « intérêt exprimé » (15 × 2 = 30) :
  * avant ce correctif, ce cas n'avait aucun plafond (« c'est combien ? » répété = appels illimités).
