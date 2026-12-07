@@ -6,6 +6,7 @@ import { type ActionLog, type Deps, freeCaption, runTurn, type TurnState } from 
 import { type MediaItem, validateAction } from "./actions.ts";
 import { classifyIntent } from "./v4.ts";
 import { classifyNoPay } from "./nopay.ts";
+import { BUDGET_CLOSINGS } from "./budget_closing.ts";
 import { budgetDecision, budgetSuspensionLiftable, contactRankAllows, DEFAULT_PROFIT, engagementStillValid, interestCap, parseProfitSettings, type ProfitSettings, turnShowsEngagement } from "./profit.ts";
 
 const T0 = Date.parse("2026-12-07T18:00:00Z");
@@ -176,7 +177,10 @@ Deno.test("commande abandonnée : niveau 3 plafonné, puis « À examiner » —
   assertEquals(budget.verdict, "suspend");
   const m = mock();
   const r = await runTurn(m, state("tu fais quoi ce soir", { budget }));
-  assertEquals(r.outcome, "skipped");
+  // Un seul message de clôture fixe (aucun appel IA), puis « À examiner ».
+  assertEquals(r.outcome, "sent");
+  assertEquals(m.sent.length, 1);
+  assert(BUDGET_CLOSINGS.includes(m.sent[0]), m.sent[0]);
   assertEquals(m.budget.length, 1);
   assert(m.budget[0].includes("achat engagé"), m.budget[0]);
   assertEquals(m.suspended, []); // pas de « Pas payé »
@@ -197,7 +201,9 @@ Deno.test("suspension budgétaire : contact ordinaire à 15 appels → « À exa
   const budget = budgetDecision(ON, { calls: 15, usd: 0.02, confirmedPurchase: false, interest: false });
   const m = mock();
   const r = await runTurn(m, state("et toi tu fais quoi", { budget }));
-  assertEquals(r.outcome, "skipped");
+  assertEquals(r.outcome, "sent"); // clôture fixe, pas de réponse du modèle
+  assertEquals(m.sent.length, 1);
+  assert(BUDGET_CLOSINGS.includes(m.sent[0]), m.sent[0]);
   assertEquals(m.budget.length, 1);
   assertEquals(m.suspended, []);
   assertEquals(m.llmN, 0);
