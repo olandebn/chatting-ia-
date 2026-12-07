@@ -7,7 +7,7 @@ import { ProviderUnavailable } from "./providers.ts";
 import { type CommercialState, detectRefusal, isAckOnly, nextStatus, offerAllowed, type Refusal, refusalAck } from "./commercial.ts";
 import { classifyNoPay } from "./nopay.ts";
 import { appendSoftOffer, type BudgetVerdict, ContactBudgetReached, interestCap, mentionsPaidContent, type Qualification, qualifyCommercial, softOfferLine, turnShowsInterest } from "./profit.ts";
-import { reactionNeedsNoReply } from "./reaction.ts";
+import { reactionNeedsNoReply, stripUnpromptedClosing, trimSystematicQuestion } from "./reaction.ts";
 import { chooseStarOffer, offerSellable, offerText, type PresentResult, type StarOffer } from "./stars.ts";
 import { catalogGuidance, type OfferLink, sellableFacts } from "./offer_truth.ts";
 import { conversationFacts, type Facts, finalCheck, matchSpec, SPEC_LABEL, stripInternalNotes } from "./truth.ts";
@@ -170,13 +170,17 @@ export function decideTurn(s: TurnState): Plan {
   // ne répond pas à chaque emoji. Aucune réponse, aucun appel IA (13 % des appels NoTrack en production, dont les boucles
   // d'au revoir). Si l'évocation unique des contenus payants est due, elle part seule, en texte fixe, sans appel IA.
   const lastOut0 = [...s.recent].reverse().find((m) => m.role !== "contact");
-  if (reactionNeedsNoReply(s.batch.filter((m) => m.role === "contact").map((m) => m.text), lastOut0, { offerPending: !!s.offerPending })) {
-    const softOk = s.softOffer && !vctx.underage && !cs.optout && !cs.doNotContact && !s.declined && !s.confirmedPayments.length
+  const noReply = reactionNeedsNoReply(s.batch.filter((m) => m.role === "contact").map((m) => m.text), lastOut0, { offerPending: !!s.offerPending });
+  if (noReply) {
+    // Jamais après un au revoir : relancer une vente sur un « bonne nuit » serait insistant.
+    const softOk = noReply === "reaction_only" && s.softOffer && !vctx.underage && !cs.optout && !cs.doNotContact && !s.declined && !s.confirmedPayments.length
       && ["neutral", "hesitant"].includes(plan.qualification);
     const line = softOk ? softOfferLine(sellableOf(s).kinds, recentAiTexts0) : null;
     if (line) { plan.softOffer = true; plan.fixedText = line; plan.avoidedReason = "soft_offer_fixed"; return plan; }
-    plan.skip = "Simple réaction à un message sans question : aucune réponse nécessaire";
-    plan.avoidedReason = "reaction_only";
+    plan.skip = noReply === "closing_courtesy"
+      ? "Politesse après un au revoir d'Elyna : la conversation est close, aucune réponse nécessaire"
+      : "Simple réaction à un message sans question : aucune réponse nécessaire";
+    plan.avoidedReason = noReply;
     return plan;
   }
 
@@ -591,6 +595,16 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
       await d.track("quality_fix", { issues: fc.issues });
       text = fc.text ?? (plan.fallback ? pickFallback(plan.fallback, recentAi) : null);
     }
+  }
+  // Naturel : pas d'au revoir non sollicité (relance des boucles de politesse) ni de question à chaque message.
+  if (text && !isOffer && !plan.fixedText) {
+    const issues: string[] = [];
+    const contactTexts = s.batch.filter((m) => m.role === "contact").map((m) => m.text);
+    const a1 = stripUnpromptedClosing(text, contactTexts);
+    if (a1 !== text) { issues.push("closing_stripped"); text = a1; }
+    const a2 = trimSystematicQuestion(text, recentAi);
+    if (a2 !== text) { issues.push("question_trimmed"); text = a2; }
+    if (issues.length) await d.track("quality_fix", { issues });
   }
   // Évocation unique des contenus payants : phrase fixe ajoutée à la fin, seulement si la réponse n'en parle pas déjà.
   if (plan.softOffer && text && !isOffer && !plan.fixedText && !mentionsPaidContent(text)) {
