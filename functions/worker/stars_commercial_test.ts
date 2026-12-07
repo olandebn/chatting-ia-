@@ -130,7 +130,9 @@ Deno.test("pack de 7 photos : facture du bot, pré-validation stricte, livraison
   assertEquals(inv.body.currency, "XTR");
   assertEquals(inv.body.prices, [{ label: "Pack Premium", amount: 190 }]);
   assert(!calls.some((c) => c.method === "sendPhoto" || c.method === "sendPaidMedia"), "aucune photo avant paiement");
-  assert(String(calls.find((c) => c.method === "sendMessage")!.body.text).includes("créatrice virtuelle"), "transparence avant la transaction");
+  // Conditions (nature virtuelle comprise) affichées une fois, sur l'écran de paiement Telegram, avant la transaction.
+  assert(String(inv.body.description).includes("créatrice virtuelle"), "transparence avant la transaction");
+  assert(!String(calls.find((c) => c.method === "sendMessage")!.body.text).includes("créatrice virtuelle"), "pas de répétition dans la discussion");
 
   // Pré-validation : montant ou devise différents → refus ; offre devenue incomplète (désactivée) → refus.
   await handlePaymentUpdate({ update_id: 1, pre_checkout_query: { id: "a", currency: "XTR", total_amount: 1, invoice_payload: payload } }, st.deps);

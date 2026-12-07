@@ -40,14 +40,44 @@ export function offerSellable(o: StarOffer): string | null {
   return null;
 }
 
-/** Texte de présentation : prix et description affichés AVANT l'achat. */
+/**
+ * Légende courte affichée dans la discussion (sous l'aperçu flouté) : ce que c'est et le prix, rien de plus.
+ * Les conditions (produit, nature des contenus, livraison) sont affichées une seule fois, sur l'écran de paiement
+ * officiel Telegram, juste avant de payer : voir invoiceDescription.
+ */
+export function offerCaption(o: Pick<StarOffer, "star_count" | "media" | "required_media">): string {
+  const n = o.required_media ?? o.media.length;
+  return n > 1
+    ? `${n} photos exclusives rien que pour les curieux 🤍\nDébloque le pack pour ${o.star_count} ⭐`
+    : `Une petite photo exclusive rien que pour les curieux 🤍\nDébloque-la pour ${o.star_count} ⭐`;
+}
+
+/** Bouton sous l'aperçu : ouvre l'écran de paiement Telegram Stars. */
+export function unlockButton(starCount: number): string {
+  return `🔓 Débloquer · ${starCount} ⭐`;
+}
+
+/**
+ * Description de l'écran de paiement (255 caractères maximum, limite Telegram). Elle porte les conditions :
+ * description du produit + conditions d'achat du compte. Si les deux ne tiennent pas, les conditions passent avant
+ * (le titre de la facture nomme déjà le produit) : elles ne sont jamais tronquées.
+ */
+export function invoiceDescription(o: Pick<StarOffer, "description">, termsLine: string | null): string {
+  const terms = (termsLine ?? "").trim().slice(0, 255);
+  const desc = o.description.trim();
+  if (!terms) return desc.slice(0, 255);
+  const both = `${desc}\n${terms}`;
+  return both.length <= 255 ? both : terms;
+}
+
+/** Texte de présentation complet (média payant natif, sans écran de facture séparé) : légende + conditions. */
 export function offerText(o: StarOffer, termsLine: string | null): string {
-  const lines = [`${o.title} — ${o.star_count} ⭐`, o.description];
-  lines.push(o.delivery === "paid_media"
-    ? `Le contenu se débloque directement ici après paiement en Telegram Stars.`
-    : `Paiement en Telegram Stars via le bouton ci-dessous ; le contenu arrive ici dès que Telegram confirme le paiement.`);
-  if (termsLine) lines.push(termsLine);
-  return lines.join("\n");
+  return [offerCaption(o), termsLine?.trim()].filter(Boolean).join("\n");
+}
+
+/** Aperçu flouté d'un ensemble de photos : chemin de stockage déterministe (photos triées), jamais l'original. */
+export function previewKey(userId: string, mediaIds: number[]): string {
+  return `stars-previews/${userId}/set-${[...new Set(mediaIds)].sort((a, b) => a - b).join("-")}.jpg`;
 }
 
 export function newPayload(): string {
@@ -94,19 +124,21 @@ export interface PresentDeps {
   setOrderMessage(orderId: string, messageId: number | null, invoiceLink: string | null): Promise<void>;
   cancelOrder(orderId: string, error: string): Promise<void>;
   mediaUrl(ref: string): Promise<string>;
+  /** Aperçu flouté déjà préparé pour ces photos (URL temporaire), ou null : le message part alors sans image. */
+  previewUrl?(mediaIds: number[]): Promise<{ url: string } | null>;
   tg(method: string, body: Record<string, unknown>): Promise<any>;
   connectionId: string; tgChatId: number;
 }
-export type PresentResult = { ok: true; orderId: string; messageId: number; text: string } | { ok: false; reason: string; alreadyOpen?: boolean };
+export type PresentResult = { ok: true; orderId: string; messageId: number; text: string; withPreview?: boolean } | { ok: false; reason: string; alreadyOpen?: boolean };
 
 export async function presentStarsOffer(d: PresentDeps, offer: StarOffer, termsLine: string | null): Promise<PresentResult> {
   const bad = offerSellable(offer);
   if (bad) return { ok: false, reason: bad };
   const order = await d.openOrder(offer, newPayload());
   if (order === "already_open") return { ok: false, reason: "Offre déjà présentée et en attente de paiement", alreadyOpen: true };
-  const text = offerText(offer, termsLine);
   try {
     if (offer.delivery === "paid_media") {
+      const text = offerText(offer, termsLine);
       const media = [];
       for (const m of offer.media) media.push({ type: m.kind, media: await d.mediaUrl(m.ref) });
       const res = await d.tg("sendPaidMedia", {
@@ -116,19 +148,30 @@ export async function presentStarsOffer(d: PresentDeps, offer: StarOffer, termsL
       await d.setOrderMessage(order.id, res.message_id, null);
       return { ok: true, orderId: order.id, messageId: res.message_id, text };
     }
+    const caption = offerCaption(offer);
+    // Aperçu flouté préparé à l'avance (jamais l'original). Une erreur de lecture de l'aperçu n'empêche pas la vente.
+    const preview = d.previewUrl ? await d.previewUrl(offer.media.map((m) => m.id)).catch(() => null) : null;
     // Pas de business_connection_id ici : le lien est créé au nom du BOT, donc les Stars sont créditées au bot
     // et Telegram envoie au bot la pré-validation puis successful_payment (preuve vérifiable côté serveur).
     // Créé au nom du compte Business, le paiement échapperait au bot (aucune mise à jour, rien dans getStarTransactions).
     const link: string = await d.tg("createInvoiceLink", {
-      title: offer.title, description: offer.description,
+      title: offer.title, description: invoiceDescription(offer, termsLine),
       payload: order.payload, currency: "XTR", prices: [{ label: offer.title, amount: offer.star_count }],
+      ...(preview ? { photo_url: preview.url } : {}),
     });
-    const res = await d.tg("sendMessage", {
-      business_connection_id: d.connectionId, chat_id: d.tgChatId, text,
-      reply_markup: { inline_keyboard: [[{ text: `Payer ${offer.star_count} ⭐`, url: link }]] },
-    });
+    const reply_markup = { inline_keyboard: [[{ text: unlockButton(offer.star_count), url: link }]] };
+    let res: any = null;
+    if (preview) {
+      try {
+        res = await d.tg("sendPhoto", { business_connection_id: d.connectionId, chat_id: d.tgChatId, photo: preview.url, caption, reply_markup, protect_content: true });
+      } catch (e) {
+        // Seul un refus explicite de Telegram (rien n'a été envoyé) autorise l'envoi du texte seul : jamais de double message.
+        if (!/Bad Request/i.test(String((e as Error).message ?? e))) throw e;
+      }
+    }
+    if (!res) res = await d.tg("sendMessage", { business_connection_id: d.connectionId, chat_id: d.tgChatId, text: caption, reply_markup });
     await d.setOrderMessage(order.id, res.message_id, link);
-    return { ok: true, orderId: order.id, messageId: res.message_id, text };
+    return { ok: true, orderId: order.id, messageId: res.message_id, text: caption, withPreview: !!res.photo };
   } catch (e) {
     // Rien n'a été présenté : l'offre ouverte est annulée pour ne pas bloquer une prochaine demande.
     await d.cancelOrder(order.id, String((e as Error).message ?? e).slice(0, 300));

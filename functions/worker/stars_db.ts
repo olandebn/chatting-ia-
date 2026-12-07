@@ -1,8 +1,9 @@
 // Relais IA V4 — branchement réel des paiements Stars (base Supabase + Telegram).
 // Utilisé par telegram-webhook. La logique de décision est dans stars.ts (testée avec des simulations).
-import { db, tg } from "./core.ts";
+import { db, starsPreviewLookup, tg } from "./core.ts";
 import { type ManualInput, type ManualResult, orderMedia, sendManualOffer } from "./stars_manual.ts";
-import { handlePaymentUpdate, manualTestSendRefusal, matchStarTransactions, presentStarsOffer, type StarOffer, type PaymentDeps, type PaymentOutcome, paymentDiagnostic, type ReconOrder, type StarTx } from "./stars.ts";
+import { base64ToBytes, previewIdsError, previewRejection } from "./stars_preview.ts";
+import { handlePaymentUpdate, manualTestSendRefusal, matchStarTransactions, presentStarsOffer, previewKey, type StarOffer, type PaymentDeps, type PaymentOutcome, paymentDiagnostic, type ReconOrder, type StarTx } from "./stars.ts";
 
 const BUCKET = "relais-preview-media";
 
@@ -237,7 +238,7 @@ export async function sendTestOffer(user_id: string, isAdmin: boolean, chatId: n
 
   let orderId: string | null = null;
   const r = await presentStarsOffer({
-    connectionId: bc!.id, tgChatId: chat!.tg_chat_id, tg,
+    connectionId: bc!.id, tgChatId: chat!.tg_chat_id, tg, previewUrl: starsPreviewLookup(user_id),
     async mediaUrl(ref) {
       const { data, error } = await db.storage.from(BUCKET).createSignedUrl(ref, 300);
       if (error || !data?.signedUrl) throw new Error("Média indisponible dans le stockage");
@@ -267,7 +268,7 @@ export async function sendTestOffer(user_id: string, isAdmin: boolean, chatId: n
     return { ok: false as const, status: 502, error: "Envoi Telegram échoué : " + r.reason };
   }
   await track(user_id, chat!.id, "stars_offer_presented", { order_id: r.orderId, offer_id: offer!.id, manual_test: true });
-  return { ok: true as const, order_id: r.orderId, telegram_message_id: r.messageId, method: offer!.delivery === "paid_media" ? "sendPaidMedia" : "createInvoiceLink + sendMessage",
+  return { ok: true as const, order_id: r.orderId, telegram_message_id: r.messageId, method: offer!.delivery === "paid_media" ? "sendPaidMedia" : r.withPreview ? "createInvoiceLink + sendPhoto (aperçu flouté)" : "createInvoiceLink + sendMessage",
     caption: r.text, star_count: offer!.star_count, chat_title: chat!.title, sent_at: new Date().toISOString() };
 }
 
@@ -318,7 +319,7 @@ export async function sendManualStarsOffer(user_id: string, chatId: number, i: M
       return data ? { id: data.id, status: data.status, tg_message_id: data.tg_message_id ?? null, star_count: data.star_count } : null;
     },
     present: {
-      tg,
+      tg, previewUrl: starsPreviewLookup(user_id),
       async mediaUrl() { throw new Error("Aucun média envoyé avant paiement"); }, // lien de facture : rien n'est montré avant paiement
       async openOrder(of, payload, f) {
         const { data, error } = await db.from("star_orders").insert({
@@ -352,4 +353,33 @@ export async function sendManualStarsOffer(user_id: string, chatId: number, i: M
       // Une suspension (« À examiner », « Pas payé ») n'est jamais levée par un envoi manuel.
     },
   }, i);
+}
+
+// ---------- Aperçu flouté (préparé dans le tableau de bord) ----------
+/** Photos du propriétaire, payantes et actives : seules celles-ci ont un aperçu de vente. */
+async function sellableIds(user_id: string, ids: number[]): Promise<boolean> {
+  const { data } = await db.from("media_items").select("id").eq("user_id", user_id).eq("tier", "paid").eq("active", true).in("id", ids);
+  return (data ?? []).length === ids.length;
+}
+
+/** Aperçu déjà prêt pour ces photos ? URL courte (10 min) pour l'afficher au propriétaire. */
+export async function starsPreviewStatus(user_id: string, ids: number[]) {
+  const bad = previewIdsError(ids);
+  if (bad) return { ok: false as const, status: 400, error: bad };
+  if (!(await sellableIds(user_id, ids))) return { ok: false as const, status: 404, error: "Photo introuvable, gratuite ou désactivée" };
+  const { data, error } = await db.storage.from(BUCKET).createSignedUrl(previewKey(user_id, ids), 600);
+  return { ok: true as const, exists: !error && !!data?.signedUrl, url: !error ? data?.signedUrl ?? null : null };
+}
+
+/** Enregistre l'aperçu flouté fabriqué par le navigateur, après contrôle (JPEG, petite taille, peu de détail). */
+export async function saveStarsPreview(user_id: string, ids: number[], base64: string) {
+  const bad = previewIdsError(ids);
+  if (bad) return { ok: false as const, status: 400, error: bad };
+  const bytes = base64ToBytes(base64);
+  const rej = bytes ? previewRejection(bytes) : "Aperçu illisible";
+  if (rej) return { ok: false as const, status: 400, error: rej };
+  if (!(await sellableIds(user_id, ids))) return { ok: false as const, status: 404, error: "Photo introuvable, gratuite ou désactivée" };
+  const { error } = await db.storage.from(BUCKET).upload(previewKey(user_id, ids), bytes!, { contentType: "image/jpeg", upsert: true });
+  if (error) return { ok: false as const, status: 502, error: "Stockage de l'aperçu impossible" };
+  return { ok: true as const };
 }

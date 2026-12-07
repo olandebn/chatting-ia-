@@ -4,6 +4,7 @@
 import { sb, q, api, fail, mediaCatalogCall } from "../core.js";
 import { $, $$, esc, icon, toast, modal, alertBox, badge } from "../ui.js";
 import { MAX_MEDIA, MAX_STARS, manualOfferDraft, newRequestId, sellablePacks, sellablePhotos } from "./stars_manual_logic.js";
+import { ensureStarsPreview, telegramPreviewMock } from "./stars_preview.js";
 
 const PACK_COLS = "id,title,description,star_count,delivery,active,archived,adult_only,required_media,star_offer_media(media_id,position)";
 
@@ -77,13 +78,20 @@ export async function openManualStarsOffer(c, onSent) {
   $("#mso-next", el).addEventListener("click", () => {
     const d = manualOfferDraft(sel, packs);
     if (!d.ok) return;
-    $("#mso-body", el).innerHTML = `${alertBox("info", `Le contact recevra un message avec le prix et un bouton <strong>« Payer ${d.price} ⭐ »</strong> (paiement Telegram).
-        Les photos restent chez toi : elles ne partent qu'après la confirmation officielle du paiement par Telegram.`)}
+    $("#mso-body", el).innerHTML = `<div class="mso-recap"><div><p class="small muted" style="margin:0 0 6px">Ce que verra le contact</p>
+        <div id="mso-mock"><p class="muted small">Préparation de l'aperçu flouté…</p></div></div><div>
+      ${alertBox("info", `Seul un aperçu flouté part maintenant. Les vraies photos restent chez toi : elles ne partent qu'après la confirmation officielle du paiement par Telegram.`)}
       <dl class="kv"><dt>Destinataire</dt><dd>${esc(c.title || "ce contact")}</dd><dt>Produit</dt><dd>${esc(d.title)}</dd>
         <dt>Photos</dt><dd>${d.count}</dd><dt>Prix</dt><dd><strong>${d.price} ⭐</strong>${d.custom ? " (personnalisé)" : ""}</dd></dl>
-      <p class="small muted" style="margin:0">L'assistant se met en pause dans cette discussion, comme quand tu réponds toi-même. Aucune relance automatique.</p>`;
+      <p class="small muted" style="margin:0">L'assistant se met en pause dans cette discussion, comme quand tu réponds toi-même. Aucune relance automatique.</p></div></div>`;
     const foot = $(".dialog-foot", el);
-    foot.innerHTML = `<button type="button" id="mso-back">Modifier</button><button type="button" class="btn-primary" id="mso-send">${icon("send")}Confirmer l'envoi</button>`;
+    foot.innerHTML = `<button type="button" id="mso-back">Modifier</button><button type="button" class="btn-primary" id="mso-send" disabled>${icon("send")}Confirmer l'envoi</button>`;
+    // Aperçu flouté préparé AVANT l'envoi (réutilisé s'il existe). En cas d'échec, l'offre part sans image.
+    const urlById = new Map(items.map((m) => [Number(m.id), m.url]));
+    ensureStarsPreview(d.mediaIds, urlById)
+      .then((url) => { if (document.contains(el)) $("#mso-mock", el).innerHTML = telegramPreviewMock(url, d.count, d.price); })
+      .catch(() => { if (document.contains(el)) $("#mso-mock", el).innerHTML = telegramPreviewMock(null, d.count, d.price); })
+      .finally(() => { const b = $("#mso-send", el); if (b) b.disabled = false; });
     // Retour : la fenêtre est rouverte (rien n'a été envoyé ; une nouvelle demande aura son propre identifiant).
     $("#mso-back", el).addEventListener("click", () => { close(); openManualStarsOffer(c, onSent); });
     let sending = false;

@@ -79,3 +79,27 @@ export function orderTimeline(o) {
   if (o.refunded_at || o.status === "refunded") steps.push({ label: "Remboursée", at: o.refunded_at, tone: "" });
   return steps;
 }
+
+/** Légende affichée au contact sous l'aperçu flouté : identique au serveur (functions/worker/stars.ts offerCaption). */
+export function offerCaptionText(count, price) {
+  return count > 1
+    ? `${count} photos exclusives rien que pour les curieux 🤍\nDébloque le pack pour ${price} ⭐`
+    : `Une petite photo exclusive rien que pour les curieux 🤍\nDébloque-la pour ${price} ⭐`;
+}
+
+/**
+ * Disposition de l'aperçu (pixels) : une photo garde son format ; un pack devient une mosaïque carrée de 2 à 4 cases.
+ * Chaque case est d'abord réduite à `cell` pixels de large : c'est ce qui détruit le détail de l'original.
+ */
+export function previewLayout(count, firstRatio = 0.75) {
+  const W = 480;
+  if (count <= 1) {
+    const H = Math.round(Math.min(640, Math.max(360, W / (firstRatio || 0.75))));
+    return { W, H, cell: 14, tiles: [{ x: 0, y: 0, w: W, h: H }] };
+  }
+  const H = 480, g = 4, half = (W - g) / 2;
+  const tiles = count === 2 ? [{ x: 0, y: 0, w: half, h: H }, { x: half + g, y: 0, w: half, h: H }]
+    : count === 3 ? [{ x: 0, y: 0, w: half, h: H }, { x: half + g, y: 0, w: half, h: half }, { x: half + g, y: half + g, w: half, h: half }]
+    : [{ x: 0, y: 0, w: half, h: half }, { x: half + g, y: 0, w: half, h: half }, { x: 0, y: half + g, w: half, h: half }, { x: half + g, y: half + g, w: half, h: half }];
+  return { W, H, cell: 10, tiles };
+}

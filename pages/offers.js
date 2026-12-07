@@ -1,8 +1,9 @@
 // Offres & paiements : vue d'ensemble, offres (Stars + liens), transactions, configuration.
 // Règle : une commande n'est « payée » que si le serveur l'a confirmée à partir d'un événement Telegram (statuts paid/delivered/delivery_failed).
-import { sb, state, q, api, fail, saveSettings, saveStarsSettingsMerged, ORDER_STATUSES, ORDER_TONES, PAID_STATUSES, isAdmin } from "../core.js";
+import { sb, state, q, api, fail, mediaCatalogCall, saveSettings, saveStarsSettingsMerged, ORDER_STATUSES, ORDER_TONES, PAID_STATUSES, isAdmin } from "../core.js";
 import { $, $$, esc, icon, toast, nf, fmtDate, pageHeader, tabs, statCard, emptyState, loadingState, errorState, alertBox, badge, segmented, bindSegmented, modal, confirmDialog, dataTable, busy } from "../ui.js";
 import { reconcileHtml } from "./conversations.js";
+import { ensureStarsPreview, telegramPreviewMock } from "./stars_preview.js";
 
 const TABS = [["apercu", "Vue d'ensemble"], ["offres", "Offres"], ["transactions", "Transactions"], ["configuration", "Configuration"]];
 const ORDER_COLS = "id,status,star_count,delivery,created_at,paid_at,telegram_payment_charge_id,tg_message_id,error,chat_id,source,title,chats(title),star_offers(title)";
@@ -132,7 +133,7 @@ async function offersTab(body) {
         { label: "Livraison", render: (o) => o.delivery === "paid_media" ? `Média payant Telegram<div class="cell-sub" style="color:var(--warn)">non vérifiable : ne peut pas être publié</div>` : "Photos livrées après paiement" },
         { label: "Photos", cls: "num", render: (o) => `${(o.star_offer_media || []).length} / ${o.required_media ?? 1}${o.adult_only ? `<div class="cell-sub">18+ : non vendu en Stars</div>` : ""}` },
         { label: "Statut", render: (o) => `<label class="switch"><input type="checkbox" data-st-active="${o.id}" ${o.active ? "checked" : ""}><span class="track"></span><span class="sr-only">Offre active</span>${o.active ? "Active" : "Inactive"}</label>` },
-        { label: "", render: (o) => `<div class="row" style="flex-wrap:nowrap;justify-content:flex-end"><button type="button" class="btn-sm" data-st-edit="${o.id}">${icon("edit")}Modifier</button><button type="button" class="btn-ghost btn-icon btn-danger" data-st-del="${o.id}" aria-label="Supprimer l'offre ${esc(o.title)}">${icon("trash")}</button></div>` },
+        { label: "", render: (o) => `<div class="row" style="flex-wrap:nowrap;justify-content:flex-end"><button type="button" class="btn-sm" data-st-preview="${o.id}" ${(o.star_offer_media || []).length ? "" : "disabled"}>${icon("eye")}Aperçu</button><button type="button" class="btn-sm" data-st-edit="${o.id}">${icon("edit")}Modifier</button><button type="button" class="btn-ghost btn-icon btn-danger" data-st-del="${o.id}" aria-label="Supprimer l'offre ${esc(o.title)}">${icon("trash")}</button></div>` },
       ] })}</section>
     <section class="card card-flush" style="margin-top:16px"><div class="panel-head" style="padding:16px 20px 0"><div><h2>Liens de vente externes</h2>
       <p>L'assistant n'utilise que ces liens, n'invente aucun prix, ne prend aucun paiement et n'insiste pas après un refus.</p></div>
@@ -183,6 +184,27 @@ async function offersTab(body) {
       });
     });
   };
+  // Aperçu flouté de l'offre : ce que verra le contact. Préparé ici une fois, puis réutilisé par chaque envoi.
+  const previewDialog = async (o) => {
+    const { el } = modal({ title: `Aperçu · ${o.title}`, sub: "Ce que verra le contact dans Telegram", body: `<div id="stp-body"><p class="muted">Préparation de l'aperçu flouté…</p></div>`,
+      foot: `<button type="button" id="stp-redo" disabled>Refaire l'aperçu</button><button type="button" class="btn-primary" data-close>Fermer</button>` });
+    let urlById = new Map();
+    const ids = (o.star_offer_media || []).slice().sort((a, b) => a.position - b.position).map((x) => Number(x.media_id))
+      .filter((id) => media.some((m) => m.id === id && m.active));
+    const show = async (force) => {
+      $("#stp-redo", el).disabled = true;
+      try {
+        if (!urlById.size) urlById = new Map(((await mediaCatalogCall({ action: "list" })).items || []).map((m) => [Number(m.id), m.url]));
+        const url = await ensureStarsPreview(ids, urlById, { force });
+        if (document.contains(el)) $("#stp-body", el).innerHTML = `${telegramPreviewMock(url, ids.length, o.star_count)}
+          <p class="hint" style="margin-top:12px">Image floutée fabriquée à partir de tes photos réduites à quelques pixels : l'original n'est jamais envoyé avant paiement. Les conditions d'achat s'affichent sur l'écran de paiement Telegram.</p>`;
+      } catch (err) { if (document.contains(el)) $("#stp-body", el).innerHTML = alertBox("err", `Aperçu indisponible : ${esc(err.message)}. L'offre partirait sans image.`); }
+      if (document.contains(el)) $("#stp-redo", el).disabled = false;
+    };
+    $("#stp-redo", el).addEventListener("click", () => show(true));
+    show(false);
+  };
+  $$("[data-st-preview]", body).forEach((b) => b.addEventListener("click", () => previewDialog(offers.find((o) => String(o.id) === b.dataset.stPreview))));
   $("#new-offer")?.addEventListener("click", () => offerForm(null));
   $$("[data-st-edit]", body).forEach((b) => b.addEventListener("click", () => offerForm(offers.find((o) => String(o.id) === b.dataset.stEdit))));
   $$("[data-st-active]", body).forEach((cb) => cb.addEventListener("change", async () => {
