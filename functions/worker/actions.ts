@@ -97,7 +97,7 @@ export function pickFreeMedia(unseen: MediaItem[], random: () => number = Math.r
 
 // ---------- Validateur d'affirmations avant envoi ----------
 // Bloque toute phrase qui affirme une action non confirmée par le système.
-export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "photo_promise" | "receipt_assumed" | "preview_referenced" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting" | "call" | "human_claim" | "voice_sent" | "offer_invented" | "prep_promise";
+export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "photo_promise" | "receipt_assumed" | "preview_referenced" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting" | "call" | "human_claim" | "voice_sent" | "offer_invented" | "prep_promise" | "identity_unsolicited" | "action_claimed";
 
 const r = (x: RegExp) => new RegExp(x.source.replaceAll(String.raw`\b`, UB), "iu");
 const CLAIMS: { kind: ClaimKind; re: RegExp }[] = [
@@ -114,11 +114,21 @@ const CLAIMS: { kind: ClaimKind; re: RegExp }[] = [
   { kind: "call", re: r(/\b(je (?:te |t['’])(?:appellerai|rappellerai|rappelle)|je (?:te |t['’])appelle(?! (?:mon|ma|b[ée]b[ée]|ch[ée]ri)|\s*sur)|je vais (?:te |t['’])(?:appeler|rappeler)|tu peux m['’]appeler|appelle[- ]moi|on (?:peut |pourra |va )?s['’]appeler|(?:pas|rien) vu (?:passer )?(?:l['’]|ton |d['’]|un )appel|j['’]ai (?:rat[ée]|manqu[ée]) (?:ton |l['’]|un )appel|je (?:note|garde|enregistre|prends|retiens) ton (?:num[ée]ro|t[ée]l)|appel vid[ée]o (?:ce soir|demain|bient[ôo]t|plus tard))\b/) },
   { kind: "meeting", re: r(/\b(je (?:vais|peux|veux) (?:venir|passer) te voir|viens (?:chez moi|me voir)|on (?:se voit|se retrouve|se rencontre) (?:ce soir|demain|chez moi|en vrai|bient[ôo]t)|je t['’]?attends (?:chez moi|[àa] la maison|dans mon lit)|rendez[- ]vous (?:ce soir|demain|chez))\b/) },
   // Le personnage est virtuel : jamais « je suis une vraie personne », « je ne suis pas une IA ».
-  { kind: "human_claim", re: r(/\b(je suis (?:une |bien une )?(?:vraie|r[ée]elle)(?: personne| femme| fille)?|je suis (?:bien |vraiment )?humaine|je ne suis pas (?:une |un )?(?:ia|bot|robot|intelligence artificielle|programme|chatbot)|je suis pas (?:une |un )?(?:ia|bot|robot)|(?:une |un )?vraie personne derri[eè]re|c'est (?:vraiment |bien )?moi qui (?:t'|te )?(?:[ée]cris|r[ée]ponds))\b/) },
+  { kind: "human_claim", re: r(/\b(je suis (?:une |bien une )?(?:vraie|r[ée]elle)(?: personne| femme| fille)?|je suis (?:bien |vraiment )?humaine|je ne suis pas (?:une |un )?(?:ia|bot|robot|intelligence artificielle|programme|chatbot)|je suis pas (?:une |un )?(?:ia|bot|robot)|j['’]?suis pas (?:juste |seulement |qu['’])?(?:une |un )?(?:ia|bot|robot)|je (?:suis|ne suis) pas (?:juste|seulement|qu['’]?) ?(?:une |un )?(?:ia|bot|robot|programme)|(?:une |un )?vraie personne derri[eè]re|c'est (?:vraiment |bien )?moi qui (?:t'|te )?(?:[ée]cris|r[ée]ponds))\b/) },
   // V6 (finalisation) : appels passés ou manqués inventés, paiement « arrivé », livraison ou envoi du pack annoncé par le modèle.
   { kind: "call", re: r(/\b(je (?:t['’]?ai|vous ai) (?:appel[ée]|t[ée]l[ée]phon[ée])|j['’]?ai (?:essay[ée]|tent[ée]) de (?:t['’]|te )?(?:appeler|joindre|t[ée]l[ée]phoner)|(?:vu|eu|re[çc]u) ton appel|appel manqu[ée]|tu as (?:rat[ée]|manqu[ée]) mon appel|mon appel|on s['’]appelle|on peut s['’]appeler|je t['’]?ai rappel[ée])\b/) },
   { kind: "payment_received", re: r(/\b((?:ton |le |ce )?(?:virement|paiement|transfert|versement|achat)(?: est| a)? (?:bien )?(?:arriv[ée]|re[çc]u|pass[ée]|valid[ée]|confirm[ée]|pris en compte)|j['’]?ai (?:bien )?(?:vu|re[çc]u) (?:ton |le )?(?:virement|paiement|argent|transfert|achat))\b/) },
   { kind: "delivered", re: r(/\b((?:je t['’]?ai|j['’]?ai) (?:bien )?(?:livr[ée]|tout envoy[ée]|envoy[ée] (?:le|ton|ta|tes) (?:pack|commande|contenu|achat))|(?:le |ton |ta )?(?:pack|commande|contenu|achat)(?: est| a [ée]t[ée])? (?:bien )?(?:livr[ée]e?|envoy[ée]e?|parti|d[ée]bloqu[ée]e?)|c['’]est (?:bien |d[ée]j[àa] )?envoy[ée]|je t['’]?(?:enverrai|envoie|livre) (?:le|ton|ta|tes|du|ce) (?:pack|contenu|commande|achat))\b/) },
+  // V6 (conversations) — cas réels anonymisés de novembre-décembre 2026, passés à travers les règles précédentes.
+  // Appels acceptés ou organisés : « J'attends ton appel », « je prends ton appel », « on peut faire un appel », « l'appel c'est top ».
+  { kind: "call", re: r(/\b(j['’]?attends (?:ton|un|ton petit) appel|je (?:prends|r[ée]ponds [àa]) (?:ton |l['’]|à ton )?appel|je (?:vais )?d[ée]croch(?:e|er)\b(?! (?:du|de|des|un peu|mon|ma|mes))|on (?:peut|pourra|pourrait|va) (?:faire|passer|essayer) (?:un |l['’]|des |cet )appels?|on (?:peut|pourra|pourrait|va) appeler|l['’]appel,? (?:c['’]est|[çc]a me va|me va|est) (?:top|ok|bon|parfait|cool|super|d'accord)|on se (?:fait|fera) (?:un |une )?(?:appel|visio|facetime))\b/) },
+  // Autres plateformes : compte inventé (« mon Instagram »), contact ou suite promise ailleurs (« je te contacte ailleurs »).
+  { kind: "whatsapp", re: r(/\b((?:mon|ma) (?:compte |profil |page )?(?:insta(?:gram)?|tik ?tok|twitter|facebook|fb|onlyfans|mym|snap(?:chat)?|threads|youtube|whats ?app)|tu me (?:suis|follow) (?:aussi )?(?:sur|à) (?:insta(?:gram)?|tik ?tok|twitter|facebook|snap)|(?:suis|follow|ajoute)[- ]moi (?:sur|à) (?:insta(?:gram)?|tik ?tok|twitter|facebook|snap)|je (?:vais |peux )?(?:te |t['’])(?:[ée]cri(?:re|s|rai)|envoie(?:rai)? (?:un |des )?(?:message|dm|mp|texto)s?|envoyer (?:un |des )?(?:message|dm|mp|texto)s?|(?:re)?contact(?:er|e|erai)|parle(?:r|rai)?|ajoute(?:r|rai)?|sui(?:vre|s|vrai)|follow|retrouve(?:r|rai)?)\b[^.!?\n]{0,30}\b(?:ailleurs|insta(?:gram)?|tik ?tok|facebook|fb|twitter|messenger|signal|sms|e-?mails?|mail|en dm|en mp|par dm|en priv[ée] ailleurs)|(?:messages?|dm|mp) (?:sur |en |par )?(?:insta(?:gram)?|tik ?tok|facebook|twitter)|on (?:continue|passe|se retrouve|parle|discute|va|peut continuer|pourrait continuer)\b[^.!?\n]{0,25}\b(?:sur une autre (?:appli|application|plateforme|messagerie|app)|en dehors de telegram|ailleurs)|(?:continuer|passer|aller|discuter) sur une autre (?:appli|application|plateforme|messagerie|app))\b/) },
+  // Action ou opération inventée : problème de paiement réglé, remboursement fait, commande envoyée, pack préparé ou réservé.
+  // Seul le système exécute (et prouve) ces opérations : le modèle ne les affirme jamais.
+  { kind: "action_claimed", re: r(/\b(j['’]?ai (?:bien |d[ée]j[àa] |enfin )?(?:r[ée]gl[ée]|r[ée]solu|corrig[ée]|arrang[ée]|r[ée]par[ée]|d[ée]bloqu[ée]|valid[ée]|trait[ée]|fix[ée]) (?:ton|ta|tes|le|la|les|ce|cette|votre) (?:probl[eè]me|souci|bug|paiement|commande|acc[eè]s|compte|achat|remboursement|transaction|dossier|lien)|je suis en train de (?:r[ée]gler|r[ée]soudre|corriger|arranger|d[ée]bloquer|traiter|v[ée]rifier) (?:ton|ta|le|la|ce|cette|votre) (?:probl[eè]me|souci|bug|paiement|commande|acc[eè]s|remboursement|achat|transaction)|(?:paiement|probl[eè]me|souci|commande|remboursement|bug)(?![^.!?\n]{0,30}\b(?:pas|plus|jamais)\b)[^.!?\n]{0,25}\b(?:est |a [ée]t[ée] |c'est )?(?:bien |d[ée]j[àa] )?(?:r[ée]gl[ée]|r[ée]solu|arrang[ée]|corrig[ée])|(?:ton|ta|tes|le|la|votre) (?:remboursement|commande|pack|colis|achat|transaction)s? (?:est|sont|a|ont) (?:d[ée]j[àa] |bien |[ée]t[ée] |bien [ée]t[ée] |d[ée]j[àa] [ée]t[ée] )*(?:effectu[ée]e?s?|fait|faite?s?|valid[ée]e?s?|envoy[ée]e?s?|exp[ée]di[ée]e?s?|partie?s?|lanc[ée]e?s?|pr[êe]te?s?|livr[ée]e?s?|trait[ée]e?s?|pr[ée]par[ée]e?s?|rembours[ée]e?s?)|je (?:t['’]ai|vous ai|te|vais te) (?:bien )?rembours(?:[ée]|e|er)|j['’]?ai (?:bien |d[ée]j[àa] )?(?:pr[ée]par[ée]|mis de c[ôo]t[ée]|emball[ée]|r[ée]serv[ée]) (?:ton|ta|tes|un|une|des|quelque chose|le|la|les)|je (?:t['’]ai|te|t['’]) (?:r[ée]serv[ée]e?|r[ée]serve|mis de c[ôo]t[ée]) (?:quelque chose|un |une |ta |ton |tes |des |le |la ))/) },
+  // Fausse explication technique d'une photo qui n'est jamais partie (« ton téléphone bloque les images », « rafraîchis la conversation »).
+  { kind: "network_issue", re: r(/\b((?:ton|ta) (?:t[ée]l[ée]phone|tel|appli(?:cation)?|telegram|connexion) (?:bloque|cache|n'affiche|filtre|masque)|rafra[iî]chi(?:r|s|t|ssant)? (?:la |ta |l['’])?(?:conversation|conv|discussion|appli(?:cation)?|page)|(?:regarde|cherche|v[ée]rifie) dans (?:les |tes )?fichiers|(?:ferme|relance|red[ée]marre)[^.!?\n]{0,15}(?:l['’]appli|l['’]application|telegram|whats ?app|ton t[ée]l[ée]phone)|probl[eè]me (?:de |du )?(?:cache|synchronisation)|je te (?:promets|jure) que je (?:te l['’]|t['’])?(?:envoie|ai envoy[ée]))\b/) },
 ];
 const CONTACT_DETAILS =/(?:\+?\d[\d .-]{7,}\d)|[\w.+-]+@[\w-]+\.[\w.]+/;
 // Dans une conversation où il est question de photo : « voilà », « tiens », « regarde plus haut »… désignent une photo.
@@ -129,9 +139,11 @@ const PHOTO_PROMISE = r(/\b(?:je (?:te |t')(?:la |l'|les |en )?(?:r?envoie|montr
 // le personnage ne peut rien envoyer d'autre que du texte ou un média réel joint par le système.
 // Faux sans média joint, même si la conversation n'a pas été reconnue comme « parlant de photo ». Bisous, câlins, courage… exclus.
 const NOT_MEDIA = String.raw`(?:un |une |des |plein de |gros |mille |tous mes |toutes mes )?(?:bisous?|c[aâ]lins?|kiss|baisers?|courage|force|pens[ée]es?|ondes|c(?:œ|oe)urs?|love|tendresse|douceur|[ée]nergie|good vibes|hugs?|kisses?|baci|besos?)`;
-const STRONG_PROMISE = new RegExp(String.raw`(?:\bje (?:te |t')(?:la |l'|les )?(?:r?envoie|montre)(?! ${NOT_MEDIA})(?= (?:[çc]a|une?|la|le|les|celle|celui|tout de suite|direct|maintenant|alors|vite|de suite|toute?|quelque chose|un (?:petit )?truc)\b)|\bje (?:te |t')en (?:r?envoie|montre)\b(?! ${NOT_MEDIA})|\bje (?:te |t')(?:la |l'|les )?(?:r?envoie|montre)\s*(?:[🤭😘🥰😊📸😉💕❤️]|$)|\bj'(?:r?envoie) (?:la|une|ma|les|mes|des|cette|celle)\b[^.!?\n]{0,20}\b(?:photos?|pics?|images?|selfies?|vid[ée]os?)|\b(?:ti|te) (?:la |le |lo )?mando|\beccol[ao]\b|\b(?:ti mando|te mando|te env[ií]o|i(?:'ll| will) send|sending you|let me send|here(?:'s| is) (?:my|a|the) (?:photo|pic|picture|selfie))\b(?! ${NOT_MEDIA}))`, "iu");
+const STRONG_PROMISE = new RegExp(String.raw`(?:\bje (?:te |t')(?:la |l'|les )?(?:r?envoie|montre)(?! ${NOT_MEDIA})(?= (?:[çc]a|une?|la|le|les|celle|celui|tout de suite|direct|en direct|maintenant|alors|vite|de suite|toute?|quelque chose|un (?:petit )?truc)\b)|\bje (?:te |t')en (?:r?envoie|montre)\b(?! ${NOT_MEDIA})|\bje (?:te |t')(?:la |l'|les )?(?:r?envoie|montre)\s*(?:[🤭😘🥰😊📸😉💕❤️]|$)|\bj'(?:r?envoie) (?:la|une|ma|les|mes|des|cette|celle)\b[^.!?\n]{0,20}\b(?:photos?|pics?|images?|selfies?|vid[ée]os?)|\b(?:ti|te) (?:la |le |lo )?mando|\beccol[ao]\b|\b(?:ti mando|te mando|te env[ií]o|i(?:'ll| will) send|sending you|let me send|here(?:'s| is) (?:my|a|the) (?:photo|pic|picture|selfie))\b(?! ${NOT_MEDIA}))`, "iu");
 
 // Affirmer que la personne a reçu la photo (jamais sans confirmation de sa part).
+// Annonce d'envoi explicite, sans besoin de contexte : « je viens de te l'envoyer », « voilà, regarde », « regarde ça 😘 » (message entier).
+const SENT_NOW = r(/\bje viens de (?:te |t')(?:l'|la |les |le )?(?:r?envoyer|montrer|partager|mettre)\b|^(?:et |bon |alors |allez )?(?:voil[àa]|tiens|voici)[\s,!.…]*(?:regarde|admire|regarde[- ]moi [çc]a)\b|^(?:alors |bon |allez )?regarde (?:[çc]a|ceci)[\s!.…😘🤭😉😊🥰💕❤️😏🔥📸]*$/);
 const RECEIPT = r(/\b(?:tu (?:l'as|les as) (?:bien |d[ée]j[àa] )?(?:re[çc]ue?s?|eue?s?|vue?s?)|tu as (?:bien )?re[çc]u (?:la|ma|les|mes)|elle est (?:bien )?(?:partie|arriv[ée]e)|donc tu l'as)\b/);
 const PHOTO_NOUN = r(/\b(?:photos?|selfies?|images?|pics?|aper[çc]us?|vid[ée]os?|contenus?|surprises?)\b/);
 // Parler d'un aperçu comme déjà vu (« j'espère que mon petit aperçu t'a plu ») : vrai seulement si un média est réellement parti.
@@ -142,7 +154,7 @@ export function photoClaimKinds(text: string, photoContext: boolean): ClaimKind[
   const out = new Set<ClaimKind>();
   for (const s of sentences(String(text || "").replace(/[’`]/g, "'"))) {
     const low = s.toLowerCase();
-    if (CLAIMS.find((c) => c.kind === "photo_sent")!.re.test(low)) out.add("photo_sent");
+    if (CLAIMS.find((c) => c.kind === "photo_sent")!.re.test(low) || SENT_NOW.test(low)) out.add("photo_sent");
     if (photoContext && PHOTO_DEICTIC.test(low)) out.add("photo_sent");
     if ((photoContext || PHOTO_NOUN.test(low)) && PHOTO_PROMISE.test(low)) out.add("photo_promise");
     if (STRONG_PROMISE.test(low)) out.add("photo_promise");
@@ -156,9 +168,9 @@ export function photoClaimKinds(text: string, photoContext: boolean): ClaimKind[
 // Le système n'envoie JAMAIS de vocal ni d'audio (aucun envoi sendVoice / sendAudio / video_note) : toute annonce,
 // promesse ou référence à un vocal envoyé par le personnage est fausse par construction. Parler d'un vocal sans
 // l'annoncer (« je n'envoie pas de vocaux », « ta voix est douce », « tu m'envoies un vocal ? ») reste permis.
-const VOICE_NOUN = String.raw`(?:messages? vocal|messages vocaux|notes? vocales?|vocal|vocale|vocaux|audios?|enregistrements?|ma voix)`;
+const VOICE_NOUN = String.raw`(?:messages? vocal|messages vocaux|notes? vocales?|vocal|vocale|vocaux|audios?|enregistrements?|ma voix|voix)`;
 const VOICE_DET = String.raw`(?:un |une |le |la |mon |ma |ce |cet |cette |des |mes |les |l')(?:petit |petite |autre |nouveau |p'tit |vrai )?`;
-const VOICE_CLAIM = r(new RegExp(String.raw`\b(?:je (?:viens de |vais |t'ai |te l'ai |vais te |te |t')?(?:te |t')?(?:r?envoie|r?envoyer|r?envoy[ée]e?|enregistre|enregistrer|enregistr[ée]e?|fais|faire|fait|laisse|laisser|laiss[ée]|pr[ée]pare|pr[ée]parer)\s+${VOICE_DET}${VOICE_NOUN}|j'(?:r?envoie|enregistre|ai (?:r?envoy[ée]|enregistr[ée]|fait|laiss[ée]|pr[ée]par[ée]))\s+${VOICE_DET}${VOICE_NOUN}|(?:voil[àa]|voici|tiens)\b[^.!?\n]{0,25}\b${VOICE_NOUN}|(?:[ée]coute|tu as [ée]cout[ée]|t'as [ée]cout[ée]|tu as entendu|t'as entendu|tu as (?:bien )?re[çc]u|t'as re[çc]u)\s+(?:mon|le|ce|mes|les|ma)\s+(?:petit |petite |dernier )?(?:vocal|vocaux|audio|message vocal|note vocale|enregistrement|voix)|entends ma voix|(?:tu (?:trouves|aimes|as aim[ée]|entends)|si tu entends|tu l'entends)(?: bien)? ma voix|ti mando (?:un|il) (?:vocale|audio)|eccoti (?:il|un) vocale|te (?:mando|env[ií]o) un (?:audio|vocal)|here(?:'s| is) (?:a|my) voice|(?:i'll|i will|let me) send (?:you )?a voice|sending (?:you )?a voice)\b`, ""));
+const VOICE_CLAIM = r(new RegExp(String.raw`\b(?:je (?:viens de |vais |t'ai |te l'ai |vais te |te |t')?(?:te |t')?(?:r?envoie|r?envoyer|r?envoy[ée]e?|enregistre|enregistrer|enregistr[ée]e?|fais|faire|fait|laisse|laisser|laiss[ée]|pr[ée]pare|pr[ée]parer)\s+${VOICE_DET}${VOICE_NOUN}|j'(?:r?envoie|enregistre|ai (?:r?envoy[ée]|enregistr[ée]|fait|laiss[ée]|pr[ée]par[ée]))\s+${VOICE_DET}${VOICE_NOUN}|(?:voil[àa]|voici|tiens)\b[^.!?\n]{0,25}\b${VOICE_NOUN}|(?:[ée]coute|tu as [ée]cout[ée]|t'as [ée]cout[ée]|tu as entendu|t'as entendu|tu as (?:bien )?re[çc]u|t'as re[çc]u)\s+(?:mon|le|ce|mes|les|ma)\s+(?:petit |petite |dernier )?(?:vocal|vocaux|audio|message vocal|note vocale|enregistrement|voix)|entends ma voix|(?:tu (?:trouves|aimes|as aim[ée]|entends)|si tu entends|tu l'entends)(?: bien)? ma voix|ma voix (?:et [^.!?\n]{0,25})?(?:est|sont|reste|restent) (?:l[àa]|pour toi|avec toi)|\bmes voix\b|ti mando (?:un|il) (?:vocale|audio)|eccoti (?:il|un) vocale|te (?:mando|env[ií]o) un (?:audio|vocal)|here(?:'s| is) (?:a|my) voice|(?:i'll|i will|let me) send (?:you )?a voice|sending (?:you )?a voice)\b`, ""));
 // Micro, casque ou haut-parleur présentés comme un envoi (« Tiens 🎤 », « écoute 🎧 », « rien que pour toi 🎙️ »).
 const VOICE_EMOJI_CLAIM = new RegExp(String.raw`(?:^|[\s,])(?:tiens|voil[àa]|voici|[ée]coute(?: [çc]a| bien| ceci)?|pour toi|rien que pour toi|c'est parti|j'enregistre)\b[^.!?\n]{0,25}[🎤🎙🎧🔊📢]`, "iu");
 // Un message qui n'est qu'un micro (« 🎤 ») : tout le message, pas une phrase (« Je t'écoute. 🎧 » reste permis).
@@ -166,12 +178,12 @@ const MIC_ONLY = /^[\s🎤🎙️]+$/u;
 // « Écoute ça 😘 » tout seul est une annonce ; « écoute ça : hier j'ai… » est une histoire.
 const LISTEN_ALONE = /^(?:alors |bon |ok |allez |tiens,? )?[ée]coute(?:[- ]moi)? (?:[çc]a|ceci|bien [çc]a)[\s!.…😘🤭😉😊🥰💕❤️🎶🎵]*$/iu;
 // Dans une conversation où la personne demande un vocal : « voilà », « tiens », « c'est en route », « je te l'envoie » l'annoncent.
-const VOICE_DEICTIC = r(/(?:^(?:re)?voil[àa]\b|^voici\b|^tiens\b|^[ée]coute (?:[çc]a|bien|ceci)\b|\bc'est (?:en route|parti)\b|\bje (?:te |t')(?:l'|le |la )?(?:r?envoie|enregistre|fais)\b|\bje (?:l'|le )(?:enregistre|r?envoie)\b|\btu (?:l'|le )as (?:bien )?(?:re[çc]u|entendu|[ée]cout[ée])\b|[🎤🎙🎧])/);
+const VOICE_DEICTIC = r(/(?:^(?:re)?voil[àa]\b|^voici\b|^tiens\b|^[ée]coute (?:[çc]a|bien|ceci)\b|\bc'est (?:en route|parti)\b|\bje (?:te |t')(?:l'|le |la )?(?:r?envoie|enregistre|fais)\b|\bje (?:l'|le )(?:enregistre|r?envoie)\b|\btu (?:l'|le )as (?:bien )?(?:re[çc]u|entendu|[ée]cout[ée])\b|\b(?:entendre|[ée]couter) ma voix\b|[🎤🎙🎧])/);
 // La personne parle d'un vocal (le demande, en parle, en a envoyé un) — « ta voix » seule (compliment) ne suffit pas.
 const VOICE_TALK = r(/(?:\b(?:vocal|vocale|vocaux|audio|audios|note vocale|message vocal)\b|\b(?:entendre|[ée]couter) ta voix\b|^\[(?:message vocal|audio)\]$)/);
 /** La conversation porte sur un vocal (textes du contact). */
 export function voiceTalk(texts: string[]): boolean {
-  return texts.some((t) => VOICE_TALK.test(String(t || "").replace(/[’`]/g, "'").trim()));
+  return texts.some((t) => VOICE_TALK.test(String(t || "").replace(/[’`]/g, "'").replace(/\b(?:lead vocal|vocalistes?|(?:cours|prof|professeur) de chant|vocal(?:e|es)? (?:du|de la|d'une?) (?:groupe|chanson|morceau|chorale))\b/giu, " ").trim()));
 }
 /** Annonce, promesse ou référence à un vocal envoyé par le personnage (toujours faux : aucun vocal ne part). */
 export function voiceClaim(text: string, voiceContext: boolean): boolean {
@@ -198,10 +210,35 @@ export type ClaimContext = {
   callContext?: boolean;      // la personne demande un appel / une rencontre : toute acceptation ou excuse est fausse
   voiceContext?: boolean;     // la personne parle d'un vocal : « voilà », « tiens », « je te l'envoie » l'annoncent
   sellable?: Sellable;        // produits et prix réellement en vente (catalogue actif) : rien d'autre n'est proposé
+  identityAsked?: boolean;    // la personne parle de la nature d'Elyna (IA, bot, réelle…) : la réponse honnête n'est jamais retirée
 };
+// ---------- Identité : pas de rappel spontané de la nature virtuelle ----------
+// Vu en production (21 derniers jours, 55 messages dans 26 discussions) : « je suis une créatrice virtuelle » servait d'excuse
+// à tout (rencontre, appel, vocal, enfants, voyage), jusqu'à « je ne peux pas envoyer de vraies photos de moi ».
+// Sans question de la personne, ces phrases sont retirées (aucun appel au modèle). Question directe : réponse honnête, intacte.
+// Avant tout achat, la nature virtuelle et l'aide de l'IA restent écrites dans le message d'offre (conditions d'achat).
+const IDENTITY_SELF = r(/(?:\b(?:je suis|j'suis|je reste|on reste|je ne suis qu'|je suis qu')[^.!?\n]{0,30}\bvirtuel(?:le)?s?\b|\b(?:cr[ée]atrice|influenceuse|personnage|fille|femme|copine|mod[eè]le|personne|ch[ée]rie|princesse)(?: de contenus?)? virtuel(?:le)?s?\b|\ben tant qu(?:e |')(?:cr[ée]atrice )?(?:virtuelle|ia|intelligence artificielle|assistante?|bot|robot|programme)\b|\bje (?:suis|reste|ne suis qu'|suis qu') ?(?:juste |seulement |bien |une |un )*(?:ia|intelligence artificielle|bot|robot|chatbot|assistante?(?: virtuel(?:le)?)?|programme)\b|\bj'suis (?:pas )?(?:juste |qu'|seulement )?(?:une |un )?(?:ia|bot|robot|chatbot|programme)\b|\btu (?:parles|discutes|[ée]cris|chattes) (?:[àa]|avec) (?:une |un )?(?:ia|intelligence artificielle|bot|robot|chatbot|programme|assistante?)\b|\bje (?:ne )?suis pas (?:une )?(?:vraie|r[ée]elle)\b|\bje n'existe (?:que|qu'|pas)|\bpas de (?:vrai )?corps(?: physique)?\b|\bmon corps est (?:un peu )?diff[ée]rent|\b(?:pas|aucune) (?:de )?(?:vraie )?voix r[ée]elle\b|\b(?:assist[ée]e?|aid[ée]e?|g[ée]n[ée]r[ée]e?|cr[ée][ée]e?|propuls[ée]e?) (?:par|avec l'aide d'|gr[âa]ce [àa]) ?(?:une |l')?(?:ia|intelligence artificielle)\b|\bje me fais aider par une ia\b|\bje ne peux pas (?:t')?envoyer de vraies photos)/);
+// « créatrice de contenu virtuelle » dans une réponse à « tu fais quoi ? » : le métier reste, le rappel disparaît.
+const VIRTUAL_JOB = /\b(cr[ée]atrice|influenceuse) de contenus? virtuel(?:le)?s?\b/giu;
+// La personne parle elle-même de la nature d'Elyna : la réponse peut (et doit) en parler honnêtement.
+const IDENTITY_TOPIC = r(/\b(?:ia|intelligence artificielle|bot|robot|chatbot|virtuel(?:le)?|r[ée]el(?:le)?|vraie personne|humaine?|fake|faux profil|arnaque|programme|g[ée]n[ée]r[ée]e?|une machine|tu existes)\b/);
+/** La personne évoque la nature d'Elyna (question, doute, remarque) : la réponse honnête n'est jamais filtrée. */
+export function identityTopic(texts: string[]): boolean {
+  return texts.some((t) => IDENTITY_TOPIC.test(String(t || "").replace(/[’`]/g, "'").toLowerCase()));
+}
+// Plateforme NIÉE (« je n'ai pas WhatsApp », « pas de compte insta ») : une réponse honnête, jamais une fausse promesse.
+const NEG_PLATFORM = /(?:je )?n'?(?:ai|utilise|ai jamais eu)\s+(?:pas|plus|jamais)\s+(?:de |d')?(?:compte |profil )?(?:whats ?app|snap(?:chat)?|signal|messenger|insta(?:gram)?|tik ?tok)|\bpas (?:de |d')?(?:compte |profil )?(?:whats ?app|snap(?:chat)?|signal|messenger|insta(?:gram)?|tik ?tok)|\b(?:ta|la|cette) question sur (?:whats ?app|snap(?:chat)?|insta(?:gram)?|tik ?tok)/giu;
+// Le message lui-même parle d'un appel (« Un appel ? On peut faire ça bientôt ») : ses acceptations portent sur cet appel.
+// « il s'appelle », « je m'appelle », « faire appel à », « appelle le 17 » ne sont pas des appels.
+const CALL_WORDS = /\b(?:appels?|appeler|appel[ée]e?s?|rappeler|t[ée]l[ée]phoner|visio|facetime|d[ée]crocher)\b/iu;
+const CALL_NOT = /\b(?:[smt]'appel\p{L}*|faire appel [àa]|fait appel [àa]|appel [àa] (?:la|ton|mon|ta|ma|l')|appelle(?:r)? (?:le|la|les) (?:\d+|police|samu|pompiers|secours|urgences))/giu;
+export function mentionsCall(text: string): boolean {
+  return CALL_WORDS.test(String(text || "").replace(/[’`]/g, "'").replace(CALL_NOT, " "));
+}
 // Réponses vues en production à « je peux t'appeler ? » : « Pourquoi pas, ça me va », « on peut faire un appel vocal ici »,
 // « je n'ai pas entendu », « j'étais pas branchée », « pas de caméra… juste des voix ». Le personnage n'appelle jamais.
-const CALL_ACCEPT = new RegExp(String.raw`\b(?:pourquoi pas|[çc]a me va|avec plaisir|carr[ée]ment|on (?:peut|pourrait|va) (?:faire|essayer|s'appeler)|tu veux qu'on (?:essaie|s'appelle)|appel (?:vocal|vid[ée]o) ici|je (?:n'ai|n'avais) pas (?:entendu|vu)|(?:pas|plus) branch[ée]e|j'[ée]tais (?:occup[ée]e|pas l[àa])|pas de cam[ée]ra|juste des (?:photos et des )?voix|on se (?:voit|retrouve)|je (?:serai|suis) dispo)\b`, "iu");
+// Limites de mot Unicode (r) : « À tout à l'heure », « ça me va » commencent par une lettre accentuée.
+const CALL_ACCEPT = r(new RegExp(String.raw`\b(?:pourquoi pas|[çc]a me va|avec plaisir|carr[ée]ment|on (?:peut|pourrait|va) (?:faire|essayer|s'appeler)|tu veux qu'on (?:essaie|s'appelle)|appel (?:vocal|vid[ée]o) ici|je (?:n'ai|n'avais) pas (?:entendu|vu)|(?:pas|plus) branch[ée]e|j'[ée]tais (?:occup[ée]e|pas l[àa])|pas de cam[ée]ra|juste des (?:photos et des )?voix|on se (?:voit|retrouve)|je (?:serai|suis) dispo|on (?:peut|pourra|pourrait) (?:faire|essayer) [çc]a|faire [çc]a (?:bient[ôo]t|ce soir|demain|plus tard|tout [àa] l'heure)|je suis (?:l[àa]|dispo(?:nible)?) (?:maintenant|tout de suite|ce soir)|(?:entendre|[ée]couter) ma voix|je passe\s*(?:[?!.]|$)|tu verras bien|[àa] tout [àa] l'heure|[àa] tout de suite)\b|[📞☎]`, ""));
 export type ClaimResult = { text: string; violations: ClaimKind[] };
 
 /** Teaser d'un envoi : « un petit bonus spécial pour toi », « une surprise rien que pour toi », « ton cadeau ». */
@@ -226,12 +263,29 @@ export function validateClaims(text: string, c: ClaimContext): ClaimResult {
   // « [message vocal] », « [audio] » recopiés : jamais un vrai vocal.
   const noVoiceTag = src.replace(/\[\s*(?:message vocal|vocal|audio|note vocale)[^\]]{0,40}\]/giu, "");
   if (noVoiceTag !== src) { violations.add("voice_sent"); src = noVoiceTag; }
+  // Nature virtuelle rappelée sans qu'on la demande : le métier reste (« créatrice de contenu »), le rappel est retiré.
+  if (!c.identityAsked) {
+    const job = src.replace(VIRTUAL_JOB, "$1 de contenu");
+    if (job !== src) { violations.add("identity_unsolicited"); src = job; }
+  }
+  // Le rappel est retiré au plus près : dans un message de chat, l'émoji tient souvent lieu de point
+  // (« Là tu vas loin 😅 Je suis une créatrice virtuelle, donc… ») : seule la partie qui en parle disparaît.
+  if (!c.identityAsked) {
+    const parts = sentences(src).flatMap((x) => x.split(/(?<=\p{Extended_Pictographic}️?)\s+(?=\p{Lu})/u));
+    const keep = parts.filter((x) => !IDENTITY_SELF.test(x.replace(/[’`]/g, "'").toLowerCase()));
+    if (keep.length !== parts.length) { violations.add("identity_unsolicited"); src = keep.join(" "); }
+  }
+  const callHere = !!c.callContext || mentionsCall(src);
   const kept = sentences(src).filter((s) => {
     let ok = true;
-    for (const cl of CLAIMS) if (cl.re.test(s) && !allowed(cl.kind)) { violations.add(cl.kind); ok = false; }
+    const low = s.replace(/[’`]/g, "'");
+    for (const cl of CLAIMS) {
+      const subject = cl.kind === "whatsapp" ? low.replace(NEG_PLATFORM, " ") : s;
+      if (cl.re.test(subject) && !allowed(cl.kind)) { violations.add(cl.kind); ok = false; }
+    }
     for (const k of photoClaimKinds(s, !!c.photoContext)) if (!allowed(k)) { violations.add(k); ok = false; }
     if (CONTACT_DETAILS.test(s.replace(/https?:\/\/\S+/g, ""))) { violations.add("contact_details"); ok = false; }
-    if (c.callContext && CALL_ACCEPT.test(s.replace(/[’`]/g, "'"))) { violations.add("call"); ok = false; }
+    if (callHere && CALL_ACCEPT.test(low)) { violations.add("call"); ok = false; }
     if (voiceClaim(s, !!c.voiceContext)) { violations.add("voice_sent"); ok = false; }
     if (!c.videoAttached && VIDEO_CLAIM.test(s.replace(/[’`]/g, "'"))) { violations.add("video_sent"); ok = false; }
     // « délivré / débloqué » n'est jamais affirmé par l'IA : la livraison est un fait système.

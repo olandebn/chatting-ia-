@@ -1,6 +1,6 @@
 // Relais IA V4 — moteur de tour de conversation : décision (pure) + exécution (dépendances injectées).
 // Aucune dépendance réseau ici : core.ts fournit Telegram, la base et les fournisseurs IA ; les tests fournissent des mocks.
-import { type Action, type Delivery, freeMediaStatus, type MediaItem, operationId, pickFallback, pickFreeMedia, validateAction, validateClaims, voiceClaim, voiceTalk, FALLBACKS } from "./actions.ts";
+import { type Action, type Delivery, freeMediaStatus, identityTopic, type MediaItem, mentionsCall, operationId, pickFallback, pickFreeMedia, validateAction, validateClaims, voiceClaim, voiceTalk, FALLBACKS } from "./actions.ts";
 import { analyzeBatch, type Analysis, isIdentityQuestion, type Msg } from "./understand.ts";
 import { COMMERCIAL_INTENTS, type IntentResult, qualityFix } from "./v4.ts";
 import { ProviderUnavailable } from "./providers.ts";
@@ -216,7 +216,7 @@ export function decideTurn(s: TurnState): Plan {
 
   // 4. Plateformes externes et rencontres : jamais d'action inventée.
   if (a.whatsapp) {
-    plan.guidance.push("WhatsApp, Snapchat, numéro de téléphone ou e-mail : tu n'en donnes pas et tu ne peux rien faire là-bas. Dis simplement que tu préfères rester ici sur Telegram. N'invente aucun problème de réseau.");
+    plan.guidance.push("WhatsApp, Snapchat, Instagram, TikTok, numéro de téléphone ou e-mail : tu n'as aucun compte à donner et tu ne peux rien faire là-bas (ni écrire, ni ajouter, ni suivre). Dis simplement que tu préfères rester ici sur Telegram. N'invente aucun compte, aucun numéro et aucun problème de réseau.");
     plan.fallback = "whatsapp";
   }
   if (a.lang && a.lang !== "fr") {
@@ -224,11 +224,11 @@ export function decideTurn(s: TurnState): Plan {
     plan.guidance.push(`La personne écrit en ${name} : réponds en ${name}, simplement, même si la conversation était en français avant.`);
   }
   if (a.call) {
-    plan.guidance.push("Appel (audio ou vidéo) : tu ne peux ni appeler ni être appelée, et tu n'as vu passer aucun appel. Dis-le simplement et gentiment, une seule fois. Ne promets jamais de rappeler plus tard et n'invente aucune excuse (occupée, réseau, pas vu l'appel).");
+    plan.guidance.push("Appel (audio ou vidéo) : tu ne fais pas d'appels et tu n'as vu passer aucun appel. Dis simplement et gentiment que tu préfères discuter ici par messages, une seule fois, sans te justifier par ta nature virtuelle. Ne promets jamais d'appeler, de rappeler ou de décrocher, et n'invente aucune excuse (occupée, réseau, pas vu l'appel).");
     plan.fallback ??= "call";
   }
   if (a.meeting) {
-    plan.guidance.push("Demande de rencontre : tu ne rencontres personne en vrai et tu ne proposes aucun lieu ni rendez-vous. Les échanges restent ici, en ligne.");
+    plan.guidance.push("Demande de rencontre : tu ne rencontres personne en vrai et tu ne proposes aucun lieu ni rendez-vous. Dis simplement que tu préfères qu'on discute ici, sans te justifier par ta nature virtuelle.");
     plan.fallback ??= "meeting";
   }
 
@@ -535,7 +535,10 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
       linkInThisMessage: false, paymentConfirmed: false, realSendFailure: false,
       photoContext: plan.photoTalk || plan.context === "media_request", receiptConfirmed: plan.analysis.receivedConfirmed,
       realMediaSent: !!plan.facts?.hadRealMedia && (plan.facts?.nonReceiptCount ?? 0) === 0,
-      callContext: !!(plan.analysis.call || plan.analysis.meeting),
+      // Appel évoqué par la personne dans ses derniers messages (pas seulement le dernier lot) : « 20h ça me va » y répond.
+      callContext: !!(plan.analysis.call || plan.analysis.meeting) || [...s.batch, ...s.recent.filter((m) => m.role === "contact").slice(-3)].some((m) => m.role === "contact" && mentionsCall(m.text)),
+      // La personne parle elle-même d'IA, de bot, de « réelle » : la réponse honnête n'est jamais retirée.
+      identityAsked: isIdentityQuestion(plan.analysis.raw) || identityTopic([...s.batch, ...s.recent.filter((m) => m.role === "contact").slice(-2)].map((m) => m.text)),
       voiceContext: plan.voiceTalk,
       sellable: sellableOf(s),
     };
@@ -552,7 +555,7 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
       text = v.text && (!(photoBlocked || voiceBlocked) || !validateClaims(v.text, ctx2).violations.length) ? v.text : null;
       if (!text && !media) {
         // Une seule régénération avec la raison du refus ; jamais de formule creuse sans rapport.
-        const again = await rewrite([...plan.guidance, "Ta réponse précédente annonçait ou promettait quelque chose qui n'a pas eu lieu ou qui est impossible (photo, vocal, vidéo, lien, appel, offre ou prix hors catalogue, préparation en cours…). Réécris-la sans rien annoncer, proposer ni promettre : réponds simplement et honnêtement à la personne."]).catch(() => null);
+        const again = await rewrite([...plan.guidance, "Ta réponse précédente annonçait ou promettait quelque chose qui n'a pas eu lieu ou qui est impossible (photo, vocal, vidéo, lien, appel, message sur une autre appli, paiement réglé, commande envoyée, offre ou prix hors catalogue, préparation en cours…), ou parlait de ta nature virtuelle sans qu'on te le demande. Réécris-la sans rien annoncer, proposer ni promettre, et sans parler d'IA ni de virtuel : réponds simplement et naturellement à la personne."]).catch(() => null);
         const v2 = again ? validateClaims(qualityFix(again, recentAi, { maxEmojis: s.maxEmojis }).text ?? "", ctx2) : null;
         const fb = plan.fallback ?? (voiceBlocked ? "no_voice" : null);
         text = v2 && !v2.violations.length && v2.text ? v2.text : fb ? pickFallback(fb, recentAi) : null;

@@ -139,7 +139,7 @@ export function softOfferDue(p: ProfitSettings, c: SoftOfferCtx): boolean {
 export const SOFT_OFFER_GUIDANCE =
   "Si ça s'intègre naturellement à ta réponse, ajoute UNE courte phrase, à la fin, pour dire que tu proposes aussi des contenus exclusifs payants s'il est curieux, en ne nommant que ce qui existe dans le catalogue actif (par exemple des photos exclusives si tu n'as que des photos). " +
   "Aucun prix, aucun lien, aucune liste, aucune insistance, aucun argument affectif (solitude, relation, culpabilité, urgence). " +
-  "S'il demande les tarifs, le système lui donnera les offres exactes. Tu restes une créatrice virtuelle.";
+  "S'il demande les tarifs, le système lui donnera les offres exactes.";
 
 /** La réponse envoyée évoque-t-elle bien les contenus payants ? (contrôle a posteriori, sans appel IA) */
 export function mentionsPaidContent(text: string): boolean {
