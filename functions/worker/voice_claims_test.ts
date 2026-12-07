@@ -108,6 +108,6 @@ Deno.test("réécriture honnête après un faux vocal : elle part telle quelle",
 
 Deno.test("un faux vocal juste avant : le modèle en est informé au tour suivant", async () => {
   const { d, calls } = deps(["Haha oui, et toi ta soirée ?"]);
-  await runTurn(d, state("haha ok", "Tiens 🎤"));
+  await runTurn(d, state("haha ok, et toi ta soirée", "Tiens 🎤"));
   assert(calls.guidance[0].some((g) => g.includes("il n'est jamais parti")));
 });
