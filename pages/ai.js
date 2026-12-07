@@ -393,6 +393,20 @@ async function profitSection(box) {
         { label: "Évitables", cls: "num", render: (c) => c.avoidable_calls ? `${nf.format(c.avoidable_calls)} (${usd(c.avoidable_usd)})` : "—" },
         { label: "État", render: (c) => c.buyer ? badge("Acheteur", "ok") : c.suspended === "budget" ? badge("À examiner", "info") : c.suspended ? badge("IA suspendue", "warn") : c.would_suspend ? badge("Suspendu en simulation", "info") : c.offered ? badge("Offre présentée", "") : esc(c.status) },
       ] })}</div></details>
+      <details class="advanced" open><summary>Parcours commercial par contact</summary><div class="adv-body">
+      <p class="hint">Niveau 1 : contact ordinaire · 2 : intérêt réel (limite × ${esc(String(st.savings_estimate?.limits?.interestFactor ?? 2))}) · 3 : achat engagé, après une demande d'achat explicite, un clic sur une offre ou un paiement commencé (limite × 3) · Client : sans limite. Appels comptés depuis la dernière réactivation, sur les 30 derniers jours.</p>
+      ${dataTable({ caption: "Parcours commercial par contact", empty: "Aucun contact sur la période.", rows: st.contacts.filter((c) => c.calls > 0 || c.preview_sent || c.offered || c.order_started || c.buyer).slice(0, 50), columns: [
+        { label: "Contact", render: (c) => esc(c.title || "Sans nom") },
+        { label: "Niveau", render: (c) => c.level === "client" ? badge("Client", "ok") : c.level === 3 ? badge("3 · achat engagé", "ok") : c.level === 2 ? badge("2 · intéressé", "info") : badge("1 · ordinaire", "") },
+        { label: "Appels IA", cls: "num", render: (c) => nf.format(c.budget_calls ?? c.calls) },
+        { label: "Budget restant", cls: "num", render: (c) => c.budget_limit === null || c.budget_limit === undefined ? (c.buyer ? "illimité" : "—") : `${nf.format(c.budget_remaining)} / ${nf.format(c.budget_limit)}` },
+        { label: "Intérêt réel", render: (c) => c.interest ? "Oui" : "Non" },
+        { label: "Preview", render: (c) => c.preview_sent ? "Envoyée" : "Non" },
+        { label: "Offre", render: (c) => c.offered ? "Présentée" : "Non" },
+        { label: "Commande", render: (c) => c.buyer ? "Payée" : c.order_started ? "Commencée" : "Non" },
+        { label: "Achat confirmé", render: (c) => c.buyer ? badge("Oui", "ok") : "Non" },
+        { label: "Suspension", render: (c) => c.suspended ? `${c.suspended === "budget" ? "À examiner" : c.refused ? "Pas payé" : "IA suspendue"}${c.suspension_reason ? " : " + esc(String(c.suspension_reason).slice(0, 120)) : ""}` : "—" },
+      ] })}</div></details>
       <details class="advanced"><summary>Conversations à reprendre par un humain (${nf.format((st.human_review || []).length)})</summary><div class="adv-body">
       ${dataTable({ caption: "Conversations à reprendre", empty: "Aucune conversation à reprendre.", rows: st.human_review || [], columns: [
         { label: "Contact", render: (c) => esc(c.title || "Sans nom") },
@@ -417,7 +431,8 @@ async function profitSection(box) {
           <p class="hint">Commence par la simulation : les contacts qui auraient été suspendus sont comptés ci-dessus, sans rien changer pour eux.</p></div>
         <div class="field"><label for="pf-calls">Appels IA maximum sans achat</label><input id="pf-calls" type="number" min="1" step="1" placeholder="sans limite" value="${esc(String(s.contact_max_calls ?? ""))}"></div>
         <div class="field"><label for="pf-usd">Budget IA maximum par contact ($)</label><input id="pf-usd" type="number" min="0.0001" step="any" placeholder="sans limite" value="${esc(String(s.contact_max_usd ?? ""))}"></div>
-        <div class="field"><label for="pf-factor">Multiplicateur si intérêt exprimé</label><input id="pf-factor" type="number" min="1" max="10" step="0.5" value="${esc(String(s.contact_interest_factor ?? 2))}"></div>
+        <div class="field"><label for="pf-factor">Multiplicateur si intérêt exprimé</label><input id="pf-factor" type="number" min="1" max="10" step="0.5" value="${esc(String(s.contact_interest_factor ?? 2))}">
+          <p class="hint">Achat engagé (demande d'achat explicite, clic sur une offre, paiement commencé) : limite × 3, jamais moins que ce multiplicateur.</p></div>
         <div class="field"><label class="check"><input id="pf-soft" type="checkbox" ${s.soft_offer_enabled ? "checked" : ""}> Évoquer une fois les contenus payants</label>
           <p class="hint">Une seule courte phrase, sans prix ni lien, dans une discussion ordinaire. Jamais après un refus, une demande d'arrêt, un achat, un indice de minorité ou une situation sensible. Les tarifs exacts ne partent que si le contact les demande.</p></div>
         <div class="field"><label for="pf-after">Après combien de messages du contact</label><input id="pf-after" type="number" min="2" max="100" step="1" value="${esc(String(s.soft_offer_after_messages ?? 6))}"></div>

@@ -321,6 +321,8 @@ export const FALLBACKS: Record<string, string[]> = {
   identity: ["Je suis une créatrice virtuelle, et je me fais aider par une IA pour te répondre 🙂", "Pour être transparente : je suis une créatrice virtuelle, mes réponses sont écrites avec l'aide d'une IA.", "Je suis un personnage virtuel, avec une IA qui m'aide à répondre. Ça ne m'empêche pas d'aimer discuter avec toi 🙂"],
   generic: ["Je ne suis pas sûre de t'avoir bien compris, tu parles de quoi ?"],
   photo_not_sent: ["Tu as raison, elle n'est pas partie, désolée. Je ne t'ai rien envoyé pour l'instant.", "Non, rien n'est parti de mon côté, désolée.", "Elle n'est pas partie, désolée : je ne peux pas te l'envoyer pour l'instant."],
+  // Une vraie photo est déjà partie plus tôt, mais la dernière annoncée ne l'est pas : on ne dit jamais « je ne t'ai rien envoyé ».
+  last_not_sent: ["Tu as raison, la dernière n'est pas partie, désolée.", "Celle-là n'est pas partie, désolée : je n'en ai pas d'autre pour l'instant.", "Tu as raison, celle-ci n'est pas partie, désolée."],
   // Une vraie photo est déjà partie plus tôt : on ne dit jamais « je ne t'ai rien envoyé ».
   no_other_photo: ["Je n'ai pas d'autre photo à t'envoyer pour l'instant, désolée.", "Pas d'autre photo de dispo pour l'instant, désolée.", "Là je ne peux pas t'en envoyer une autre, désolée."],
   not_received_handoff: ["Je suis désolée, ça ne marche pas comme prévu. Je préfère vérifier avant de te promettre quoi que ce soit, je reviens vers toi.", "Désolée pour ça. Je vérifie ce qui se passe de mon côté avant de te promettre quoi que ce soit."],

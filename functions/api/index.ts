@@ -248,24 +248,36 @@ Deno.serve(async (req) => {
       case "profit_stats": {
         const days = Math.min(365, Math.max(1, Number(body.days) || 30));
         const since = new Date(Date.now() - days * 864e5).toISOString();
-        const [chats, usage, events, orders, payments, manualSales] = await Promise.all([
-          readAll<any>((f, t) => db.from("chats").select("id,title,contact_status,ai_suspended,ai_suspended_source,do_not_contact,handoff_open").eq("user_id", uid).order("id").range(f, t)),
-          readAll<any>((f, t) => db.from("ai_usage").select("chat_id,estimated_usd,error_category").eq("user_id", uid).eq("outcome", "ok").gte("created_at", since).order("id").range(f, t)),
+        const [chats, usage, events, orders, payments, manualSales, previews, engagedEv, checkouts, allOrders] = await Promise.all([
+          readAll<any>((f, t) => db.from("chats").select("id,title,contact_status,ai_suspended,ai_suspended_source,ai_suspended_reason,ai_budget_reset_at,do_not_contact,handoff_open").eq("user_id", uid).order("id").range(f, t)),
+          readAll<any>((f, t) => db.from("ai_usage").select("chat_id,estimated_usd,error_category,created_at").eq("user_id", uid).eq("outcome", "ok").gte("created_at", since).order("id").range(f, t)),
           readAll<any>((f, t) => db.from("funnel_events").select("chat_id,kind").eq("user_id", uid).in("kind", ["offer_presented", "stars_offer_presented", "budget_would_suspend", "soft_offer_attempt"]).gte("created_at", since).order("id").range(f, t)),
           readAll<any>((f, t) => db.from("star_orders").select("chat_id,status,star_count").eq("user_id", uid).gte("created_at", since).order("created_at").range(f, t)),
           readAll<any>((f, t) => db.from("payments").select("chat_id,amount,currency").eq("user_id", uid).eq("status", "confirmed").gte("confirmed_at", since).order("id").range(f, t)),
           readAll<any>((f, t) => db.from("crm_manual_sales").select("chat_id,amount_cents").eq("user_id", uid).gte("created_at", since).order("created_at").range(f, t)),
+          // Parcours commercial par contact (toutes périodes) : preview envoyée, achat engagé, commande commencée.
+          readAll<any>((f, t) => db.from("media_send_history").select("contact_id").eq("user_id", uid).eq("kind", "free_preview").eq("delivery_status", "sent").order("id").range(f, t)),
+          readAll<any>((f, t) => db.from("funnel_events").select("chat_id,kind").eq("user_id", uid)
+            .or("kind.eq.link_click,and(kind.eq.intent,intent.in.(purchase_intent,payment_problem)),kind.eq.payment_problem").order("id").range(f, t)),
+          readAll<any>((f, t) => db.from("star_payment_events").select("order_id").eq("user_id", uid).eq("kind", "pre_checkout_ok").order("id").range(f, t)),
+          readAll<any>((f, t) => db.from("star_orders").select("id,chat_id").eq("user_id", uid).order("created_at").range(f, t)),
         ]);
+        const orderChat = new Map(allOrders.map((o: any) => [o.id, Number(o.chat_id)]));
+        const checkoutChats = checkouts.map((e: any) => orderChat.get(e.order_id)).filter((x: number | undefined): x is number => !!x);
+        const clickChats = engagedEv.filter((e: any) => e.kind === "link_click" && e.chat_id !== null).map((e: any) => Number(e.chat_id));
         const ids = (k: string[]) => events.filter((e: any) => k.includes(e.kind) && e.chat_id !== null).map((e: any) => Number(e.chat_id));
         // Seuils enregistrés : estimation de ce qu'ils auraient évité sur la période (lecture seule).
         const { data: ps } = await db.from("bot_settings").select("contact_max_calls,contact_max_usd,contact_interest_factor").eq("user_id", uid).maybeSingle();
-        const limits = ps ? { maxCalls: ps.contact_max_calls ?? null, maxUsd: ps.contact_max_usd === null || ps.contact_max_usd === undefined ? null : Number(ps.contact_max_usd), interestFactor: Math.max(1, Number(ps.contact_interest_factor ?? 1)) } : undefined;
+        const limits = ps ? { maxCalls: ps.contact_max_calls ?? null, maxUsd: ps.contact_max_usd === null || ps.contact_max_usd === undefined ? null : Number(ps.contact_max_usd), interestFactor: Math.max(1, Number(ps.contact_interest_factor ?? 1)), engagedFactor: 3 } : undefined;
         return json({ ok: true, days, ...profitSummary({
           chats, usage, orders, payments, manualSales,
           offeredChatIds: ids(["offer_presented", "stars_offer_presented"]),
           simulatedChatIds: ids(["budget_would_suspend"]),
           softOfferChatIds: ids(["soft_offer_attempt"]),
           limits,
+          previewChatIds: previews.filter((x: any) => x.contact_id !== null).map((x: any) => Number(x.contact_id)),
+          engagedChatIds: [...engagedEv.filter((e: any) => e.chat_id !== null).map((e: any) => Number(e.chat_id)), ...checkoutChats],
+          orderStartedChatIds: [...clickChats, ...checkoutChats],
         }) });
       }
       // ----- Telegram Stars : vérification d'un achat auprès de l'historique officiel du bot -----

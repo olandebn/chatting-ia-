@@ -6,7 +6,7 @@ import { COMMERCIAL_INTENTS, type IntentResult, qualityFix } from "./v4.ts";
 import { ProviderUnavailable } from "./providers.ts";
 import { type CommercialState, detectRefusal, isAckOnly, nextStatus, offerAllowed, type Refusal, refusalAck } from "./commercial.ts";
 import { classifyNoPay } from "./nopay.ts";
-import { appendSoftOffer, type BudgetVerdict, ContactBudgetReached, interestCap, mentionsPaidContent, type Qualification, qualifyCommercial, softOfferLine, turnShowsInterest } from "./profit.ts";
+import { appendSoftOffer, type BudgetVerdict, ContactBudgetReached, interestCap, mentionsPaidContent, type Qualification, qualifyCommercial, softOfferLine, turnShowsEngagement, turnShowsInterest } from "./profit.ts";
 import { reactionNeedsNoReply, stripUnpromptedClosing, trimSystematicQuestion } from "./reaction.ts";
 import { chooseStarOffer, offerSellable, offerText, type PresentResult, type StarOffer } from "./stars.ts";
 import { catalogGuidance, type OfferLink, sellableFacts } from "./offer_truth.ts";
@@ -309,7 +309,8 @@ export function decideTurn(s: TurnState): Plan {
     // Excuse dite une seule fois : la répéter à chaque message ressemble à une boucle.
     const alreadySorry = s.recent.some((m) => m.role === "ai" && /n'(?:était|est) pas partie|rien n'est parti/u.test(m.text));
     const sorry = (plan.honestNotSent || facts.falseClaims > 0) && !alreadySorry ? "Tu as raison, elle n'était pas partie, désolée. " : "";
-    const st = s.freeMediaEnabled ? freeMediaStatus(s.catalog, s.deliveries, kind, s.now ?? Date.now()) : null;
+    // Jamais de preview gratuite après un refus d'offre, un refus commercial ou une demande d'arrêt.
+    const st = s.freeMediaEnabled && !s.declined && !cs.optout && !cs.doNotContact ? freeMediaStatus(s.catalog, s.deliveries, kind, s.now ?? Date.now()) : null;
     const recentAiTexts = s.recent.filter((m) => m.role === "ai").map((m) => m.text.trim());
     // Précision demandée (face, miroir…) absente de TOUT le catalogue gratuit : on le dit, quelle que soit l'histoire des envois.
     const specAll = kind === "photo" && st ? matchSpec(s.catalog.filter((m) => m.tier === "free" && m.kind === "photo"), spec) : null;
@@ -334,12 +335,23 @@ export function decideTurn(s: TurnState): Plan {
         const item = pickFreeMedia(m.items, s.random ?? Math.random)!;
         plan.freeMediaRule = "sent_new";
         add({ type: kind === "photo" ? "SEND_FREE_PHOTO" : "SEND_FREE_VIDEO", media: item, caption: item.caption ?? null } as Action);
+        // Demande courte (« envoie une photo ») : légende fixe, sans appel NoTrack (légende du propriétaire, sinon une phrase
+        // courte jamais répétée). Message plus long (il dit autre chose) : le modèle écrit la légende.
+        const accepted = plan.actions.some((x) => x.type === "SEND_FREE_PHOTO" || x.type === "SEND_FREE_VIDEO");
+        const shortAsk = a.raw.trim().length <= 80 && (!a.raw.includes("?") || /photo|pic|selfie|vid[ée]o/iu.test(a.raw));
+        if (accepted && !sorry && shortAsk) {
+          plan.fixedText = freeCaption(item, recentAiTexts);
+          plan.avoidedReason = "free_media_caption";
+        }
         plan.guidance.push(`Une vraie ${kind === "photo" ? "photo" : "vidéo"} est jointe à ce message par le système : écris seulement une légende courte et naturelle (une phrase), sans la décrire en détail ni dire « je t'envoie ».`);
         if (sorry) plan.guidance.push("La photo précédente n'était jamais partie : reconnais-le en quelques mots (« celle-ci est bien partie, désolée pour tout à l'heure »), sans parler de réseau.");
       }
     } else if (kind === "photo" && (sorry || a.raw.length <= 140)) {
       // Aucune photo ne peut partir : on le dit clairement, sans promesse.
-      plan.fixedText = sorry ? pickFallback("photo_not_sent", recentAiTexts) : pickFallback(facts.hadRealMedia ? "no_other_photo" : "no_free_photo", recentAiTexts);
+      // Une vraie photo est déjà partie plus tôt : jamais « je ne t'ai rien envoyé », seulement l'excuse pour la dernière.
+      plan.fixedText = sorry
+        ? pickFallback(facts.hadRealMedia ? "last_not_sent" : "photo_not_sent", recentAiTexts)
+        : pickFallback(facts.hadRealMedia ? "no_other_photo" : "no_free_photo", recentAiTexts);
     } else {
       plan.guidance.push(kind === "video" ? "Tu n'envoies pas de vidéo ici : dis-le simplement, sans promettre." : "Aucune photo ne peut être envoyée automatiquement ici : ne dis pas que tu en envoies une et ne promets rien.");
       plan.fallback ??= kind === "video" ? "no_video" : "no_free_photo";
@@ -364,7 +376,7 @@ export function decideTurn(s: TurnState): Plan {
   plan.guidance.push(catalogGuidance(sellableOf(s)));
   plan.guidance.push("N'affirme jamais avoir envoyé une photo, une vidéo, un lien, un message ailleurs, ni avoir reçu un paiement : seul le système le fait. Ne promets jamais d'envoyer ou de renvoyer une photo. N'invente aucun problème de réseau.");
   // Secours « elle n'est pas partie » seulement s'il est vrai : photo demandée ou annoncée, et aucun vrai envoi depuis.
-  if ((facts.pendingRequest || facts.falseClaims > 0 || plan.honestNotSent) && !plan.actions.some((x) => x.type === "SEND_FREE_PHOTO")) plan.fallback ??= facts.hadRealMedia && !facts.falseClaims ? "no_other_photo" : "photo_not_sent";
+  if ((facts.pendingRequest || facts.falseClaims > 0 || plan.honestNotSent) && !plan.actions.some((x) => x.type === "SEND_FREE_PHOTO")) plan.fallback ??= facts.hadRealMedia ? (facts.falseClaims ? "last_not_sent" : "no_other_photo") : "photo_not_sent";
   // Juste après une vraie photo, « voilà », « revoilà », « tiens » seraient lus comme un nouvel envoi : contexte photo.
   const lastOutMsg = [...s.recent].reverse().find((m) => m.role !== "contact");
   if (lastOutMsg && /^\[(?:Photo envoyée|Aperçu envoyé)\]|^\[photo\]$/iu.test(lastOutMsg.text.trim())) plan.photoTalk = true;
@@ -378,6 +390,14 @@ export function decideTurn(s: TurnState): Plan {
   // La phrase d'évocation est ajoutée telle quelle à la réponse (runTurn) : le modèle l'ignorait (0 sur 15 en production).
   if (s.softOffer && quietTurn) plan.softOffer = true;
   return plan;
+}
+
+/** Légende d'une preview gratuite sans appel IA : celle du propriétaire si elle existe, sinon une courte phrase non répétée. */
+const FREE_CAPTIONS = ["Tiens, rien que pour toi 😘", "Celle-ci, je l'aime bien 🤭", "Cadeau 😏", "Pour toi 😊"];
+export function freeCaption(item: MediaItem, recentAi: string[]): string {
+  const own = String(item.caption ?? "").trim();
+  if (own) return own;
+  return FREE_CAPTIONS.find((c) => !recentAi.some((t) => t.includes(c))) ?? FREE_CAPTIONS[0];
 }
 
 // ---------- Exécution ----------
@@ -509,9 +529,11 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
   };
   // Intérêt clair mais aucune offre possible (délai de 24 h, catalogue vide) : la réponse du modèle reste plafonnée
   // à la limite « intérêt exprimé ». Avant, ce cas n'avait aucun plafond.
-  const ic = interestCap(s.budget);
+  // Achat engagé dans ce lot (« je veux acheter », « le paiement ne passe pas ») : plafond du niveau 3 (45 appels).
+  const engagedNow = clearInterest && turnShowsEngagement(plan.analysis.intent.intent);
+  const ic = interestCap(s.budget, engagedNow);
   if (!text && clearInterest && ic.exceeded) {
-    return await suspendForBudget(`Budget IA par contact atteint : ${s.budget?.calls ?? 0} appels IA sans achat (limite ${ic.cap}, intérêt exprimé)`);
+    return await suspendForBudget(`Budget IA par contact atteint : ${s.budget?.calls ?? 0} appels IA sans achat (limite ${ic.cap}, ${engagedNow || s.budget?.level === 3 ? "achat engagé" : "intérêt exprimé"})`);
   }
   if (!text && s.budget && s.budget.verdict !== "allow" && !clearInterest) {
     if (s.budget.verdict === "suspend") return await suspendForBudget(s.budget.reason ?? "Budget IA par contact atteint");

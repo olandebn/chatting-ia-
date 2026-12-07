@@ -107,3 +107,30 @@ Deno.test("économie estimée : appels après la limite, acheteurs jamais limit�
   // Sans seuils connus : pas d'estimation affichée.
   assertEquals(profitSummary({ chats: [], usage: [], offeredChatIds: [], orders: [], payments: [], manualSales: [], simulatedChatIds: [], softOfferChatIds: [] }).savings_estimate, null);
 });
+
+Deno.test("parcours par contact : niveau, preview, offre, commande, budget restant, motif de suspension", () => {
+  const chat = (id: number, over: Record<string, unknown> = {}) => ({ id, title: `Contact ${id}`, contact_status: "ACTIVE", ai_suspended: false, ai_suspended_source: null, ...over });
+  const calls = (chat_id: number, n: number, created_at = "2026-12-07T10:00:00Z") => Array.from({ length: n }, () => ({ chat_id, estimated_usd: 0.001, error_category: null, created_at }));
+  const s = profitSummary({
+    chats: [
+      chat(1),
+      chat(2, { contact_status: "INTERESTED" }),
+      chat(3, { ai_suspended: true, ai_suspended_source: "budget", ai_suspended_reason: "Budget IA par contact atteint : 45 appels IA sans achat (limite 45, achat engagé)" }),
+      chat(4, { contact_status: "CUSTOMER" }),
+      chat(5, { ai_budget_reset_at: "2026-12-07T12:00:00Z" }),
+    ],
+    usage: [...calls(1, 5), ...calls(2, 12), ...calls(3, 45), ...calls(4, 60), ...calls(5, 14), ...calls(5, 2, "2026-12-07T13:00:00Z")],
+    offeredChatIds: [2, 3], orders: [{ chat_id: 4, status: "paid", star_count: 100 }], payments: [], manualSales: [], simulatedChatIds: [], softOfferChatIds: [],
+    limits: { maxCalls: 15, maxUsd: 0.03, interestFactor: 2, engagedFactor: 3 },
+    previewChatIds: [2, 3], engagedChatIds: [3], orderStartedChatIds: [3],
+  });
+  const by = new Map(s.contacts.map((c) => [c.chat_id, c]));
+  assertEquals([by.get(1)!.level, by.get(1)!.budget_limit, by.get(1)!.budget_remaining, by.get(1)!.preview_sent], [1, 15, 10, false]);
+  assertEquals([by.get(2)!.level, by.get(2)!.budget_limit, by.get(2)!.budget_remaining, by.get(2)!.offered, by.get(2)!.preview_sent], [2, 30, 18, true, true]);
+  const c3 = by.get(3)!;
+  assertEquals([c3.level, c3.budget_limit, c3.budget_remaining, c3.order_started, c3.buyer, c3.suspended], [3, 45, 0, true, false, "budget"]);
+  assert(String(c3.suspension_reason).includes("achat engagé"));
+  assertEquals([by.get(4)!.level, by.get(4)!.budget_limit, by.get(4)!.buyer], ["client", null, true]);
+  // Budget compté depuis la dernière réactivation : 2 appels après, pas 16.
+  assertEquals([by.get(5)!.calls, by.get(5)!.budget_calls, by.get(5)!.budget_remaining], [16, 2, 13]);
+});
