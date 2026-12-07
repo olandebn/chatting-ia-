@@ -354,6 +354,59 @@ export async function viewAutomations(main) {
 
 // ---------- Rentabilité : budget IA par contact, première évocation des offres, statistiques ----------
 // Aucun chiffre inventé : seules les ventes confirmées sont des ventes ; Stars et autres devises ne sont jamais convertis.
+// ---------- Parcours commercial : tous les contacts, pagination et filtres côté serveur ----------
+const FUNNEL_LEVEL = { 1: ["1 · ordinaire", ""], 2: ["2 · intéressé", "info"], 3: ["3 · achat engagé", "ok"], client: ["Client", "ok"] };
+const usd4 = (v) => (v === null || v === undefined ? "sans tarif" : `$${Number(v).toFixed(4)}`);
+function funnelTable(box, query = { page: 1, page_size: 25, sort: "calls" }) {
+  if (!box) return;
+  const qy = { ...query };
+  const opt = (v, l, cur) => `<option value="${esc(String(v))}" ${String(cur ?? "") === String(v) ? "selected" : ""}>${esc(l)}</option>`;
+  const render = (r) => {
+    const c = r.counts;
+    box.innerHTML = `
+      <p class="hint">Niveau 1 : contact ordinaire · 2 : intérêt réel · 3 : achat engagé (demande d'achat explicite, clic sur une offre ou paiement commencé, sans refus depuis) · Client : sans limite.
+        <b>Historique</b> : tous les appels IA du contact. <b>Depuis réactivation</b> : appels comptés pour le budget actuel (tout l'historique si le contact n'a jamais été réactivé). Rien n'est remis à zéro.</p>
+      <form id="funnel-filters" class="form-grid" style="align-items:end">
+        <div class="field"><label for="fn-search">Rechercher</label><input id="fn-search" type="search" maxlength="80" placeholder="Nom ou identifiant" value="${esc(qy.search ?? "")}"></div>
+        <div class="field"><label for="fn-level">Niveau</label><select id="fn-level">${opt("", `Tous (${nf.format(c.all)})`, qy.level)}${opt(1, `1 · ordinaire (${nf.format(c.level[1])})`, qy.level)}${opt(2, `2 · intéressé (${nf.format(c.level[2])})`, qy.level)}${opt(3, `3 · achat engagé (${nf.format(c.level[3])})`, qy.level)}${opt("client", `Client (${nf.format(c.level.client)})`, qy.level)}</select></div>
+        <div class="field"><label for="fn-preview">Preview</label><select id="fn-preview">${opt("", "Toutes", qy.preview)}${opt("true", `Envoyée (${nf.format(c.preview)})`, qy.preview)}${opt("false", "Non envoyée", qy.preview)}</select></div>
+        <div class="field"><label for="fn-offered">Offre</label><select id="fn-offered">${opt("", "Toutes", qy.offered)}${opt("true", `Présentée (${nf.format(c.offered)})`, qy.offered)}${opt("false", "Non présentée", qy.offered)}</select></div>
+        <div class="field"><label for="fn-engaged">Achat engagé</label><select id="fn-engaged">${opt("", "Tous", qy.engaged)}${opt("true", `Oui (${nf.format(c.engaged)})`, qy.engaged)}${opt("false", "Non", qy.engaged)}</select></div>
+        <div class="field"><label for="fn-susp">Suspension</label><select id="fn-susp">${opt("", "Toutes", qy.suspended)}${opt("none", "IA active", qy.suspended)}${opt("any", `Suspendus (${nf.format(c.suspended)})`, qy.suspended)}${opt("budget", "À examiner", qy.suspended)}${opt("refusal", "Pas payé / refus", qy.suspended)}${opt("owner", "Suspendus à la main", qy.suspended)}</select></div>
+        <div class="field"><label for="fn-sort">Trier par</label><select id="fn-sort">${opt("calls", "Appels historiques", qy.sort)}${opt("remaining", "Appels restants", qy.sort)}${opt("recent", "Dernier appel IA", qy.sort)}${opt("name", "Nom", qy.sort)}</select></div>
+        <div class="form-actions start"><button class="btn-primary" type="submit">Filtrer</button></div>
+      </form>
+      ${c.over_limit ? `<p class="hint">${nf.format(c.over_limit)} contact(s) dépassent leur plafond actuel avec des appels faits avant l'activation des plafonds : ils passeront « À examiner » à leur prochain message, sans appel IA.</p>` : ""}
+      ${dataTable({ caption: "Parcours commercial par contact", empty: "Aucun contact ne correspond à ces filtres.", rows: r.rows, columns: [
+        { label: "Contact", render: (x) => esc(x.title || "Sans nom") },
+        { label: "Niveau", render: (x) => badge(...(FUNNEL_LEVEL[x.level] || [String(x.level), ""])) },
+        { label: "Historique", cls: "num", render: (x) => `${nf.format(x.calls_all)}<br><span class="hint">${usd4(x.usd_all)}</span>` },
+        { label: "Depuis réactivation", cls: "num", render: (x) => `${nf.format(x.calls_reset)}<br><span class="hint">${usd4(x.usd_reset)}${x.reactivated_at ? ` · depuis le ${esc(fmtDate(x.reactivated_at))}` : " · jamais réactivé"}</span>` },
+        { label: "Plafond", cls: "num", render: (x) => x.budget_limit === null ? (x.buyer ? "illimité" : "—") : nf.format(x.budget_limit) },
+        { label: "Restants", cls: "num", render: (x) => x.budget_limit === null ? "—" : `${nf.format(x.budget_remaining)}${x.over_limit ? `<br><span class="hint">dépassé de ${nf.format(x.over_limit)}</span>` : ""}` },
+        { label: "Preview", render: (x) => x.preview_sent ? "Envoyée" : "Non" },
+        { label: "Offre", render: (x) => x.offered ? "Présentée" : "Non" },
+        { label: "Commande", render: (x) => x.buyer ? "Payée" : x.order_started ? (x.engaged ? "Commencée" : "Commencée puis refusée") : "Non" },
+        { label: "Achat confirmé", render: (x) => x.buyer ? badge("Oui", "ok") : "Non" },
+        { label: "Suspension", render: (x) => x.suspended ? `${x.suspended === "budget" ? "À examiner" : x.suspended === "owner" ? "Suspendu à la main" : "Pas payé / refus"}${x.suspension_reason ? "<br><span class=\"hint\">" + esc(String(x.suspension_reason).slice(0, 140)) + "</span>" : ""}` : "—" },
+      ] })}
+      <div class="form-actions start" style="gap:8px;align-items:center">
+        <button class="btn-ghost" type="button" id="fn-prev" ${r.page <= 1 ? "disabled" : ""}>Précédent</button>
+        <span>Page ${nf.format(r.page)} / ${nf.format(r.pages)} · ${nf.format(r.total)} contact(s)</span>
+        <button class="btn-ghost" type="button" id="fn-next" ${r.page >= r.pages ? "disabled" : ""}>Suivant</button>
+      </div>`;
+    const go = (page) => funnelTable(box, { ...qy, page });
+    $("#fn-prev", box)?.addEventListener("click", () => go(r.page - 1));
+    $("#fn-next", box)?.addEventListener("click", () => go(r.page + 1));
+    $("#funnel-filters", box)?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const v = (id) => $(id, box).value || undefined;
+      funnelTable(box, { page: 1, page_size: qy.page_size, search: v("#fn-search"), level: v("#fn-level"), preview: v("#fn-preview"), offered: v("#fn-offered"), engaged: v("#fn-engaged"), suspended: v("#fn-susp"), sort: v("#fn-sort") || "calls" });
+    });
+  };
+  api("contact_funnel", qy).then(render).catch((e) => { box.innerHTML = alertBox("info", `Parcours commercial indisponible : ${esc(e.message || String(e))}`); });
+}
+
 async function profitSection(box) {
   const admin = isAdmin();
   const [st, cur] = await Promise.all([
@@ -393,20 +446,7 @@ async function profitSection(box) {
         { label: "Évitables", cls: "num", render: (c) => c.avoidable_calls ? `${nf.format(c.avoidable_calls)} (${usd(c.avoidable_usd)})` : "—" },
         { label: "État", render: (c) => c.buyer ? badge("Acheteur", "ok") : c.suspended === "budget" ? badge("À examiner", "info") : c.suspended ? badge("IA suspendue", "warn") : c.would_suspend ? badge("Suspendu en simulation", "info") : c.offered ? badge("Offre présentée", "") : esc(c.status) },
       ] })}</div></details>
-      <details class="advanced" open><summary>Parcours commercial par contact</summary><div class="adv-body">
-      <p class="hint">Niveau 1 : contact ordinaire · 2 : intérêt réel (limite × ${esc(String(st.savings_estimate?.limits?.interestFactor ?? 2))}) · 3 : achat engagé, après une demande d'achat explicite, un clic sur une offre ou un paiement commencé (limite × 3) · Client : sans limite. Appels comptés depuis la dernière réactivation, sur les 30 derniers jours.</p>
-      ${dataTable({ caption: "Parcours commercial par contact", empty: "Aucun contact sur la période.", rows: st.contacts.filter((c) => c.calls > 0 || c.preview_sent || c.offered || c.order_started || c.buyer).slice(0, 50), columns: [
-        { label: "Contact", render: (c) => esc(c.title || "Sans nom") },
-        { label: "Niveau", render: (c) => c.level === "client" ? badge("Client", "ok") : c.level === 3 ? badge("3 · achat engagé", "ok") : c.level === 2 ? badge("2 · intéressé", "info") : badge("1 · ordinaire", "") },
-        { label: "Appels IA", cls: "num", render: (c) => nf.format(c.budget_calls ?? c.calls) },
-        { label: "Budget restant", cls: "num", render: (c) => c.budget_limit === null || c.budget_limit === undefined ? (c.buyer ? "illimité" : "—") : `${nf.format(c.budget_remaining)} / ${nf.format(c.budget_limit)}` },
-        { label: "Intérêt réel", render: (c) => c.interest ? "Oui" : "Non" },
-        { label: "Preview", render: (c) => c.preview_sent ? "Envoyée" : "Non" },
-        { label: "Offre", render: (c) => c.offered ? "Présentée" : "Non" },
-        { label: "Commande", render: (c) => c.buyer ? "Payée" : c.order_started ? "Commencée" : "Non" },
-        { label: "Achat confirmé", render: (c) => c.buyer ? badge("Oui", "ok") : "Non" },
-        { label: "Suspension", render: (c) => c.suspended ? `${c.suspended === "budget" ? "À examiner" : c.refused ? "Pas payé" : "IA suspendue"}${c.suspension_reason ? " : " + esc(String(c.suspension_reason).slice(0, 120)) : ""}` : "—" },
-      ] })}</div></details>
+      <details class="advanced" open><summary>Parcours commercial par contact (tous les contacts)</summary><div class="adv-body" id="funnel-box">${loadingState("Chargement des contacts…")}</div></details>
       <details class="advanced"><summary>Conversations à reprendre par un humain (${nf.format((st.human_review || []).length)})</summary><div class="adv-body">
       ${dataTable({ caption: "Conversations à reprendre", empty: "Aucune conversation à reprendre.", rows: st.human_review || [], columns: [
         { label: "Contact", render: (c) => esc(c.title || "Sans nom") },
@@ -439,6 +479,7 @@ async function profitSection(box) {
       </div>
       <div class="form-actions start"><button class="btn-primary" type="submit">Enregistrer</button></div></fieldset></form>`}
     </section>`;
+  funnelTable($("#funnel-box"));
   $("#profit")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const mode = $("#pf-mode").value;

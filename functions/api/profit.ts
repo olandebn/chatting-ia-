@@ -58,7 +58,7 @@ export type ProfitInput = {
   /** Seuils à évaluer (réglages enregistrés) : estimation des appels qu'ils auraient évités sur la période. */
   limits?: { maxCalls: number | null; maxUsd: number | null; interestFactor: number; engagedFactor?: number };
   previewChatIds?: number[];                // preview gratuite réellement envoyée (confirmée par Telegram)
-  engagedChatIds?: number[];                // achat engagé : clic sur une offre, demande d'achat explicite, paiement commencé
+  engagedChatIds?: number[];                // achat engagé encore valable (aucun refus depuis) : clic, demande d'achat explicite, paiement commencé
   orderStartedChatIds?: number[];           // commande commencée : clic sur un lien de paiement ou paiement Stars commencé
 };
 
@@ -132,7 +132,8 @@ export function profitSummary(i: ProfitInput) {
     const status = c.contact_status ?? "ACTIVE";
     const buyer = buyers.has(c.id);
     const interested = INTEREST.includes(status) || offered.has(c.id);
-    const engaged = engagedSet.has(c.id) || started.has(c.id);
+    // Une commande commencée puis refusée ne vaut plus achat engagé : seule la liste « encore valable » compte.
+    const engaged = engagedSet.has(c.id);
     const level = contactLevel({ buyer, engaged, interested });
     // Un acheteur n'a jamais de limite ; un contact intéressé (niveau 2) ou engagé (niveau 3) a la limite élargie.
     const k = L ? LEVEL_FACTOR(L, level === "client" ? 1 : level) : 1;
