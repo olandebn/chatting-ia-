@@ -106,6 +106,12 @@ export function paymentDeps(): PaymentDeps {
       const oc = await ownerChat(o.user_id);
       if (oc) await tg("sendMessage", { chat_id: oc, text: `⭐ Achat confirmé par Telegram : ${chat?.title ?? "un contact"} a payé ${o.star_count} Stars.` }).catch(() => {});
     },
+    async onDeliveryFailed(o, err) {
+      await track(o.user_id, o.chat_id, "stars_delivery_failed", { order_id: o.id, error: err.slice(0, 200) });
+      const oc = await ownerChat(o.user_id);
+      // Message au propriétaire uniquement (sa propre discussion avec le bot), jamais au contact.
+      if (oc) await tg("sendMessage", { chat_id: oc, text: `⚠️ Paiement Stars confirmé (${o.star_count} ⭐) mais livraison incomplète : ${err.slice(0, 160)}\nUne nouvelle tentative automatique a lieu pendant 24 h ; vérifie la discussion (Conversations → Commandes Stars) ou rembourse si besoin.` }).catch(() => {});
+    },
   };
 }
 

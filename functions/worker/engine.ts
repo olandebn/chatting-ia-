@@ -1,6 +1,6 @@
 // Relais IA V4 — moteur de tour de conversation : décision (pure) + exécution (dépendances injectées).
 // Aucune dépendance réseau ici : core.ts fournit Telegram, la base et les fournisseurs IA ; les tests fournissent des mocks.
-import { type Action, type Delivery, freeMediaStatus, identityTopic, type MediaItem, mentionsCall, operationId, pickFallback, pickFreeMedia, validateAction, validateClaims, voiceClaim, voiceTalk, FALLBACKS } from "./actions.ts";
+import { type Action, type Delivery, freeMediaStatus, identityTopic, type MediaItem, mentionsCall, operationId, pickFallback, pickFreeMedia, stripPaidTease, validateAction, validateClaims, voiceClaim, voiceTalk, FALLBACKS } from "./actions.ts";
 import { analyzeBatch, type Analysis, isIdentityQuestion, type Msg } from "./understand.ts";
 import { COMMERCIAL_INTENTS, type IntentResult, qualityFix } from "./v4.ts";
 import { ProviderUnavailable } from "./providers.ts";
@@ -96,6 +96,29 @@ export function sellableOf(s: TurnState) {
 /** Intentions d'une discussion ordinaire, seules compatibles avec l'évocation unique des contenus payants. */
 const SOFT_OFFER_INTENTS = ["small_talk", "compliment", "humor", "light_flirt"];
 
+/** Message d'Elyna qui parle de photos ou de contenus (« j'ai d'autres photos », « tu veux voir la suite ? »). */
+export const PHOTO_TOPIC = /(?<!\p{L})(?:photos?|selfies?|images?|pics?|aper[çc]us?|clich[ée]s?|contenus?|la suite)(?!\p{L})/u;
+/** Elyna propose une photo : sujet photo + question ou invitation (« tu veux… », « si t'es curieux »). */
+export function proposesPhoto(aiText: string): boolean {
+  const t = String(aiText ?? "").replace(/[’`]/g, "'").toLowerCase();
+  if (!PHOTO_TOPIC.test(t) || /^\[(?:photo|aperçu)/u.test(t.trim())) return false;
+  // Une vraie proposition (« tu veux voir… ? », « si t'es curieux », « je peux te montrer »), sur la photo elle-même :
+  // dans la même phrase ou juste avant (« Tu es curieux de voir la suite ? J'ai d'autres photos… »).
+  // « Tu as vu ma photo ? » ou « Elle te plaît ? Tu joues à quel poste ? » ne sont pas des propositions.
+  const WANT = /(?<!\p{L})(?:veux|voudrais|aimerais|envie|curieux|curieuse|int[ée]ress\p{L}*|voir|d[ée]couvrir|montre|montrer|envoie|envoyer)(?!\p{L})/u;
+  const CUE = /\?|(?<!\p{L})(?:si (?:tu veux|t'es|tu es) curieux|je peux te (?:montrer|faire voir)|si (?:ça|ca) te dit|si tu (?:en )?as envie)(?!\p{L})/u;
+  const parts = t.split(/(?<=[.!?])\s+|\n+/);
+  return parts.some((p, i) => WANT.test(p) && CUE.test(p) && (PHOTO_TOPIC.test(p) || PHOTO_TOPIC.test(parts[i + 1] ?? "")));
+}
+/** Réponse courte qui accepte une proposition (« ha oui sans aucun problème », « vas-y envoie »), sans refus. */
+export function acceptsProposal(texts: string[]): boolean {
+  const t = texts.join(" ").replace(/[’`]/g, "'").toLowerCase().replace(/\s+/g, " ").trim();
+  if (!t || t.length > 80) return false;
+  if (/^(?:non|nan|nope|bof|pas (?:maintenant|envie|int[ée]ress)|plus tard)(?!\p{L})|(?<!\p{L})(?:pas (?:maintenant|envie|int[ée]ress\p{L}*|pour (?:moi|l'instant))|non merci|sans fa[çc]on)(?!\p{L})/u.test(t)) return false;
+  return /^(?:(?:oh|ah|ha|hm+|bah|alors|bon) )?(?:oui|ouais|ouep|yes|yep|ok(?:ay)?|d'accord|dac|vas[- ]?y|envoie|envoi|montre|carr[ée]ment|grave|avec (?:grand )?plaisir|je veux bien|volontiers|go|bien s[uû]r|sans (?:aucun )?probl[eè]mes?|pourquoi pas|je suis (?:tr[eè]s )?curieux|curieux)(?!\p{L})/u.test(t)
+    || /(?<!\p{L})(?:envoie|envoi|montre)(?:[- ](?:la|les|moi|[çc]a))?(?!\p{L})/u.test(t);
+}
+
 export function decideTurn(s: TurnState): Plan {
   const a = analyzeBatch(s.batch, s.recent);
   const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null, refusal: null, statusEvent: null, starsOffer: null, avoidedReason: null, facts: null, photoTalk: false, voiceTalk: false, honestNotSent: false, suspend: null, qualification: "neutral", softOffer: false };
@@ -170,7 +193,11 @@ export function decideTurn(s: TurnState): Plan {
   // ne répond pas à chaque emoji. Aucune réponse, aucun appel IA (13 % des appels NoTrack en production, dont les boucles
   // d'au revoir). Si l'évocation unique des contenus payants est due, elle part seule, en texte fixe, sans appel IA.
   const lastOut0 = [...s.recent].reverse().find((m) => m.role !== "contact");
-  const noReply = reactionNeedsNoReply(s.batch.filter((m) => m.role === "contact").map((m) => m.text), lastOut0, { offerPending: !!s.offerPending });
+  // « Oui / vas-y envoie » juste après une proposition de photo d'Elyna : c'est une demande de photo (traitée sans appel IA :
+  // preview autorisée, sinon réponse honnête ou offre), jamais une simple réaction ni du bavardage.
+  const photoAccept = !!lastOut0 && lastOut0.role === "ai" && proposesPhoto(lastOut0.text)
+    && acceptsProposal(s.batch.filter((m) => m.role === "contact").map((m) => m.text));
+  const noReply = photoAccept ? null : reactionNeedsNoReply(s.batch.filter((m) => m.role === "contact").map((m) => m.text), lastOut0, { offerPending: !!s.offerPending });
   if (noReply) {
     // Jamais après un au revoir : relancer une vente sur un « bonne nuit » serait insistant.
     const softOk = noReply === "reaction_only" && s.softOffer && !vctx.underage && !cs.optout && !cs.doNotContact && !s.declined && !s.confirmedPayments.length
@@ -202,7 +229,10 @@ export function decideTurn(s: TurnState): Plan {
   const paymentTopic = intent === "purchase_claimed" || intent === "payment_problem" || s.confirmedPayments.length > 0;
   // « de devant », « dans le miroir » juste après une demande non satisfaite : c'est la précision de cette demande.
   const pendingFollowUp = (a.followUp || a.photoSpec.length > 0) && !!facts.pendingRequest;
-  plan.photoTalk = a.media === "photo" || a.notReceived || pendingFollowUp || facts.falseClaims > 0 || !!facts.pendingRequest;
+  plan.photoTalk = a.media === "photo" || a.notReceived || pendingFollowUp || facts.falseClaims > 0 || !!facts.pendingRequest
+    // Elyna vient de parler de photos : « voici la suite », « tiens » désignent alors un envoi (production : « Voici la suite 😊 »
+    // est parti sans aucune photo après « j'ai d'autres photos… »).
+    || photoAccept || (!!lastOut0 && lastOut0.role === "ai" && PHOTO_TOPIC.test(lastOut0.text.toLowerCase()));
   // Vocal demandé, ou annoncé à tort juste avant : le modèle est prévenu qu'il ne peut pas en envoyer.
   const voiceLie = s.recent.slice(-6).some((m) => m.role === "ai" && voiceClaim(m.text, false));
   plan.voiceTalk = voiceTalk(s.batch.map((m) => m.text)) || voiceLie;
@@ -231,7 +261,7 @@ export function decideTurn(s: TurnState): Plan {
   }
 
   // 3. Message ambigu : courte clarification, sans appel au modèle (sauf relance d'une demande de photo en attente).
-  if (a.ambiguous && a.clarification && !pendingFollowUp && !plan.honestNotSent) { plan.fixedText = a.clarification; return plan; }
+  if (a.ambiguous && a.clarification && !pendingFollowUp && !plan.honestNotSent && !photoAccept) { plan.fixedText = a.clarification; return plan; }
 
   // 4. Plateformes externes et rencontres : jamais d'action inventée.
   if (a.whatsapp) {
@@ -295,13 +325,13 @@ export function decideTurn(s: TurnState): Plan {
       add({ type: "PRESENT_OFFER", intent });
     }
     plan.guidance.push("Si aucune offre n'est jointe, ne donne aucun prix ni lien et ne promets rien.");
-  } else if (COMMERCIAL_INTENTS.includes(intent) || cs.optout) {
+  } else if (COMMERCIAL_INTENTS.includes(intent) || cs.optout || s.declined) {
     plan.guidance.push("Ne parle ni de prix, ni d'offre, ni de contenu payant : la personne n'a rien demandé d'explicite ou a refusé les propositions.");
   }
 
   // 7. Médias gratuits : envoi direct quand la personne le demande (ou relance une demande jamais satisfaite).
   //    La photo choisie doit correspondre à la demande (face, dos, miroir…) ; sinon on le dit, sans photo sans rapport.
-  const wantKind: "photo" | "video" | null = a.media === "video" ? "video" : (a.media === "photo" || pendingFollowUp || plan.honestNotSent) ? "photo" : null;
+  const wantKind: "photo" | "video" | null = a.media === "video" ? "video" : (a.media === "photo" || pendingFollowUp || plan.honestNotSent || photoAccept) ? "photo" : null;
   if (wantKind && !plan.wantsOffer && !plan.starsOffer) {
     plan.context = "media_request";
     const kind = wantKind;
@@ -627,6 +657,14 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
     const a2 = trimSystematicQuestion(text, recentAi);
     if (a2 !== text) { issues.push("question_trimmed"); text = a2; }
     if (issues.length) await d.track("quality_fix", { issues });
+  }
+  // Refus d'offre, propositions coupées ou demande d'arrêt : le modèle ne relance jamais de lui-même les contenus payants.
+  if (text && !isOffer && !plan.fixedText && !media && (s.declined || s.commercial?.optout || s.commercial?.doNotContact)) {
+    const pt = stripPaidTease(text);
+    if (pt.removed) {
+      await d.track("quality_fix", { issues: ["paid_tease_stripped"] });
+      text = pt.text || null;
+    }
   }
   // Évocation unique des contenus payants : phrase fixe ajoutée à la fin, seulement si la réponse n'en parle pas déjà.
   if (plan.softOffer && text && !isOffer && !plan.fixedText && !mentionsPaidContent(text)) {

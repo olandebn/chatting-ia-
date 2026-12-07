@@ -243,6 +243,29 @@ export type ClaimResult = { text: string; violations: ClaimKind[] };
 
 /** Teaser d'un envoi : « un petit bonus spécial pour toi », « une surprise rien que pour toi », « ton cadeau ». */
 const GIFT_TEASER = /\b(?:bonus|cadeaux?|surprises?|r[ée]compenses?|gâteries?)\b[^.!?]{0,40}(?:pour toi|rien que|juste pour|sp[ée]cial)|\b(?:ton|ta|tes) (?:petit |petite )?(?:bonus|cadeau|surprise|r[ée]compense)\b/iu;
+/**
+ * Attente annoncée (« attends-moi une seconde », « patience », « j'arrive ») : n'a de sens qu'avec un envoi réel.
+ * Production, 7 déc. 2026 : « Je te prépare un petit aperçu exclusif. Attends-moi une seconde. » — la promesse a été
+ * retirée, « Attends-moi une seconde. » est parti seul et le contact a attendu une photo qui ne pouvait pas venir.
+ */
+const WAIT_TEASER = r(/\b(?:attends?(?:[- ]moi)?|patiente|patience|(?:une|deux|2|quelques) (?:petites? )?(?:secondes?|minutes?|min|sec)|un (?:petit )?instant|j['’]arrive|(?:ne )?bouge pas|reste (?:l[àa]|connect[ée]e?))\b/);
+
+/**
+ * Évocation de contenus payants ou plus intimes par le modèle (« d'autres photos plus… détaillées », « contenu exclusif »,
+ * « tu es curieux de voir la suite ? »). Retirée pour un contact qui a refusé une offre, coupé les propositions ou demandé
+ * l'arrêt : seule une nouvelle demande explicite de sa part rouvre le sujet (production, 7 déc. 2026 : contact ayant refusé,
+ * le modèle a relancé « d'autres photos plus détaillées », puis « Voici la suite » sans aucune photo).
+ */
+const PAID_TEASE = r(/\b(?:photos?|pics?|images?|vid[ée]os?|contenus?|selfies?|clich[ée]s?)\b[^.!?\n]{0,30}?\b(?:exclusi\w*|priv[ée]e?s?|intimes?|d[ée]taill[ée]e?s?|os[ée]e?s?|coquine?s?|hot|sexy|chaude?s?|payante?s?|sp[ée]ciale?s?|perso(?:nnelle)?s?)\b|\b(?:d'autres|plus de|encore des) (?:photos?|contenus?|vid[ée]os?|pics?)\b|\b(?:voir|d[ée]couvrir|avoir) (?:la suite|le reste|plus)\b|\bcontenus? (?:exclusifs?|payants?|priv[ée]s?)\b/);
+
+/** Retire les phrases qui évoquent des contenus payants (voir PAID_TEASE). Le reste de la réponse est conservé. */
+export function stripPaidTease(text: string): { text: string; removed: number } {
+  const src = String(text ?? "").replace(/[’`]/g, "'");
+  // Pas de découpe sur « … » : « photos plus… détaillées » est une seule idée.
+  const parts = src.split(/(?<=[.!?])\s+|\n+/).flatMap((x) => x.split(/(?<=\p{Extended_Pictographic}️?)\s+(?=\p{Lu})/u)).map((x) => x.trim()).filter(Boolean);
+  const keep = parts.filter((x) => !PAID_TEASE.test(x.toLowerCase()));
+  return { text: keep.join(" ").trim(), removed: parts.length - keep.length };
+}
 
 function sentences(t: string): string[] {
   return t.split(/(?<=[.!?…])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
@@ -296,7 +319,7 @@ export function validateClaims(text: string, c: ClaimContext): ClaimResult {
   const media0 = c.photoAttached || c.videoAttached;
   const mediaBlocked = ["photo_sent", "photo_promise", "video_sent", "voice_sent", "preview_referenced"].some((k) => violations.has(k as ClaimKind));
   if (!media0 && mediaBlocked) {
-    for (let i = kept.length - 1; i >= 0; i--) if (GIFT_TEASER.test(kept[i])) { kept.splice(i, 1); violations.add("photo_promise"); }
+    for (let i = kept.length - 1; i >= 0; i--) if (GIFT_TEASER.test(kept[i]) || WAIT_TEASER.test(kept[i].replace(/[’`]/g, "'").toLowerCase())) { kept.splice(i, 1); violations.add("photo_promise"); }
   }
   // Offre inventée (produit ou prix absent du catalogue actif) ou préparation annoncée sans média réel :
   // tout le message est écarté (le reste s'appuie dessus : « reste patient », « tu vas adorer »).
