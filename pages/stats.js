@@ -1,5 +1,5 @@
 // Statistiques : activité, tunnel de conversion. Ventes → Offres & paiements ; coûts IA → Configuration IA › Consommation.
-import { sb, state, q, fail } from "../core.js";
+import { sb, state, q, fail, api } from "../core.js";
 import { $, $$, esc, nf, pageHeader, statCard, emptyState, loadingState, segmented, bindSegmented, alertBox } from "../ui.js";
 
 export async function viewStats(main) {
@@ -12,10 +12,51 @@ export async function viewStats(main) {
         <label class="sr-only" for="to">Au</label><input type="date" id="to" style="width:auto" value="${state.statsTo ?? today}">
         <button class="btn-primary btn-sm" type="submit">Appliquer</button></form></div>
     <div id="stats-body"></div>
+    <section class="panel" style="margin-top:16px" id="acq"></section>
     <p class="hint">Ventes Telegram Stars : <a href="#/app/offres">Offres & paiements</a> · Coûts et consommation IA : <a href="#/app/ia/consommation">Configuration IA › Consommation</a>.</p>`;
   bindSegmented($("#ranges"), (r) => { state.statsRange = r; $("#custom").classList.toggle("hidden", r !== "custom"); if (r !== "custom") loadStats(); });
   $("#custom").addEventListener("submit", (e) => { e.preventDefault(); state.statsFrom = $("#from").value; state.statsTo = $("#to").value; loadStats(); });
   loadStats();
+  loadAcquisition();
+}
+
+// Provenance Instagram → Telegram : liens suivis par emplacement. Contact attribué seulement par la phrase pré-remplie.
+const SRC = { instagram: "Instagram", tiktok: "TikTok", threads: "Threads", x: "X", other: "Autre" };
+const PLC = { bio: "Bio", story: "Story", post: "Post", reel: "Reel", dm: "Message", other: "Autre" };
+const pct = (v) => (v === null || v === undefined ? "—" : `${String(v).replace(".", ",")} %`);
+async function loadAcquisition() {
+  const box = $("#acq");
+  if (!box) return;
+  box.innerHTML = loadingState("Provenance…");
+  try {
+    const [st, ls] = await Promise.all([api("acquisition_stats", { days: 30 }), api("acquisition_links")]);
+    const urlOf = new Map((ls.links || []).map((l) => [l.id, l.url]));
+    const row = (l) => `<tr><td>${esc(l.label)}<br><span class="hint">${esc(SRC[l.source] || l.source)} · ${esc(PLC[l.placement] || l.placement)}${l.active ? "" : " · inactif"}</span></td>
+      <td>${nf.format(l.clicks)}</td><td>${nf.format(l.contacts)}</td><td>${nf.format(l.offered)}</td><td>${nf.format(l.paid)}</td><td>${nf.format(l.stars)} ⭐</td>
+      <td>${l.active ? `<button type="button" class="btn-sm" data-copy="${esc(urlOf.get(l.id) || "")}">Copier le lien</button> <button type="button" class="btn-sm" data-off="${l.id}">Désactiver</button>` : ""}</td></tr>`;
+    const u = st.unknown;
+    box.innerHTML = `<div class="panel-head"><div><h2>Provenance (30 jours)</h2><p class="hint">${esc(st.note)}</p></div></div>
+      <table class="table"><thead><tr><th>Lien</th><th>Clics</th><th>Contacts</th><th>Offres Stars</th><th>Payeurs</th><th>Stars</th><th></th></tr></thead><tbody>
+      ${(st.links || []).map(row).join("")}
+      <tr><td>Provenance inconnue</td><td>—</td><td>${nf.format(u.contacts)}</td><td>${nf.format(u.offered)}</td><td>${nf.format(u.paid)}</td><td>${nf.format(u.stars)} ⭐</td><td></td></tr></tbody></table>
+      <p class="hint">Offres automatiques : ${nf.format(st.offers.auto.presented)} présentées, ${nf.format(st.offers.auto.paid)} payées (${pct(st.offers.auto.pay_rate)}) · Offres manuelles : ${nf.format(st.offers.manual.presented)} présentées, ${nf.format(st.offers.manual.paid)} payées (${pct(st.offers.manual.pay_rate)}).</p>
+      <form id="acq-new" class="row" style="flex-wrap:wrap;gap:8px;margin-top:8px">
+        <select id="acq-src" aria-label="Source">${Object.entries(SRC).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+        <select id="acq-plc" aria-label="Emplacement">${Object.entries(PLC).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+        <input id="acq-label" placeholder="Nom (ex. Bio Instagram)" maxlength="80" style="width:auto">
+        <input id="acq-user" placeholder="Nom d'utilisateur Telegram" maxlength="64" style="width:auto">
+        <input id="acq-prefill" placeholder="Phrase pré-remplie (ex. Coucou, je viens d'Instagram)" maxlength="64" style="min-width:260px">
+        <button class="btn-primary btn-sm" type="submit">Créer le lien</button></form>`;
+    box.querySelectorAll("[data-copy]").forEach((b) => b.addEventListener("click", () => navigator.clipboard?.writeText(b.dataset.copy)));
+    box.querySelectorAll("[data-off]").forEach((b) => b.addEventListener("click", async () => { await api("acquisition_link_save", { id: Number(b.dataset.off), active: false }); loadAcquisition(); }));
+    box.querySelector("#acq-new").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await api("acquisition_link_save", { source: $("#acq-src").value, placement: $("#acq-plc").value, label: $("#acq-label").value, username: $("#acq-user").value, prefill: $("#acq-prefill").value });
+        loadAcquisition();
+      } catch (err) { fail(err); }
+    });
+  } catch (e) { box.innerHTML = alertBox("info", `Provenance indisponible : ${esc(e.message || String(e))}`); }
 }
 
 async function loadStats() {
