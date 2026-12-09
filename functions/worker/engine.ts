@@ -555,7 +555,12 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
   const suspendForBudget = async (reason: string): Promise<TurnResult> => {
     // Clôture : UN message fixe (aucun appel NoTrack) AVANT la suspension, sinon le contrôle d'envoi le bloquerait.
     // Après la suspension, le moteur ne tourne plus pour ce contact : aucune boucle de réponses gratuites possible.
-    const closing = await sendBudgetClosing();
+    // La suspension a lieu même si la clôture échoue (réservation refusée par la base, panne) : sans cela, chaque
+    // nouveau message du contact relançait un tour en échec, sans réponse ni suspension.
+    let closing: string | null = null;
+    try { closing = await sendBudgetClosing(); } catch (e) {
+      await d.log({ ...base, operation_id: null, action: "SEND_TEXT", status: "failed", error: ("Clôture budget : " + String((e as Error)?.message ?? e)).slice(0, 300) });
+    }
     const r = d.suspendBudget ? await d.suspendBudget(reason) : { cancelled: 0 };
     await d.log({ ...base, operation_id: `${d.replyId}:SUSPEND_AI_BUDGET`, action: "SUSPEND_AI_BUDGET", status: "executed", detail: { ...budgetDetail(), reason, cancelled: r.cancelled, closing: closing ? "sent" : "none" } });
     await d.track("ai_call_avoided", { reason: "budget_suspended" });
@@ -570,7 +575,8 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
       underageHistory: s.underageHistory, refusalScope: plan.refusal?.scope ?? null, purchaseInterest: clearInterest,
     });
     if (!elig.ok) { await d.track("budget_closing_skipped", { reason: elig.reason }); return null; }
-    const op = `${d.replyId}:BUDGET_CLOSING`;
+    // Le 2e segment de l'identifiant est l'action enregistrée : il doit figurer dans conversation_actions_action_check.
+    const op = `${d.replyId}:SEND_TEXT:budget_closing`;
     if (!(await d.reserve(op))) return null; // reprise de la même réponse : jamais un second envoi
     const closing = pickBudgetClosing(recentAiWide);
     try {
