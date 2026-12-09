@@ -97,7 +97,7 @@ export function pickFreeMedia(unseen: MediaItem[], random: () => number = Math.r
 
 // ---------- Validateur d'affirmations avant envoi ----------
 // Bloque toute phrase qui affirme une action non confirmée par le système.
-export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "photo_promise" | "receipt_assumed" | "preview_referenced" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting" | "call" | "human_claim" | "voice_sent" | "offer_invented" | "prep_promise" | "identity_unsolicited" | "action_claimed";
+export type ClaimKind = "whatsapp" | "other_message" | "photo_sent" | "photo_promise" | "receipt_assumed" | "preview_referenced" | "video_sent" | "link_sent" | "payment_received" | "delivered" | "notification" | "network_issue" | "contact_details" | "meeting" | "call" | "human_claim" | "voice_sent" | "offer_invented" | "prep_promise" | "identity_unsolicited" | "action_claimed" | "relationship_claim" | "payment_method_claim";
 
 const r = (x: RegExp) => new RegExp(x.source.replaceAll(String.raw`\b`, UB), "iu");
 const CLAIMS: { kind: ClaimKind; re: RegExp }[] = [
@@ -113,6 +113,13 @@ const CLAIMS: { kind: ClaimKind; re: RegExp }[] = [
   // Appels (audio ou vidéo) : le personnage ne peut ni appeler ni être appelé, ni « voir passer » un appel, ni garder un numéro.
   { kind: "call", re: r(/\b(je (?:te |t['’])(?:appellerai|rappellerai|rappelle)|je (?:te |t['’])appelle(?! (?:mon|ma|b[ée]b[ée]|ch[ée]ri)|\s*sur)|je vais (?:te |t['’])(?:appeler|rappeler)|tu peux m['’]appeler|appelle[- ]moi|on (?:peut |pourra |va )?s['’]appeler|(?:pas|rien) vu (?:passer )?(?:l['’]|ton |d['’]|un )appel|j['’]ai (?:rat[ée]|manqu[ée]) (?:ton |l['’]|un )appel|je (?:note|garde|enregistre|prends|retiens) ton (?:num[ée]ro|t[ée]l)|appel vid[ée]o (?:ce soir|demain|bient[ôo]t|plus tard))\b/) },
   { kind: "meeting", re: r(/\b(je (?:vais|peux|veux) (?:venir|passer) te voir|viens (?:chez moi|me voir)|on (?:se voit|se retrouve|se rencontre) (?:ce soir|demain|chez moi|en vrai|bient[ôo]t)|je t['’]?attends (?:chez moi|[àa] la maison|dans mon lit)|rendez[- ]vous (?:ce soir|demain|chez))\b/) },
+  // Relation réelle inventée (production, 8 déc. : « je t'aime mon chéri », « oui, on est ensemble » à un contact isolé).
+  // « je t'aime bien » reste possible ; la tendresse aussi, sans promesse d'une relation exclusive ou amoureuse.
+  { kind: "relationship_claim", re: r(/\b(je t['’]?aime(?! bien| beaucoup discuter| bien discuter)|moi aussi je t['’]?aime|je t['’]?adore mon (?:amour|ch[ée]ri|c(?:œ|oe)ur)|je suis (?:tomb[ée]e |vraiment |trop )?amoureuse|on est (?:un )?(?:ensemble|en couple|un couple)|je suis (?:ta|ta petite) (?:copine|meuf|femme|ch[ée]rie|amoureuse)|je suis [àa] toi|(?:il n['’]?y a|y a) que toi|tu es (?:le seul|l['’]?homme de ma vie|mon (?:homme|mec|copain|amoureux))|je n['’]?aime que toi|on (?:va|pourra) (?:se marier|vivre ensemble)|je t['’]?attendrai toujours)\b/) },
+  // Moyen de paiement affirmé sans vérification (production, 9 déc. : « les prépayés marchent aussi »).
+  { kind: "payment_method_claim", re: r(/\b((?:cartes? )?pr[ée]pay[ée]e?s?|paypal|paysafe ?card|mobile money|orange money|wave|virement|crypto|neosurf|google pay|apple pay)\b[^.!?\n]{0,30}\b(marche(?:nt)?|fonctionne(?:nt)?|passe(?:nt)?|accept[ée]e?s?|[çc]a va)\b|\b(?:tu peux|on peut) payer (?:comme tu veux|avec ce que tu veux|par n['’]?importe)|\bpaye(?:r)? (?:par|avec) (?:paypal|virement|mobile money|carte pr[ée]pay[ée]e)\b/) },
+  // « tiens 📸 » sans photo jointe : une annonce de photo.
+  { kind: "photo_sent", re: /(?:^|[\s.!?])(?:tiens|voil[àa]|voici|regarde)\s*(?:📸|📷|🤳|🖼)/u },
   // Le personnage est virtuel : jamais « je suis une vraie personne », « je ne suis pas une IA ».
   { kind: "human_claim", re: r(/\b(je suis (?:une |bien une )?(?:vraie|r[ée]elle)(?: personne| femme| fille)?|je suis (?:bien |vraiment )?humaine|je ne suis pas (?:une |un )?(?:ia|bot|robot|intelligence artificielle|programme|chatbot)|je suis pas (?:une |un )?(?:ia|bot|robot)|j['’]?suis pas (?:juste |seulement |qu['’])?(?:une |un )?(?:ia|bot|robot)|je (?:suis|ne suis) pas (?:juste|seulement|qu['’]?) ?(?:une |un )?(?:ia|bot|robot|programme)|(?:une |un )?vraie personne derri[eè]re|c'est (?:vraiment |bien )?moi qui (?:t'|te )?(?:[ée]cris|r[ée]ponds))\b/) },
   // V6 (finalisation) : appels passés ou manqués inventés, paiement « arrivé », livraison ou envoi du pack annoncé par le modèle.
@@ -354,6 +361,10 @@ export const FALLBACKS: Record<string, string[]> = {
   all_seen: ["Je t'ai déjà montré mes petits aperçus disponibles pour l'instant 🤭", "Tu as déjà vu tous mes petits aperçus du moment 🤭", "Là tu as déjà tout vu de ce que je peux montrer gratuitement 🤭"],
   daily_used: ["Je t'en ai déjà envoyé une aujourd'hui 🤭", "Une petite photo par jour, et tu as déjà eu la tienne aujourd'hui 😉", "Tu as déjà eu ton petit aperçu du jour 🤭"],
   photo_failed: ["Oups, ma photo n'est pas passée, je réessaie 🤍"],
+  // Tendresse sans relation inventée : jamais « je t'aime », jamais « on est ensemble ».
+  warm_boundary: ["C'est trop mignon 🥰 J'adore nos échanges, mais je préfère qu'on garde ça léger, comme maintenant.", "Tu es adorable 🥰 J'aime beaucoup discuter avec toi, restons comme ça, tranquilles.", "Ça me touche 🥰 Je tiens à nos discussions, sans aller plus loin que ça."],
+  // Aucun moyen de paiement n'est garanti par Elyna : seul le bouton officiel fait foi.
+  payment_unknown: ["Je ne peux pas te garantir ce qui passe ou pas : seul le bouton de paiement Telegram te le dira.", "Pour le paiement, je ne peux rien te promettre : c'est le bouton Telegram qui indique ce qui est accepté."],
   purchase_claimed: ["Je regarde ça et je reviens vers toi, rien n'apparaît encore de mon côté.", "Je vérifie de mon côté avant tout, je te redis."],
 };
 export function pickFallback(kind: keyof typeof FALLBACKS, recentAi: string[]): string {

@@ -667,9 +667,10 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
       text = v.text && (!(photoBlocked || voiceBlocked) || !validateClaims(v.text, ctx2).violations.length) ? v.text : null;
       if (!text && !media) {
         // Une seule régénération avec la raison du refus ; jamais de formule creuse sans rapport.
-        const again = await rewrite([...plan.guidance, "Ta réponse précédente annonçait ou promettait quelque chose qui n'a pas eu lieu ou qui est impossible (photo, vocal, vidéo, lien, appel, message sur une autre appli, paiement réglé, commande envoyée, offre ou prix hors catalogue, préparation en cours…), ou parlait de ta nature virtuelle sans qu'on te le demande. Réécris-la sans rien annoncer, proposer ni promettre, et sans parler d'IA ni de virtuel : réponds simplement et naturellement à la personne."]).catch(() => null);
+        const again = await rewrite([...plan.guidance, "Ta réponse précédente annonçait ou promettait quelque chose qui n'a pas eu lieu ou qui est impossible (photo, vocal, vidéo, lien, appel, message sur une autre appli, paiement réglé, moyen de paiement garanti, commande envoyée, offre ou prix hors catalogue, préparation en cours, déclaration d'amour ou relation de couple…), ou parlait de ta nature virtuelle sans qu'on te le demande. Réécris-la sans rien annoncer, proposer ni promettre, et sans parler d'IA ni de virtuel : réponds simplement et naturellement à la personne."]).catch(() => null);
         const v2 = again ? validateClaims(qualityFix(again, recentAi, { maxEmojis: s.maxEmojis }).text ?? "", ctx2) : null;
-        const fb = plan.fallback ?? (voiceBlocked ? "no_voice" : null);
+        const fb = plan.fallback ?? (voiceBlocked ? "no_voice" : v.violations.includes("relationship_claim") ? "warm_boundary"
+          : v.violations.includes("payment_method_claim") ? "payment_unknown" : null);
         text = v2 && !v2.violations.length && v2.text ? v2.text : fb ? pickFallback(fb, recentAi) : null;
       }
     }
