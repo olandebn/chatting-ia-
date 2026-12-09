@@ -7,6 +7,7 @@ import { handleQuality } from "./quality.ts";
 import { PROFIT_COLUMNS, profitSummary, validateProfitSettings } from "./profit.ts";
 import { DECLINE_EVENT_KINDS, engagementStillValid } from "../worker/profit.ts";
 import { contactFunnel, pageFunnel, parseFunnelQuery } from "./funnel.ts";
+import { acquisitionSummary, newCode, validateLinkInput } from "./acquisition.ts";
 
 // Lecture paginée (les tables d'usage dépassent vite 1 000 lignes : un comptage tronqué fausserait les coûts).
 /**
@@ -279,6 +280,38 @@ Deno.serve(async (req) => {
         return json({ ok: true, settings: data });
       }
       // ----- Rentabilité : statistiques du compte connecté (ses propres contacts uniquement) -----
+      // ----- Provenance Instagram → Telegram : liens suivis par emplacement (aucune donnée personnelle) -----
+      case "acquisition_links": {
+        const { data, error } = await db.from("acquisition_links").select("id,code,source,placement,label,target_url,prefill,active,created_at").eq("user_id", uid).order("id");
+        if (error) throw new Error(error.message);
+        return json({ ok: true, links: (data ?? []).map((l: any) => ({ ...l, url: `${SUPABASE_URL}/functions/v1/go?a=${l.code}` })) });
+      }
+      case "acquisition_link_save": {
+        // Désactivation seulement (jamais de suppression : l'historique des clics reste).
+        if (body.id) {
+          const { error } = await db.from("acquisition_links").update({ active: !!body.active }).eq("id", Number(body.id)).eq("user_id", uid);
+          if (error) throw new Error(error.message);
+          return json({ ok: true });
+        }
+        const v = validateLinkInput(body);
+        if (typeof v === "string") return json({ error: v }, 400);
+        const { data, error } = await db.from("acquisition_links").insert({ user_id: uid, code: newCode(), source: v.source, placement: v.placement, label: v.label, target_url: `https://t.me/${v.username}`, prefill: v.prefill }).select("id,code").single();
+        if (error) return json({ error: error.code === "23505" ? "Cette phrase pré-remplie est déjà utilisée par un autre lien actif" : error.message }, 400);
+        return json({ ok: true, id: data.id, url: `${SUPABASE_URL}/functions/v1/go?a=${data.code}` });
+      }
+      case "acquisition_stats": {
+        const days = Math.min(365, Math.max(1, Number(body.days) || 30));
+        const since = new Date(Date.now() - days * 864e5).toISOString();
+        const { data: links, error: le } = await db.from("acquisition_links").select("id,label,source,placement,active").eq("user_id", uid).order("id");
+        if (le) throw new Error(le.message);
+        const ids = (links ?? []).map((l: any) => l.id);
+        const [clicks, chats, orders] = await Promise.all([
+          ids.length ? readAll<any>((f, t) => db.from("acquisition_clicks").select("link_id").in("link_id", ids).gte("created_at", since).order("id").range(f, t)) : Promise.resolve([]),
+          readAll<any>((f, t) => db.from("chats").select("id,acquisition_link_id").eq("user_id", uid).gte("created_at", since).order("id").range(f, t)),
+          readAll<any>((f, t) => db.from("star_orders").select("chat_id,source,status,star_count,paid_at").eq("user_id", uid).gte("created_at", since).order("created_at").range(f, t)),
+        ]);
+        return json({ ok: true, days, ...acquisitionSummary({ links: links ?? [], clicks, chats, orders }) });
+      }
       case "profit_stats": {
         const days = Math.min(365, Math.max(1, Number(body.days) || 30));
         const since = new Date(Date.now() - days * 864e5).toISOString();

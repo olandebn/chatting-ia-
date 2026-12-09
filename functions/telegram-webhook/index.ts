@@ -1,4 +1,5 @@
 // Relais IA — webhook Telegram (Business + messages privés au bot)
+import { type AcqLink, matchAcquisition } from "./acquisition.ts";
 import { cfg, db, draftStore, effectiveMode, loadAccount, sendBusiness, tg } from "./core.ts";
 import { sendValidatedDraft } from "../worker/send_state.ts";
 import { detectResumeRequest } from "../worker/nopay.ts";
@@ -223,6 +224,13 @@ async function handleBusinessMessage(m: any) {
   }
 
   await db.from("messages").insert({ user_id: uid, chat_id: chat.id, tg_message_id: m.message_id, role: "contact", text });
+  // Provenance : seulement si le message contient la phrase pré-remplie d'un lien suivi (jamais devinée). Une fois pour toutes.
+  if (!chat.acquisition_link_id && text) {
+    const { data: acqLinks, error: acqErr } = await db.from("acquisition_links").select("id,prefill,active").eq("user_id", uid).eq("active", true).not("prefill", "is", null);
+    if (acqErr) console.error("acquisition_links", acqErr.message);
+    const acqId = matchAcquisition(text, (acqLinks ?? []) as AcqLink[]);
+    if (acqId) await db.from("chats").update({ acquisition_link_id: acqId, acquisition_at: now.toISOString() }).eq("id", chat.id).is("acquisition_link_id", null);
+  }
   await db.from("chats").update({
     last_message_at: now.toISOString(),
     last_message_preview: text.slice(0, 120),
