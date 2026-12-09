@@ -1,4 +1,5 @@
 // Relais IA — code partagé entre les fonctions
+import { availableMedia, missingIds, offerDeliverable } from "./media_availability.ts";
 import { createClient, SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { SUSPENDED_MARKER } from "./nopay.ts";
 import { classifyAiError, classifyIntent, COMMERCIAL_INTENTS, decideOffer, offerMessage, OUTAGE_FAILURES, type IntentResult } from "./v4.ts";
@@ -862,6 +863,7 @@ async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation",
     // Offres actives : ce que l'IA peut évoquer (rien d'autre n'existe). Erreur de lecture → aucune offre connue (plus strict).
     db.from("links").select("title,price_label,description").eq("user_id", a.user_id).eq("active", true).limit(50),
   ]);
+  const missing = await loadMissingMedia(a.user_id);
   const recent: Msg[] = (hist ?? []).reverse().map((m: any) => ({ role: m.role, text: String(m.text ?? ""), at: m.created_at }));
   // Envoi incertain : son texte entre dans l'historique (l'IA ne le répète pas) et il borne le lot à traiter.
   const boundary = outboundBoundary(lastOut?.created_at ?? null, uncertain);
@@ -876,7 +878,8 @@ async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation",
   const usage = new Map<string, number>();
   for (const g of globalSent ?? []) usage.set(g.media_ref, (usage.get(g.media_ref) ?? 0) + 1);
   // Les photos d'une offre Stars ne sont livrées que par une commande Stars payée : jamais par l'IA (gratuit ou lien externe).
-  const catalog: MediaItem[] = (items ?? []).filter((i: any) => !(i.star_offer_media ?? []).length).map((i: any) => ({ id: i.id, ref: i.storage_path, kind: i.kind, tier: i.tier, caption: i.caption, label: i.description ?? null, link_id: i.link_id, globalSent: usage.get(i.storage_path) ?? 0 }));
+  // Fichier absent du stockage : le média n'est plus proposé (jamais d'annonce d'une photo qui ne peut pas partir).
+  const catalog: MediaItem[] = availableMedia((items ?? []) as any[], missing).filter((i: any) => !(i.star_offer_media ?? []).length).map((i: any) => ({ id: i.id, ref: i.storage_path, kind: i.kind, tier: i.tier, caption: i.caption, label: i.description ?? null, link_id: i.link_id, globalSent: usage.get(i.storage_path) ?? 0 }));
   const st: TurnState = {
     mode, batch, recent,
     freeMediaEnabled: !!(setup?.enabled && setup?.auto_enabled),
@@ -953,6 +956,13 @@ async function loadProfit(a: Account, chat: any, st: TurnState): Promise<Pick<Tu
   };
 }
 
+// Médias actifs dont le fichier manque dans le stockage (lecture seule). Erreur → null : comportement inchangé.
+async function loadMissingMedia(userId: string): Promise<Set<number> | null> {
+  const { data, error } = await db.rpc("media_storage_missing", { p_user: userId });
+  if (error) console.error("media_storage_missing", error.message);
+  return missingIds(data, error);
+}
+
 // Statut commercial, refus et offres Stars : relus en base à chaque tour (persistants après redémarrage du worker).
 async function loadCommercial(a: Account, chat: any): Promise<Pick<TurnState, "commercial" | "offerPending" | "lastOfferId" | "starsEnabled" | "starOffers" | "termsLine">> {
   const since24 = new Date(Date.now() - 864e5).toISOString();
@@ -963,7 +973,8 @@ async function loadCommercial(a: Account, chat: any): Promise<Pick<TurnState, "c
     db.from("star_orders").select("offer_id,status,created_at").eq("chat_id", chat.id).order("created_at", { ascending: false }).limit(1).maybeSingle(),
     db.from("funnel_events").select("created_at").eq("chat_id", chat.id).in("kind", ["offer_presented", "stars_offer_presented"]).gte("created_at", since24).limit(1).maybeSingle(),
   ]);
-  const starOffers: StarOffer[] = (offers ?? []).map((o: any) => ({
+  const missing = await loadMissingMedia(a.user_id);
+  const starOffers: StarOffer[] = (offers ?? []).filter((o: any) => offerDeliverable({ media: (o.star_offer_media ?? []).map((x: any) => ({ id: x.media_items?.id })) }, missing)).map((o: any) => ({
     id: o.id, title: o.title, description: o.description, star_count: o.star_count, delivery: o.delivery, active: o.active, adult_only: o.adult_only,
     required_media: o.required_media ?? undefined,
     media: (o.star_offer_media ?? []).filter((x: any) => x.media_items?.active).sort((x: any, y: any) => x.position - y.position)

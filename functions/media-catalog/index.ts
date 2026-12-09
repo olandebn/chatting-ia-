@@ -66,11 +66,14 @@ Deno.serve(async (req) => {
     const body = await req.json().catch(() => ({}));
     if (body.action === "list") {
       const { data } = await db.from("media_items").select("id,storage_path,kind,tier,caption,description,link_id,active,position,created_at,star_offer_media(offer_id)").eq("user_id", uid).order("position").order("id");
+      // Fichiers absents du stockage : signalés au propriétaire (le worker ne les propose plus). Rien n'est modifié.
+      const { data: miss, error: missErr } = await db.rpc("media_storage_missing", { p_user: uid });
+      const missing = missErr ? null : new Set((miss ?? []).map((x: any) => Number(typeof x === "object" && x ? Object.values(x)[0] : x)));
       const items = await Promise.all((data ?? []).map(async (m: any) => {
         const { data: s } = await db.storage.from(BUCKET).createSignedUrl(m.storage_path, 300);
         const { count } = await db.from("media_send_history").select("id", { count: "exact", head: true }).eq("user_id", uid).eq("media_ref", m.storage_path).eq("delivery_status", "sent");
         const { star_offer_media: so, ...rest } = m;
-        return { ...rest, offer_ids: (so ?? []).map((x: any) => x.offer_id), url: s?.signedUrl ?? null, sent_count: count ?? 0 };
+        return { ...rest, offer_ids: (so ?? []).map((x: any) => x.offer_id), url: s?.signedUrl ?? null, missing: !!missing?.has(Number(m.id)), sent_count: count ?? 0 };
       }));
       return json({ items });
     }
