@@ -61,7 +61,7 @@ Deno.test("contact suspendu : UNE clôture fixe avant la suspension, aucun appel
   assertEquals(m.order, ["send", "suspend"]); // envoyée avant : après la suspension, le contrôle d'envoi la bloquerait
   assertEquals(m.budget.length, 1);
   assertEquals(m.suspended, []); // jamais « Pas payé »
-  assert(m.reserved.has("7:BUDGET_CLOSING"));
+  assert(m.reserved.has("7:SEND_TEXT:budget_closing"));
   assert(m.tracks.includes("ai_call_avoided:budget_closing"));
   assert(m.tracks.includes("ai_call_avoided:budget_suspended"));
   assert(m.logs.some((l) => l.action === "SUSPEND_AI_BUDGET" && (l.detail as any)?.closing === "sent"));
@@ -77,7 +77,7 @@ Deno.test("plafond atteint à la réservation (tours simultanés) : même clôtu
 
 Deno.test("pas de boucle : reprise de la même réponse → aucun second envoi ; contact suspendu qui bavarde → aucune réponse", async () => {
   const m = mock();
-  m.reserved.add("7:BUDGET_CLOSING");
+  m.reserved.add("7:SEND_TEXT:budget_closing");
   const r = await runTurn(m, state("et toi tu fais quoi ce soir"));
   assertEquals(r.outcome, "skipped");
   assertEquals(m.sent, []);
@@ -142,7 +142,7 @@ Deno.test("propriétaire intervenu ou échec Telegram : pas de nouvel essai, la 
   const m2 = mock({ sendThrows: new TelegramSendError("Bad Request: chat not found", true) });
   const r2 = await runTurn(m2, state("et toi tu fais quoi ce soir"));
   assertEquals([r2.outcome, m2.sent.length, m2.budget.length], ["skipped", 0, 1]);
-  assert(m2.logs.some((l) => l.operation_id === "7:BUDGET_CLOSING" && l.status === "failed"));
+  assert(m2.logs.some((l) => l.operation_id === "7:SEND_TEXT:budget_closing" && l.status === "failed"));
 });
 
 Deno.test("textes de clôture : aucune promesse de retour, un emoji au plus, reconnus comme fin, sans répétition", () => {
