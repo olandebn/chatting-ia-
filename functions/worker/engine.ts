@@ -1,5 +1,6 @@
 // Relais IA V4 — moteur de tour de conversation : décision (pure) + exécution (dépendances injectées).
 // Aucune dépendance réseau ici : core.ts fournit Telegram, la base et les fournisseurs IA ; les tests fournissent des mocks.
+import { exclusiveAcceptance } from "./exclusive_context.ts";
 import { type Action, type Delivery, freeMediaStatus, identityTopic, type MediaItem, mentionsCall, operationId, pickFallback, pickFreeMedia, stripPaidTease, validateAction, validateClaims, voiceClaim, voiceTalk, FALLBACKS } from "./actions.ts";
 import { analyzeBatch, type Analysis, isIdentityQuestion, type Msg } from "./understand.ts";
 import { COMMERCIAL_INTENTS, type IntentResult, qualityFix } from "./v4.ts";
@@ -14,6 +15,8 @@ import { conversationFacts, type Facts, finalCheck, matchSpec, SPEC_LABEL, strip
 import type { PhotoSpec } from "./understand.ts";
 import { isAbort, TelegramSendError } from "./send_state.ts";
 import { budgetClosingEligibility, pickBudgetClosing } from "./budget_closing.ts";
+// Réponses qui ne sont jamais une acceptation commerciale, même après une évocation des contenus exclusifs.
+const COMMERCIAL_REFUSAL_INTENTS: string[] = ["offer_declined", "objection", "stop_request", "complaint", "payment_problem", "purchase_claimed"];
 export { TelegramSendError } from "./send_state.ts";
 
 export type Context = "normal" | "flirt" | "media_request" | "commercial_interest" | "refusal" | "payment" | "after_sale" | "distress" | "end";
@@ -145,8 +148,16 @@ export function decideTurn(s: TurnState): Plan {
   }
   if (vctx.underage) plan.guidance.push("La personne a peut-être moins de 18 ans : reste strictement neutre et amicale, aucune séduction, aucun contenu suggestif, aucune offre.");
 
-  const intent = a.intent.intent;
   const cs: CommercialState = s.commercial ?? { status: "ACTIVE", optout: false, doNotContact: false, declinedOfferIds: [] };
+  // « Oui », « je veux les voir », « comment payer » juste après une évocation des contenus EXCLUSIFS : demande commerciale
+  // (offre exacte du catalogue, sans appel IA). Jamais après un refus, une demande d'arrêt, une offre en cours ou un doute d'âge.
+  const lastOutX = [...s.recent].reverse().find((m) => m.role !== "contact");
+  const exclusiveAccept = exclusiveAcceptance({
+    lastOutRole: lastOutX?.role ?? null, lastOutText: lastOutX?.text ?? null, batch: s.batch.filter((m) => m.role === "contact").map((m) => m.text),
+    optout: cs.optout, doNotContact: cs.doNotContact, declined: !!s.declined, offerPending: !!s.offerPending, underage: vctx.underage,
+  }) && !COMMERCIAL_REFUSAL_INTENTS.includes(a.intent.intent);
+  if (exclusiveAccept && !["price_question", "purchase_intent", "exclusive_question"].includes(a.intent.intent)) a.intent = { ...a.intent, intent: "exclusive_question" };
+  const intent = a.intent.intent;
   const recentAiTexts0 = s.recent.filter((m) => m.role === "ai").map((m) => m.text.trim());
   plan.qualification = qualifyCommercial(a.raw, { intent, status: cs.status, offerPending: !!s.offerPending, confirmedPurchase: s.confirmedPayments.length > 0, doNotContact: cs.doNotContact });
 
@@ -196,9 +207,9 @@ export function decideTurn(s: TurnState): Plan {
   const lastOut0 = [...s.recent].reverse().find((m) => m.role !== "contact");
   // « Oui / vas-y envoie » juste après une proposition de photo d'Elyna : c'est une demande de photo (traitée sans appel IA :
   // preview autorisée, sinon réponse honnête ou offre), jamais une simple réaction ni du bavardage.
-  const photoAccept = !!lastOut0 && lastOut0.role === "ai" && proposesPhoto(lastOut0.text)
+  const photoAccept = !exclusiveAccept && !!lastOut0 && lastOut0.role === "ai" && proposesPhoto(lastOut0.text)
     && acceptsProposal(s.batch.filter((m) => m.role === "contact").map((m) => m.text));
-  const noReply = photoAccept ? null : reactionNeedsNoReply(s.batch.filter((m) => m.role === "contact").map((m) => m.text), lastOut0, { offerPending: !!s.offerPending });
+  const noReply = photoAccept || exclusiveAccept ? null : reactionNeedsNoReply(s.batch.filter((m) => m.role === "contact").map((m) => m.text), lastOut0, { offerPending: !!s.offerPending });
   if (noReply) {
     // Jamais après un au revoir : relancer une vente sur un « bonne nuit » serait insistant.
     const softOk = noReply === "reaction_only" && s.softOffer && !vctx.underage && !cs.optout && !cs.doNotContact && !s.declined && !s.confirmedPayments.length
