@@ -76,7 +76,7 @@ async function catalogTab(body) {
       return !s || [m.caption, m.description, m.storage_path].filter(Boolean).join(" ").toLowerCase().includes(s);
     });
   };
-  const typeBadges = (m) => `${m.tier === "paid" ? badge("Payant", "info") : badge("Gratuit", "ok")}${(m.offer_ids || []).length ? badge("Stars", "warn") : ""}${m.active ? "" : badge("Inactif", "")}`;
+  const typeBadges = (m) => `${m.tier === "paid" ? badge("Payant", "info") : badge("Gratuit", "ok")}${(m.offer_ids || []).length ? badge("Stars", "warn") : ""}${m.active ? "" : badge("Inactif", "")}${m.active && m.missing ? badge("Fichier introuvable : plus proposé", "err") : ""}`;
   const draw = () => {
     const list = visible(), box = $("#mc-items");
     if (!items.length) { box.innerHTML = emptyState("Aucun média", "Sans média, l'IA dit simplement qu'elle n'a pas de photo à envoyer.", `<button type="button" class="btn-primary btn-sm" id="empty-add">${icon("upload")}Ajouter un média</button>`, "image"); $("#empty-add").addEventListener("click", () => addMedia(() => catalogTab(body))); return; }
