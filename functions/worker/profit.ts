@@ -40,9 +40,10 @@ export type ProfitSettings = {
   engagedFactor: number;          // niveau 3, achat engagé (demande d'achat, clic sur l'offre, paiement commencé) : ≥ interestFactor
   softOfferEnabled: boolean;      // évoquer une fois l'existence de contenus payants
   softOfferAfter: number;         // … après ce nombre de messages du contact sans offre présentée
+  proactiveOffer: boolean;        // au même moment, présenter une fois la vraie offre Stars (réglage du propriétaire)
 };
 
-export const DEFAULT_PROFIT: ProfitSettings = { mode: "off", maxCalls: 15, maxUsd: 0.03, interestFactor: 2, engagedFactor: 3, softOfferEnabled: false, softOfferAfter: 6 };
+export const DEFAULT_PROFIT: ProfitSettings = { mode: "off", maxCalls: 15, maxUsd: 0.03, interestFactor: 2, engagedFactor: 3, softOfferEnabled: false, softOfferAfter: 6, proactiveOffer: false };
 
 export function parseProfitSettings(s: Record<string, unknown> | null | undefined): ProfitSettings {
   const n = (v: unknown, d: number | null) => (v === null || v === undefined || v === "" ? d : Number.isFinite(Number(v)) ? Number(v) : d);
@@ -57,6 +58,7 @@ export function parseProfitSettings(s: Record<string, unknown> | null | undefine
     engagedFactor: Math.min(10, Math.max(interestFactor, n(s?.contact_engaged_factor, DEFAULT_PROFIT.engagedFactor) ?? DEFAULT_PROFIT.engagedFactor)),
     softOfferEnabled: s?.soft_offer_enabled === true,
     softOfferAfter: Math.max(2, Math.round(n(s?.soft_offer_after_messages, DEFAULT_PROFIT.softOfferAfter) ?? DEFAULT_PROFIT.softOfferAfter)),
+    proactiveOffer: s?.proactive_offer === true,
   };
 }
 
@@ -192,6 +194,18 @@ export function softOfferSpent(attempts: { detail: unknown }[]): boolean {
 export function softOfferDue(p: ProfitSettings, c: SoftOfferCtx): boolean {
   if (!p.softOfferEnabled || c.softOfferDone || c.offersPresented > 0) return false;
   if (c.optout || c.declined || c.underage || c.purchased || !c.offersAvailable) return false;
+  if (!["ACTIVE", "INTERESTED"].includes(c.status)) return false;
+  return c.contactMessages >= p.softOfferAfter;
+}
+
+/**
+ * Offre proposée d'elle-même : une seule fois par contact, au moment de l'évocation (même seuil de messages), pour savoir
+ * tôt si le contact achètera, au lieu d'épuiser son budget IA en bavardage. Seulement si le propriétaire l'a activée,
+ * si une offre Stars est en vente, et jamais après un refus, un achat, une demande d'arrêt ou un indice de minorité.
+ */
+export function proactiveOfferDue(p: ProfitSettings, c: Omit<SoftOfferCtx, "softOfferDone" | "offersAvailable"> & { starsAvailable: boolean }): boolean {
+  if (!p.proactiveOffer || !c.starsAvailable || c.offersPresented > 0) return false;
+  if (c.optout || c.declined || c.underage || c.purchased) return false;
   if (!["ACTIVE", "INTERESTED"].includes(c.status)) return false;
   return c.contactMessages >= p.softOfferAfter;
 }

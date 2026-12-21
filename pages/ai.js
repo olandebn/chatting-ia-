@@ -411,7 +411,7 @@ async function profitSection(box) {
   const admin = isAdmin();
   const [st, cur] = await Promise.all([
     api("profit_stats", { days: 30 }).catch((e) => ({ error: e.message || String(e) })),
-    q(sb.from("bot_settings").select("contact_budget_mode,contact_max_calls,contact_max_usd,contact_interest_factor,soft_offer_enabled,soft_offer_after_messages").maybeSingle()).catch(() => null),
+    q(sb.from("bot_settings").select("contact_budget_mode,contact_max_calls,contact_max_usd,contact_interest_factor,soft_offer_enabled,soft_offer_after_messages,proactive_offer").maybeSingle()).catch(() => null),
   ]);
   const usd = (v, d = 4) => (v === null || v === undefined ? "—" : `$${Number(v).toFixed(d)}`);
   const s = cur || {};
@@ -475,6 +475,8 @@ async function profitSection(box) {
           <p class="hint">Achat engagé (demande d'achat explicite, clic sur une offre, paiement commencé) : limite × 3, jamais moins que ce multiplicateur.</p></div>
         <div class="field"><label class="check"><input id="pf-soft" type="checkbox" ${s.soft_offer_enabled ? "checked" : ""}> Évoquer une fois les contenus payants</label>
           <p class="hint">Une seule courte phrase, sans prix ni lien, dans une discussion ordinaire. Jamais après un refus, une demande d'arrêt, un achat, un indice de minorité ou une situation sensible. Les tarifs exacts ne partent que si le contact les demande.</p></div>
+        <div class="field"><label class="check"><input id="pf-proactive" type="checkbox" ${s.proactive_offer ? "checked" : ""}> Proposer l'offre Stars d'elle-même, une fois</label>
+          <p class="hint">Au même moment, l'offre Stars la moins chère part après la réponse, avec son prix et son aperçu flouté. Le contact achète, refuse (l'IA s'arrête alors) ou l'ignore : tu sais tôt s'il paiera. Jamais après un refus, un achat, une demande d'arrêt, un indice de minorité ou une situation sensible.</p></div>
         <div class="field"><label for="pf-after">Après combien de messages du contact</label><input id="pf-after" type="number" min="2" max="100" step="1" value="${esc(String(s.soft_offer_after_messages ?? 6))}"></div>
       </div>
       <div class="form-actions start"><button class="btn-primary" type="submit">Enregistrer</button></div></fieldset></form>`}
@@ -486,7 +488,7 @@ async function profitSection(box) {
     if (mode === "on" && s.contact_budget_mode !== "on" && !(await confirmDialog({ title: "Activer le budget par contact ?", message: "Les contacts qui atteignent leur budget sans achat ni intérêt clair ne recevront plus de réponse automatique (catégorie « À examiner »). Leurs messages restent visibles et tu peux réactiver l'IA contact par contact.", confirmLabel: "Activer" }))) return;
     await busy(e.submitter, async () => {
       try {
-        await api("profit_settings_save", { contact_budget_mode: mode, contact_max_calls: $("#pf-calls").value, contact_max_usd: $("#pf-usd").value, contact_interest_factor: $("#pf-factor").value, soft_offer_enabled: $("#pf-soft").checked, soft_offer_after_messages: $("#pf-after").value, confirm_active: mode === "on" });
+        await api("profit_settings_save", { contact_budget_mode: mode, contact_max_calls: $("#pf-calls").value, contact_max_usd: $("#pf-usd").value, contact_interest_factor: $("#pf-factor").value, soft_offer_enabled: $("#pf-soft").checked, soft_offer_after_messages: $("#pf-after").value, proactive_offer: $("#pf-proactive").checked, confirm_active: mode === "on" });
         toast("Réglages de rentabilité enregistrés"); profitSection(box);
       } catch (err) { fail(err); }
     });

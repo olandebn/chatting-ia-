@@ -40,6 +40,7 @@ export type TurnState = {
   termsLine?: string | null;     // rappel des conditions affiché avant l'achat
   budget?: BudgetVerdict | null; // budget IA par contact (calculé avant le tour, sans appel IA)
   softOffer?: boolean;           // évocation unique des contenus payants autorisée (réglage + historique du contact)
+  proactiveOffer?: boolean;      // offre Stars proposée d'elle-même, une fois (réglage du propriétaire + historique du contact)
   offerLinks?: OfferLink[];      // offres actives (titre, prix) : seules propositions qui existent réellement
 };
 
@@ -69,6 +70,7 @@ export type Plan = {
   suspend: { kind: string; reason: string } | null; // V6 Pas paye : refus commercial explicite, IA suspendue, aucun envoi
   qualification: Qualification;    // état commercial lu dans ce lot (intérêt, prix, hésitation, neutre, refus…)
   softOffer: boolean;              // l'assistante peut évoquer une fois les contenus payants (sans prix ni lien)
+  proactiveStars: StarOffer | null; // offre Stars présentée après la réponse, sans demande (une fois, réglage du propriétaire)
 };
 
 const PARIS_HM = new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit" });
@@ -122,10 +124,17 @@ export function acceptsProposal(texts: string[]): boolean {
 
 export function decideTurn(s: TurnState): Plan {
   const a = analyzeBatch(s.batch, s.recent);
-  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null, refusal: null, statusEvent: null, starsOffer: null, avoidedReason: null, facts: null, photoTalk: false, voiceTalk: false, honestNotSent: false, suspend: null, qualification: "neutral", softOffer: false };
+  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null, refusal: null, statusEvent: null, starsOffer: null, avoidedReason: null, facts: null, photoTalk: false, voiceTalk: false, honestNotSent: false, suspend: null, qualification: "neutral", softOffer: false, proactiveStars: null };
   const vctx = {
     paymentConfirmed: s.confirmedPayments.length > 0, confirmedPaymentIds: s.confirmedPayments.map((p) => p.id),
     safetyHigh: a.safety.level === "high", underage: s.underageHistory || a.safety.categories.includes("minor"),
+  };
+  // Offre la moins chère encore permise (jamais une offre refusée) ; null si le réglage ou la situation l'interdit.
+  const proactiveStar = (): StarOffer | null => {
+    if (!s.proactiveOffer || !s.starsEnabled || s.offerPending || s.handoffOpen) return null;
+    const cs0 = s.commercial ?? { status: "ACTIVE", optout: false, doNotContact: false, declinedOfferIds: [] };
+    const star = chooseStarOffer((s.starOffers ?? []).filter((o) => !offerSellable(o) && offerAllowed(cs0, true, o.id).ok), "");
+    return star && !validateAction({ type: "PRESENT_STARS_OFFER", offer_id: star.id }, vctx) ? star : null;
   };
   const add = (act: Action) => { const why = validateAction(act, vctx); if (why) plan.refused.push({ action: act, reason: why }); else plan.actions.push(act); };
 
@@ -204,6 +213,14 @@ export function decideTurn(s: TurnState): Plan {
     const softOk = noReply === "reaction_only" && s.softOffer && !vctx.underage && !cs.optout && !cs.doNotContact && !s.declined && !s.confirmedPayments.length
       && ["neutral", "hesitant"].includes(plan.qualification);
     const line = softOk ? softOfferLine(sellableOf(s).kinds, recentAiTexts0) : null;
+    // Offre proposée d'elle-même : la phrase d'évocation sert d'introduction, l'offre exacte suit (aucun appel IA).
+    const pro = softOk || (noReply === "reaction_only" && !vctx.underage && !cs.optout && !cs.doNotContact && !s.declined && !s.confirmedPayments.length
+      && ["neutral", "hesitant"].includes(plan.qualification)) ? proactiveStar() : null;
+    if (pro) {
+      plan.proactiveStars = pro; plan.softOffer = true; plan.avoidedReason = "proactive_offer";
+      plan.fixedText = softOfferLine(sellableOf(s).kinds, recentAiTexts0) ?? "Au fait, j'ai aussi des photos exclusives 🤭";
+      return plan;
+    }
     if (line) { plan.softOffer = true; plan.fixedText = line; plan.avoidedReason = "soft_offer_fixed"; return plan; }
     plan.skip = noReply === "closing_courtesy"
       ? "Politesse après un au revoir d'Elyna : la conversation est close, aucune réponse nécessaire"
@@ -420,6 +437,11 @@ export function decideTurn(s: TurnState): Plan {
     && SOFT_OFFER_INTENTS.includes(intent) && !plan.photoTalk && !plan.voiceTalk && !plan.fallback;
   // La phrase d'évocation est ajoutée telle quelle à la réponse (runTurn) : le modèle l'ignorait (0 sur 15 en production).
   if (s.softOffer && quietTurn) plan.softOffer = true;
+  // Offre proposée d'elle-même : la réponse part normalement, l'offre exacte suit. Elle remplace l'évocation.
+  if (quietTurn) {
+    const pro = proactiveStar();
+    if (pro) { plan.proactiveStars = pro; plan.softOffer = false; }
+  }
   return plan;
 }
 
@@ -464,6 +486,7 @@ export interface Deps {
 export type TurnResult = {
   outcome: "sent" | "draft" | "skipped" | "nothing" | "requeue" | "failed" | "unconfirmed";
   text: string | null; plan: Plan; reason?: string; providerError?: ProviderUnavailable;
+  proactiveShown?: StarOffer;       // offre Stars proposée d'elle-même, réellement affichée après la réponse
 };
 
 export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
@@ -773,7 +796,8 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
     await d.log({ ...base, operation_id: op, action, status: "executed", telegram_message_id: res.message_id });
     // Évocation unique : comptée dès qu'une réponse est partie avec la consigne (au plus une fois, mentionnée ou non).
     if (plan.softOffer) await d.track("soft_offer_attempt", { mentioned: mentionsPaidContent(text!) });
-    return { outcome: "sent", text, plan };
+    const proactiveShown = await presentProactive(d, s, plan, base);
+    return { outcome: "sent", text, plan, ...(proactiveShown ? { proactiveShown } : {}) };
   } catch (e) {
     // Arrêt volontaire (suspension, intervention du propriétaire) : rien n'est parti, on remonte tel quel.
     if (isAbort(e)) throw e;
@@ -782,4 +806,25 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
     await d.log({ ...base, operation_id: op, action, status: err.definite ? "failed" : "unconfirmed", error: err.message });
     return { outcome: err.definite ? "failed" : "unconfirmed", text: null, plan, reason: err.message };
   }
+}
+
+/** Offre proposée d'elle-même, juste après la réponse : jamais si le contact a écrit entre-temps, au plus une fois par réponse. */
+async function presentProactive(d: Deps, s: TurnState, plan: Plan, base: { context: Context; intent: string }): Promise<StarOffer | null> {
+  const o = plan.proactiveStars;
+  if (!o || !d.presentStars || s.mode !== "auto") return null;
+  if (await d.newContactMessagesSince(s.batch[s.batch.length - 1]?.at)) return null;
+  const op = `${d.replyId}:PRESENT_STARS_OFFER:${o.id}`;
+  if (!(await d.reserve(op))) return null;
+  try {
+    const r = await d.presentStars(o);
+    if (r.ok) {
+      await d.log({ ...base, operation_id: op, action: "PRESENT_STARS_OFFER", status: "executed", telegram_message_id: r.messageId, detail: { offer_id: o.id, order_id: r.orderId, star_count: o.star_count, proactive: true } });
+      return o;
+    }
+    await d.log({ ...base, operation_id: op, action: "PRESENT_STARS_OFFER", status: r.alreadyOpen ? "skipped" : "failed", error: r.reason.slice(0, 300), detail: { proactive: true } });
+  } catch (e) {
+    if (isAbort(e)) throw e;
+    await d.log({ ...base, operation_id: op, action: "PRESENT_STARS_OFFER", status: "failed", error: String((e as Error)?.message ?? e).slice(0, 300), detail: { proactive: true } });
+  }
+  return null;
 }
