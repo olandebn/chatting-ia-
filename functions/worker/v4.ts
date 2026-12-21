@@ -106,8 +106,11 @@ export function decideOffer(c: OfferContext): OfferDecision {
   return { present: true, reason: c.intent.intent, links };
 }
 
-export function offerMessage(links: { title: string; price_label: string | null; href: string }[], intent: Intent, transparency: string | null): string {
-  const head = intent === "purchase_intent"
+export function offerMessage(links: { title: string; price_label: string | null; href: string }[], intent: Intent, transparency: string | null, proactive = false): string {
+  // Offre proposée d'elle-même (réglage du propriétaire) : pas de « Oui » qui répondrait à une question jamais posée.
+  const head = proactive
+    ? (links.length > 1 ? "Au fait, si ça te tente, j'ai quelques contenus privés :" : "Au fait, si ça te tente, j'ai un contenu privé :")
+    : intent === "purchase_intent"
     ? "Avec plaisir, voilà :"
     : links.length > 1 ? "Oui, j'ai quelques contenus privés :" : "Oui, j'ai un contenu privé :";
   const lines = links.map((l) => `• ${l.title.trim()} — ${l.price_label}\n${l.href}`);

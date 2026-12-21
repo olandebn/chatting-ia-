@@ -475,8 +475,8 @@ async function profitSection(box) {
           <p class="hint">Achat engagé (demande d'achat explicite, clic sur une offre, paiement commencé) : limite × 3, jamais moins que ce multiplicateur.</p></div>
         <div class="field"><label class="check"><input id="pf-soft" type="checkbox" ${s.soft_offer_enabled ? "checked" : ""}> Évoquer une fois les contenus payants</label>
           <p class="hint">Une seule courte phrase, sans prix ni lien, dans une discussion ordinaire. Jamais après un refus, une demande d'arrêt, un achat, un indice de minorité ou une situation sensible. Les tarifs exacts ne partent que si le contact les demande.</p></div>
-        <div class="field"><label class="check"><input id="pf-proactive" type="checkbox" ${s.proactive_offer ? "checked" : ""}> Proposer l'offre Stars d'elle-même, une fois</label>
-          <p class="hint">Au même moment, l'offre Stars la moins chère part après la réponse, avec son prix et son aperçu flouté. Le contact achète, refuse (l'IA s'arrête alors) ou l'ignore : tu sais tôt s'il paiera. Jamais après un refus, un achat, une demande d'arrêt, un indice de minorité ou une situation sensible.</p></div>
+        <div class="field"><label class="check"><input id="pf-proactive" type="checkbox" ${s.proactive_offer ? "checked" : ""}> Proposer l'offre d'elle-même, une fois</label>
+          <p class="hint">Au même moment, l'offre la moins chère part après la réponse : en Stars (prix et aperçu flouté) si les ventes Stars sont ouvertes, sinon le lien Dropp avec son prix. Le contact achète, refuse (l'IA s'arrête alors) ou l'ignore : tu sais tôt s'il paiera. Jamais après un refus, un achat, une demande d'arrêt, un indice de minorité ou une situation sensible.</p></div>
         <div class="field"><label for="pf-after">Après combien de messages du contact</label><input id="pf-after" type="number" min="2" max="100" step="1" value="${esc(String(s.soft_offer_after_messages ?? 6))}"></div>
       </div>
       <div class="form-actions start"><button class="btn-primary" type="submit">Enregistrer</button></div></fieldset></form>`}

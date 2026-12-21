@@ -71,6 +71,7 @@ export type Plan = {
   qualification: Qualification;    // état commercial lu dans ce lot (intérêt, prix, hésitation, neutre, refus…)
   softOffer: boolean;              // l'assistante peut évoquer une fois les contenus payants (sans prix ni lien)
   proactiveStars: StarOffer | null; // offre Stars présentée après la réponse, sans demande (une fois, réglage du propriétaire)
+  proactiveLink: boolean;           // ventes Stars coupées : le lien Dropp est proposé à la place, aux mêmes conditions
 };
 
 const PARIS_HM = new Intl.DateTimeFormat("fr-FR", { timeZone: "Europe/Paris", hour: "2-digit", minute: "2-digit" });
@@ -124,14 +125,19 @@ export function acceptsProposal(texts: string[]): boolean {
 
 export function decideTurn(s: TurnState): Plan {
   const a = analyzeBatch(s.batch, s.recent);
-  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null, refusal: null, statusEvent: null, starsOffer: null, avoidedReason: null, facts: null, photoTalk: false, voiceTalk: false, honestNotSent: false, suspend: null, qualification: "neutral", softOffer: false, proactiveStars: null };
+  const plan: Plan = { context: "normal", analysis: a, actions: [], refused: [], guidance: [], fixedText: null, fallback: null, wantsOffer: false, offerIntent: null, freeMediaRule: null, markDeclined: null, skip: null, refusal: null, statusEvent: null, starsOffer: null, avoidedReason: null, facts: null, photoTalk: false, voiceTalk: false, honestNotSent: false, suspend: null, qualification: "neutral", softOffer: false, proactiveStars: null, proactiveLink: false };
   const vctx = {
     paymentConfirmed: s.confirmedPayments.length > 0, confirmedPaymentIds: s.confirmedPayments.map((p) => p.id),
     safetyHigh: a.safety.level === "high", underage: s.underageHistory || a.safety.categories.includes("minor"),
   };
   // Offre la moins chère encore permise (jamais une offre refusée) ; null si le réglage ou la situation l'interdit.
-  const proactiveStar = (): StarOffer | null => {
-    if (!s.proactiveOffer || !s.starsEnabled || s.offerPending || s.handoffOpen) return null;
+  // Ventes Stars coupées : « link » = le lien Dropp (prix réel du catalogue) est proposé à la place, aux mêmes conditions.
+  const proactiveStar = (): StarOffer | "link" | null => {
+    if (!s.proactiveOffer || s.offerPending || s.handoffOpen) return null;
+    if (!s.starsEnabled) {
+      const hasLink = (s.offerLinks ?? []).some((l) => !!l.price_label);
+      return hasLink && !validateAction({ type: "PRESENT_OFFER", intent: "exclusive_question" }, vctx) ? "link" : null;
+    }
     const cs0 = s.commercial ?? { status: "ACTIVE", optout: false, doNotContact: false, declinedOfferIds: [] };
     const star = chooseStarOffer((s.starOffers ?? []).filter((o) => !offerSellable(o) && offerAllowed(cs0, true, o.id).ok), "");
     return star && !validateAction({ type: "PRESENT_STARS_OFFER", offer_id: star.id }, vctx) ? star : null;
@@ -217,7 +223,8 @@ export function decideTurn(s: TurnState): Plan {
     const pro = softOk || (noReply === "reaction_only" && !vctx.underage && !cs.optout && !cs.doNotContact && !s.declined && !s.confirmedPayments.length
       && ["neutral", "hesitant"].includes(plan.qualification)) ? proactiveStar() : null;
     if (pro) {
-      plan.proactiveStars = pro; plan.softOffer = true; plan.avoidedReason = "proactive_offer";
+      if (pro === "link") plan.proactiveLink = true; else plan.proactiveStars = pro;
+      plan.softOffer = true; plan.avoidedReason = "proactive_offer";
       plan.fixedText = softOfferLine(sellableOf(s).kinds, recentAiTexts0) ?? "Au fait, j'ai aussi des photos exclusives 🤭";
       return plan;
     }
@@ -440,7 +447,8 @@ export function decideTurn(s: TurnState): Plan {
   // Offre proposée d'elle-même : la réponse part normalement, l'offre exacte suit. Elle remplace l'évocation.
   if (quietTurn) {
     const pro = proactiveStar();
-    if (pro) { plan.proactiveStars = pro; plan.softOffer = false; }
+    if (pro === "link") { plan.proactiveLink = true; plan.softOffer = false; }
+    else if (pro) { plan.proactiveStars = pro; plan.softOffer = false; }
   }
   return plan;
 }
@@ -463,7 +471,7 @@ export interface Deps {
   replyId: number;
   /** contactCap : plafond d'appels du contact re-vérifié à la réservation (mode actif) ; lève ContactBudgetReached au-delà. */
   llm(guidance: string[], opts?: { contactCap?: number | null }): Promise<string | null>;
-  offer(intent: IntentResult): Promise<{ text: string; linkIds: number[] } | null>;
+  offer(intent: IntentResult, proactive?: boolean): Promise<{ text: string; linkIds: number[] } | null>;
   /** operationId : intention d'envoi déjà réservée (le texte exact y est enregistré avant l'appel Telegram). */
   sendText(text: string, operationId?: string): Promise<{ message_id: number }>;
   sendMedia(kind: "photo" | "video", item: MediaItem, caption: string | null): Promise<{ message_id: number }>;
@@ -487,6 +495,7 @@ export type TurnResult = {
   outcome: "sent" | "draft" | "skipped" | "nothing" | "requeue" | "failed" | "unconfirmed";
   text: string | null; plan: Plan; reason?: string; providerError?: ProviderUnavailable;
   proactiveShown?: StarOffer;       // offre Stars proposée d'elle-même, réellement affichée après la réponse
+  proactiveLinkShown?: boolean;     // lien Dropp proposé de lui-même, réellement envoyé après la réponse
 };
 
 export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
@@ -797,7 +806,8 @@ export async function runTurn(d: Deps, s: TurnState): Promise<TurnResult> {
     // Évocation unique : comptée dès qu'une réponse est partie avec la consigne (au plus une fois, mentionnée ou non).
     if (plan.softOffer) await d.track("soft_offer_attempt", { mentioned: mentionsPaidContent(text!) });
     const proactiveShown = await presentProactive(d, s, plan, base);
-    return { outcome: "sent", text, plan, ...(proactiveShown ? { proactiveShown } : {}) };
+    const proactiveLinkShown = await presentProactiveLink(d, s, plan, base, recentAi);
+    return { outcome: "sent", text, plan, ...(proactiveShown ? { proactiveShown } : {}), ...(proactiveLinkShown ? { proactiveLinkShown } : {}) };
   } catch (e) {
     // Arrêt volontaire (suspension, intervention du propriétaire) : rien n'est parti, on remonte tel quel.
     if (isAbort(e)) throw e;
@@ -827,4 +837,26 @@ async function presentProactive(d: Deps, s: TurnState, plan: Plan, base: { conte
     await d.log({ ...base, operation_id: op, action: "PRESENT_STARS_OFFER", status: "failed", error: String((e as Error)?.message ?? e).slice(0, 300), detail: { proactive: true } });
   }
   return null;
+}
+
+/** Lien Dropp proposé de lui-même, juste après la réponse (ventes Stars coupées) : mêmes garde-fous que l'offre Stars. */
+async function presentProactiveLink(d: Deps, s: TurnState, plan: Plan, base: { context: Context; intent: string }, recentAi: string[]): Promise<boolean> {
+  if (!plan.proactiveLink || s.mode !== "auto") return false;
+  if (await d.newContactMessagesSince(s.batch[s.batch.length - 1]?.at)) return false;
+  // Le refus, le délai de 24 h depuis la dernière offre et le catalogue sont revérifiés par planOffer (decideOffer).
+  const o = await d.offer({ intent: "exclusive_question", confidence: 1, signals: ["proactive"] }, true);
+  if (!o || recentAi.some((t) => t.trim() === o.text.trim())) return false;
+  const op = `${d.replyId}:PRESENT_OFFER:proactive`;
+  if (!(await d.reserve(op))) return false;
+  try {
+    const res = await d.sendText(o.text, op);
+    await d.log({ ...base, operation_id: op, action: "PRESENT_OFFER", status: "executed", telegram_message_id: res.message_id, detail: { proactive: true, link_ids: o.linkIds } });
+    for (const id of o.linkIds) await d.log({ ...base, operation_id: `${d.replyId}:CREATE_PAYMENT_LINK:${id}`, action: "CREATE_PAYMENT_LINK", status: "executed", detail: { link_id: id, proactive: true } });
+    return true;
+  } catch (e) {
+    if (isAbort(e)) throw e;
+    const err = e instanceof TelegramSendError ? e : new TelegramSendError(String((e as Error)?.message ?? e), false);
+    await d.log({ ...base, operation_id: op, action: "PRESENT_OFFER", status: err.definite ? "failed" : "unconfirmed", error: err.message.slice(0, 300), detail: { proactive: true } });
+    return false;
+  }
 }
