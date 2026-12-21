@@ -327,6 +327,10 @@ dialog[open].drawer { animation: drawer-in .2s var(--ease); }
 .convo-filters button { flex: none; min-height: 26px; padding: 2px 9px; font-size: 12px; border-radius: 999px; box-shadow: none; background: transparent; border-color: var(--border); color: var(--ink-2); }
 .convo-filters button[aria-pressed="true"] { background: var(--brand); border-color: var(--brand); color: #fff; }
 .convo-filters .count { opacity: .75; }
+.relance-help { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r); background: var(--surface-2); line-height: 1.4; }
+.relance-help p { margin: 0; }
+.relance-help button { margin: 8px 0; }
+.relance-help[hidden], .relance-meta[hidden] { display: none; }
 .convo-list { list-style: none; margin: 0; padding: 6px; overflow-y: auto; flex: 1; }
 .convo { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 9px 10px; border-radius: var(--r); cursor: pointer; border: 1px solid transparent; }
 .convo:hover { background: var(--bg); }

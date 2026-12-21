@@ -4,6 +4,7 @@ import { sb, state, q, api, fail, previewSalesCall, mediaCatalogCall, MODES, MOD
 import { $, $$, esc, icon, toast, nf, fmtDate, pageHeader, emptyState, loadingState, alertBox, badge, avatar, searchInput, segmented, bindSegmented, confirmDialog, dataTable, busy, promptDialog } from "../ui.js";
 import { openManualStarsOffer } from "./stars_manual.js";
 import { manualOfferBlocked, orderTimeline } from "./stars_manual_logic.js";
+import { relanceCategory, RELANCE_TEXT, SIGNALS } from "./relance_logic.js";
 
 // ---------- CRM : fiches, achats suivis, rôles ----------
 // Les montants saisis à la main ne sont JAMAIS présentés comme des paiements vérifiés.
@@ -87,19 +88,38 @@ function threadHtml(msgs, actions, title) {
 }
 
 // ---------- Page Conversations ----------
-const FILTERS = [["toutes", "Toutes"], ["non-lues", "Non lues"], ["intervention", "Intervention"], ["erreurs", "Erreurs"], ["offres", "Ont demandé une offre"], ["pas-paye", "Pas payé"], ["a-examiner", "À examiner"]];
+const FILTERS = [["toutes", "Toutes"], ["non-lues", "Non lues"], ["a-relancer", "À relancer"], ["a-lire", "À lire d'abord"], ["intervention", "Intervention"], ["erreurs", "Erreurs"], ["offres", "Ont demandé une offre"], ["pas-paye", "Pas payé"], ["a-examiner", "À examiner"]];
 const OFFER_STATUSES = ["INTERESTED", "OFFER_SENT", "OFFER_DECLINED", "CUSTOMER"];
+
+/** Dernier message reçu / envoyé et repérages par contact. En cas d'échec : null, donc personne n'est proposé à la relance. */
+async function loadRelance() {
+  const lastOf = (incoming) => {
+    const p = sb.from("chats").select("id,messages!inner(created_at)").order("last_message_at", { ascending: false, nullsFirst: false }).limit(200);
+    return q((incoming ? p.eq("messages.role", "contact") : p.neq("messages.role", "contact"))
+      .order("created_at", { referencedTable: "messages", ascending: false }).limit(1, { referencedTable: "messages" }));
+  };
+  const keys = Object.keys(SIGNALS);
+  try {
+    const [ins, outs, ...hits] = await Promise.all([lastOf(true), lastOf(false),
+      ...keys.map((k) => q(sb.from("messages").select("chat_id").eq("role", "contact").filter("text", "imatch", SIGNALS[k]).order("created_at", { ascending: false }).limit(1000)))]);
+    const dates = (rows) => new Map(rows.map((r) => [String(r.id), r.messages?.[0]?.created_at ?? null]));
+    const lastIn = dates(ins), lastOut = dates(outs), signals = new Map();
+    hits.forEach((rows, i) => rows.forEach((r) => { const id = String(r.chat_id); if (!signals.has(id)) signals.set(id, new Set()); signals.get(id).add(keys[i]); }));
+    return (id) => ({ lastIn: lastIn.get(id), lastOut: lastOut.get(id), signals: signals.get(id) });
+  } catch (e) { console.error("relance", e); return null; }
+}
 
 export async function viewConversations(main, tab) {
   main.className = "main flush";
   main.innerHTML = loadingState("Chargement des discussions…");
   const since7 = new Date(Date.now() - 7 * 864e5).toISOString();
-  const [chats, actErr, repErr, orderChats] = await Promise.all([
+  const [chats, actErr, repErr, orderChats, relanceInfo] = await Promise.all([
     q(sb.from("chats").select("*").order("pinned", { ascending: false }).order("last_message_at", { ascending: false, nullsFirst: false }).limit(200)),
     q(sb.from("conversation_actions").select("chat_id").in("status", ["failed", "unconfirmed"]).gte("created_at", since7).limit(1000)).catch(() => []),
     q(sb.from("replies").select("chat_id").in("status", ["failed", "unconfirmed"]).gte("created_at", since7).limit(1000)).catch(() => []),
     q(sb.from("star_orders").select("chat_id,status,star_count,created_at,star_offers(title)").order("created_at", { ascending: false }).limit(1000))
       .catch(() => q(sb.from("star_orders").select("chat_id,status,star_count,created_at").order("created_at", { ascending: false }).limit(1000))).catch(() => []),
+    loadRelance(),
   ]);
   // Dernière offre présentée et paiement confirmé par Telegram, par contact (pour la catégorie « Pas payé »).
   const lastOrder = new Map(), paidSet = new Set();
@@ -110,13 +130,18 @@ export async function viewConversations(main, tab) {
   await crmLoad(chats);
   const errSet = new Set([...actErr, ...repErr].map((x) => String(x.chat_id)));
   const offerSet = new Set(orderChats.map((x) => String(x.chat_id)));
+  const relance = new Map(chats.map((c) => {
+    const id = String(c.id);
+    return [id, relanceCategory(c, relanceInfo && { ...relanceInfo(id), offered: offerSet.has(id), paid: paidSet.has(id) })];
+  }));
   const flags = (c) => ({
+    relance: relance.get(String(c.id)).group === "relancer", read: relance.get(String(c.id)).group === "lire",
     unread: (c.unread ?? 0) > 0, handoff: !!c.handoff_open, error: errSet.has(String(c.id)),
     offer: offerSet.has(String(c.id)) || OFFER_STATUSES.includes(c.contact_status),
     notPaid: c.contact_status === "NOT_PAID",
     review: !!c.ai_suspended && c.ai_suspended_source === "budget",
   });
-  const match = { toutes: () => true, "non-lues": (f) => f.unread, intervention: (f) => f.handoff, erreurs: (f) => f.error, offres: (f) => f.offer, "pas-paye": (f) => f.notPaid, "a-examiner": (f) => f.review };
+  const match = { toutes: () => true, "non-lues": (f) => f.unread, "a-relancer": (f) => f.relance, "a-lire": (f) => f.read, intervention: (f) => f.handoff, erreurs: (f) => f.error, offres: (f) => f.offer, "pas-paye": (f) => f.notPaid, "a-examiner": (f) => f.review };
   let filter = FILTERS.some(([k]) => k === tab) ? tab : "toutes";
   const counts = Object.fromEntries(FILTERS.map(([k]) => [k, chats.filter((c) => match[k](flags(c))).length]));
   let cardOpen = window.matchMedia("(min-width: 1281px)").matches;
@@ -129,6 +154,7 @@ export async function viewConversations(main, tab) {
         ${searchInput("search", "Nom, pseudo, étiquette…", "Rechercher une discussion")}
         <div class="convo-filters" role="group" aria-label="Filtrer les discussions" id="filters">${FILTERS.map(([k, l]) =>
           `<button type="button" data-f="${k}" aria-pressed="${k === filter}">${esc(l)} <span class="count">${counts[k]}</span></button>`).join("")}</div>
+        <div id="relance-help" class="relance-help small" hidden></div>
         <details class="advanced"><summary>Plus de filtres</summary><div class="adv-body stack-sm">
           <label class="sr-only" for="crm-role-filter">Rôle</label><select id="crm-role-filter"><option value="all">Tous les rôles</option><option value="buyers">Acheteurs suivis</option><option value="none">Sans achat suivi</option>${["bronze", "silver", "gold", "vip"].map((r) => `<option value="${r}">${CRM_LABELS[r]}</option>`).join("")}</select>
           <label class="sr-only" for="status-filter">Statut client</label><select id="status-filter"><option value="all">Tous les statuts</option><option value="refused">Ont refusé les offres</option>${Object.entries(CONTACT_STATUSES).map(([k, [l]]) => `<option value="${k}">${esc(l)}</option>`).join("")}</select>
@@ -143,6 +169,7 @@ export async function viewConversations(main, tab) {
           <div style="min-width:0"><div class="name">${c.pinned ? icon("pin") : ""}<span class="t">${esc(c.title)}</span></div>
             <div class="sub">${c.last_message_preview ? esc(c.last_message_preview) : esc(chatStatus(c, state.settings))}</div>
             <div class="crm-card-meta">${roleBadge(c)}${c.contact_status && c.contact_status !== "ACTIVE" ? statusTag(c.contact_status) : ""}${c.ai_suspended ? badge(c.ai_suspended_source === "budget" ? "À examiner" : "IA suspendue", c.ai_suspended_source === "budget" ? "info" : "warn") : ""}${c.resume_requested_at ? badge("Demande de reprise", "info") : ""}</div>
+            ${f.relance || f.read ? `<div class="np-meta small relance-meta" hidden><span>${f.relance ? `Priorité ${relance.get(String(c.id)).priority} · ` : ""}${esc(relance.get(String(c.id)).reason)}</span></div>` : ""}
             ${f.notPaid ? notPaidMeta(c, lastOrder.get(String(c.id)), paidSet.has(String(c.id))) : f.review ? `<div class="np-meta small"><span class="np-reason">${esc(c.ai_suspended_reason || "Budget IA par contact atteint")}</span><span>${paidSet.has(String(c.id)) ? "Paiement confirmé" : "Aucun paiement confirmé"}</span></div>` : ""}</div>
           <div class="side"><span>${fmtDate(c.last_message_at)}</span>
             <span class="flags">${f.handoff ? '<span class="flag warn" title="Intervention nécessaire"></span>' : ""}${f.error ? '<span class="flag err" title="Erreur technique récente"></span>' : ""}</span>
@@ -156,6 +183,18 @@ export async function viewConversations(main, tab) {
 
   const shell = $("#shell");
   $("#refresh").addEventListener("click", () => window.relaisRender());
+  const showRelanceHelp = () => {
+    const help = $("#relance-help"), on = filter === "a-relancer" || filter === "a-lire";
+    help.hidden = !on;
+    $$(".relance-meta").forEach((x) => { x.hidden = !on; });
+    if (!on) return;
+    if (!relanceInfo) { help.textContent = "Tri indisponible pour le moment : actualise la page. Par prudence, personne n'est proposé."; return; }
+    if (filter === "a-lire") { help.textContent = "Lis ces discussions avant d'écrire : contact fragile, âge à vérifier, paiement à contrôler ou problème d'envoi."; return; }
+    help.innerHTML = `<p>${esc(RELANCE_TEXT)}</p><button type="button" class="btn-sm" id="relance-copy">Copier le message</button><p class="muted">À envoyer toi-même dans Telegram, 10 à 15 à la fois. Le contact quitte la liste dès que tu lui écris. Le tri peut se tromper : regarde ses derniers messages avant.</p>`;
+    $("#relance-copy").addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(RELANCE_TEXT); toast("Message copié"); } catch (_) { toast("Copie impossible : sélectionne le texte à la main", true); }
+    });
+  };
   const applyFilters = () => {
     const query = $("#search").value.trim().toLowerCase(), role = $("#crm-role-filter").value, st = $("#status-filter").value, sort = $("#crm-sort").value;
     const list = $("#list"); if (!list) return;
@@ -164,6 +203,7 @@ export async function viewConversations(main, tab) {
     els.sort((a, b) => {
       const x = byId(a), y = byId(b);
       const pin = Number(y.pinned || 0) - Number(x.pinned || 0); if (pin) return pin;
+      if (filter === "a-relancer" && sort === "recent") { const p = relance.get(String(x.id)).priority - relance.get(String(y.id)).priority; if (p) return p; }
       if (sort === "spend") { const tx = crmAccountFor(x.id), ty = crmAccountFor(y.id); return (ty.manual + ty.verified) - (tx.manual + tx.verified); }
       if (sort === "name") return String(x.title).localeCompare(String(y.title), "fr");
       return new Date(y.last_message_at || 0) - new Date(x.last_message_at || 0);
@@ -189,9 +229,11 @@ export async function viewConversations(main, tab) {
     $$("#filters button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
     history.replaceState(null, "", `#/app/conversations${filter === "toutes" ? "" : "/" + filter}`);
     window.relaisCrumb?.(filter === "toutes" ? "" : FILTERS.find(([k]) => k === filter)[1]);
+    showRelanceHelp();
     applyFilters();
   }));
   window.relaisCrumb?.(filter === "toutes" ? "" : FILTERS.find(([k]) => k === filter)[1]);
+  showRelanceHelp();
   applyFilters();
 
   const setCard = (open) => {
