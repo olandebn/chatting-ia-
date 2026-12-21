@@ -10,7 +10,7 @@ export const RELANCE_TEXT = "Bonsoir chouchou, comment vas-tu ? Désolée pour l
 
 /** Repérages dans les messages du contact (syntaxe commune à PostgreSQL et JavaScript, sans tenir compte de la casse). */
 export const SIGNALS = {
-  refusal: "(paie|paye|payer|payerai|paierai|acheter|achète|achete)\\s+(pas|rien|jamais)|(veux|vais|peux|compte)\\s+(pas|rien)\\s+(te\\s+|vous\\s+)?(payer|acheter)|pas\\s+(payer|envie de payer|d.argent)|sans payer|won.?t pay|not pay|no money|non pago|no pago",
+  refusal: "(paie|paye|payer|payerai|paierai|acheter|achète|achete)\\w*\\s+(pas|rien|jamais)|(veux|vais|peux|compte)\\s+(pas|rien)\\s+(te\\s+|vous\\s+)?(payer|acheter)|pas\\s+(payer|envie de payer|d.argent)|sans payer|won.?t pay|not pay|no money|non pago|no pago",
   stop: "(arr[eê]te|stop)\\s*(de\\s+)?(m.?[eé]crire|me parler|les messages|messages)|laisse[- ]moi tranquille|ne m.?[eé]cri[ts]? plus|leave me alone",
   minor: "(j.?ai|i.?m|i am|ho)\\s+(seulement\\s+|que\\s+|only\\s+)?1[0-7]\\s*(ans|yo|years|anni|$)|je suis mineur|(^|[^a-z])minor([^a-z]|$)",
   danger: "suicid|me tuer|envie de mourir|en finir|automutil|kill myself|me faire du mal",

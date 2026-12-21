@@ -42,7 +42,7 @@ Deno.test("le contact sort de la liste dès qu'on lui écrit et n'y revient pas 
 Deno.test("données indisponibles : personne n'est proposé", () => assertEquals(relanceCategory(chat(), null, NOW).group, null));
 
 Deno.test("repérage par mots-clés", () => {
-  for (const t of ["je paie pas", "Je vais pas payer", "j'ai pas d'argent"]) assert(hit("refusal", t), t);
+  for (const t of ["je paie pas", "Je payerais pas dsl", "je paierais jamais", "Je vais pas payer", "j'ai pas d'argent"]) assert(hit("refusal", t), t);
   for (const t of ["comment payer ?", "je veux payer", "je paye comment"]) assert(!hit("refusal", t), t);
   assert(hit("minor", "j'ai 16 ans")); assert(!hit("minor", "j'ai 26 ans")); assert(!hit("minor", "a minority"));
   assert(hit("stop", "arrête de m'écrire")); assert(hit("danger", "envie de mourir"));
