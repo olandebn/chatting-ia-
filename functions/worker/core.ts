@@ -504,7 +504,7 @@ function randomCode() {
 
 type OfferPlan = { text: string; linkIds: number[]; intent: IntentResult };
 
-async function planOffer(a: Account, chat: any, mode: string, intent: IntentResult): Promise<OfferPlan | null> {
+async function planOffer(a: Account, chat: any, mode: string, intent: IntentResult, proactive = false): Promise<OfferPlan | null> {
   if (!COMMERCIAL_INTENTS.includes(intent.intent)) return null;
   const s = a.settings ?? {};
   const [{ data: links }, { data: stage }, { data: lastV4 }, { data: lastLegacy }, { data: recent }, { data: declinedEv }] = await Promise.all([
@@ -545,7 +545,7 @@ async function planOffer(a: Account, chat: any, mode: string, intent: IntentResu
     const { data: seen, error } = await db.from("messages").select("id").eq("chat_id", chat.id).eq("role", "ai").ilike("text", `%${line.slice(0, 60).replace(/[%_]/g, "")}%`).limit(1).maybeSingle();
     if (!error && seen) transparency = null; // en cas d'erreur de lecture, on garde la mention (prudence)
   }
-  return { text: offerMessage(items, intent.intent, transparency), linkIds: decision.links.map((l) => l.id), intent };
+  return { text: offerMessage(items, intent.intent, transparency, proactive), linkIds: decision.links.map((l) => l.id), intent };
 }
 
 // ---------- Réconciliation des envois interrompus ----------
@@ -733,6 +733,11 @@ export async function processReply(reply: any): Promise<string> {
   if (result.plan.starsOffer) {
     await track(a.user_id, chat.id, "stars_offer_presented", { detail: { offer_id: result.plan.starsOffer.id, star_count: result.plan.starsOffer.star_count } });
     await setContactStatus(a, chat, "offer_sent", "Offre Stars présentée sur demande explicite", "ai");
+  }
+  if (result.proactiveLinkShown) {
+    await track(a.user_id, chat.id, "offer_presented", { intent: "exclusive_question", confidence: 1, detail: { proactive: true } });
+    await db.from("preview_automation_state").upsert({ chat_id: chat.id, user_id: a.user_id, stage: "offer_sent", last_reason: "Lien Dropp proposé de lui-même (réglage du propriétaire)", updated_at: now }, { onConflict: "chat_id" });
+    await setContactStatus(a, chat, "offer_sent", "Lien Dropp proposé de lui-même (réglage du propriétaire)", "ai");
   }
   if (result.proactiveShown) {
     await track(a.user_id, chat.id, "stars_offer_presented", { detail: { offer_id: result.proactiveShown.id, star_count: result.proactiveShown.star_count, proactive: true } });
@@ -956,7 +961,7 @@ async function loadProfit(a: Account, chat: any, st: TurnState): Promise<Pick<Tu
     }),
     proactiveOffer: proactiveOfferDue(p, {
       contactMessages: contactCount.count ?? 0, offersPresented, status: cs.status, optout: cs.optout, declined: st.declined,
-      underage: st.underageHistory, purchased, starsAvailable: !!st.starsEnabled && (st.starOffers ?? []).length > 0,
+      underage: st.underageHistory, purchased, starsAvailable: offersAvailable,
     }),
   };
 }
@@ -1125,8 +1130,8 @@ function buildDeps(a: Account, chat: any, mode: string, reply: { id: number; cre
       if (r.usedFallback) await track(a.user_id, chat.id, "ai_fallback_used", { detail: { provider: r.provider } });
       return stripPressure(r.text, String(lastContact?.text ?? ""));
     },
-    async offer(intent) {
-      const o = await planOffer(a, chat, mode, intent).catch((e) => { console.error("planOffer", (e as Error).message); return null; });
+    async offer(intent, proactive) {
+      const o = await planOffer(a, chat, mode, intent, !!proactive).catch((e) => { console.error("planOffer", (e as Error).message); return null; });
       return o ? { text: o.text, linkIds: o.linkIds } : null;
     },
     async sendText(text, operationId) {

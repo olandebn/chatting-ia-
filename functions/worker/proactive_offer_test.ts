@@ -105,3 +105,41 @@ Deno.test("envoi : rien si le contact a réécrit entre-temps, en mode validatio
   assertEquals([r3.outcome, r3.proactiveShown], ["sent", undefined]);
   assert(ko.log.some((l) => l.action === "PRESENT_STARS_OFFER" && l.status === "failed"));
 });
+
+// ---------- Ventes Stars coupées : le lien Dropp est proposé à la place ----------
+const LINKS = [{ title: "Photo exclusive", price_label: "5 €", description: null }] as any;
+
+Deno.test("Stars coupé : le lien Dropp est proposé, aux mêmes conditions", () => {
+  const plan = decideTurn(st("tu fais quoi ce week-end ?", { starsEnabled: false, offerLinks: LINKS }));
+  assertEquals([plan.proactiveLink, plan.proactiveStars, plan.softOffer], [true, null, false]);
+  const r = decideTurn(st("mdr", { starsEnabled: false, offerLinks: LINKS }));
+  assertEquals(r.proactiveLink, true);
+  assert(r.fixedText);
+  // Aucun lien avec prix, refus, minorité, arrêt, offre en attente, réglage absent : rien.
+  for (const extra of [{ offerLinks: [] }, { declined: true }, { underageHistory: true }, { offerPending: true }, { proactiveOffer: false },
+    { commercial: { status: "ACTIVE", optout: true, doNotContact: false, declinedOfferIds: [] } }] as Partial<TurnState>[]) {
+    assertEquals(decideTurn(st("tu fais quoi ?", { starsEnabled: false, offerLinks: LINKS, ...extra })).proactiveLink, false, JSON.stringify(extra));
+  }
+  for (const t of ["j'ai 15 ans", "envoie moi une photo", "je ne paierai jamais"]) {
+    assertEquals(decideTurn(st(t, { starsEnabled: false, offerLinks: LINKS })).proactiveLink, false, t);
+  }
+});
+
+Deno.test("Stars coupé : la réponse part, puis le lien (texte d'offre proposée d'elle-même), une seule fois", async () => {
+  const f = fakeDeps();
+  const asked: boolean[] = [];
+  f.d.offer = async (_i, proactive) => { asked.push(!!proactive); return { text: "Au fait, si ça te tente, j'ai un contenu privé :\n\n• Photo exclusive — 5 €\nhttps://dropp.fans/x", linkIds: [3] }; };
+  const r = await runTurn(f.d, st("tu fais quoi ce week-end ?", { starsEnabled: false, offerLinks: LINKS }));
+  assertEquals([r.outcome, f.sent.length, asked, r.proactiveLinkShown, f.presented.length], ["sent", 2, [true], true, 0]);
+  assert(/dropp\.fans/.test(f.sent[1]));
+  assert(f.log.some((l) => l.action === "PRESENT_OFFER" && l.status === "executed" && (l.detail as any)?.proactive));
+  // planOffer refuse (délai de 24 h, refus, catalogue) : rien de plus n'est envoyé.
+  const g = fakeDeps();
+  g.d.offer = async () => null;
+  const r2 = await runTurn(g.d, st("tu fais quoi ?", { starsEnabled: false, offerLinks: LINKS }));
+  assertEquals([g.sent.length, r2.proactiveLinkShown], [1, undefined]);
+  // Le contact a réécrit entre-temps : pas de lien.
+  const h = fakeDeps({ newMessages: 1 });
+  const r3 = await runTurn(h.d, st("tu fais quoi ?", { starsEnabled: false, offerLinks: LINKS }));
+  assertEquals(r3.proactiveLinkShown, undefined);
+});
