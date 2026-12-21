@@ -14,7 +14,7 @@ import { isAuthorizedTestChat, presentStarsOffer, previewKey, type StarOffer, st
 import { annotateForModel } from "./truth.ts";
 import { abortError, deferWhileSending, isAbort, outboundBoundary, reconcileStale, STALE_SENDING_MS, telegramCall, type UncertainSend } from "./send_state.ts";
 import type { QueueSample } from "./queue_metrics.ts";
-import { budgetDecision, ContactBudgetReached, contactRankAllows, DECLINE_EVENT_KINDS, engagementStillValid, parseProfitSettings, SOFT_OFFER_MAX_ATTEMPTS, softOfferDue, softOfferSpent } from "./profit.ts";
+import { budgetDecision, ContactBudgetReached, contactRankAllows, DECLINE_EVENT_KINDS, engagementStillValid, parseProfitSettings, proactiveOfferDue, SOFT_OFFER_MAX_ATTEMPTS, softOfferDue, softOfferSpent } from "./profit.ts";
 import { budgetOfferEligibility, budgetOfferOperationId, budgetOfferRequest } from "./budget_offer.ts";
 
 export const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -734,6 +734,10 @@ export async function processReply(reply: any): Promise<string> {
     await track(a.user_id, chat.id, "stars_offer_presented", { detail: { offer_id: result.plan.starsOffer.id, star_count: result.plan.starsOffer.star_count } });
     await setContactStatus(a, chat, "offer_sent", "Offre Stars présentée sur demande explicite", "ai");
   }
+  if (result.proactiveShown) {
+    await track(a.user_id, chat.id, "stars_offer_presented", { detail: { offer_id: result.proactiveShown.id, star_count: result.proactiveShown.star_count, proactive: true } });
+    await setContactStatus(a, chat, "offer_sent", "Offre Stars proposée d'elle-même (réglage du propriétaire)", "ai");
+  }
   // Un message arrivé juste pendant l'envoi ne doit jamais rester sans réponse.
   const lastAt = state.batch[state.batch.length - 1]?.at;
   if (lastAt && await deps.newContactMessagesSince(lastAt)) {
@@ -897,9 +901,9 @@ async function loadTurnState(a: Account, chat: any, mode: "auto" | "validation",
 
 // Budget IA par contact et évocation unique des offres : tout est relu en base, sans appel au modèle.
 // En cas d'erreur de lecture, on n'applique ni budget ni évocation (jamais de suspension sur une donnée incertaine).
-async function loadProfit(a: Account, chat: any, st: TurnState): Promise<Pick<TurnState, "budget" | "softOffer">> {
+async function loadProfit(a: Account, chat: any, st: TurnState): Promise<Pick<TurnState, "budget" | "softOffer" | "proactiveOffer">> {
   const p = parseProfitSettings(a.settings);
-  if (p.mode === "off" && !p.softOfferEnabled) return { budget: null, softOffer: false };
+  if (p.mode === "off" && !p.softOfferEnabled && !p.proactiveOffer) return { budget: null, softOffer: false, proactiveOffer: false };
   const resetAt: string | null = chat.ai_budget_reset_at ?? null;
   let usageQ = db.from("ai_usage").select("estimated_usd,error_category").eq("chat_id", chat.id).eq("outcome", "ok").order("id").limit(5000);
   if (resetAt) usageQ = usageQ.gt("created_at", resetAt);
@@ -922,7 +926,7 @@ async function loadProfit(a: Account, chat: any, st: TurnState): Promise<Pick<Tu
   ]);
   if (usage.error || contactCount.error || offerEv.error || orders.error || softEv.error || links.error) {
     console.error("loadProfit", usage.error?.message ?? contactCount.error?.message ?? offerEv.error?.message ?? orders.error?.message ?? softEv.error?.message ?? links.error?.message);
-    return { budget: null, softOffer: false };
+    return { budget: null, softOffer: false, proactiveOffer: false };
   }
   const rows = usage.data ?? [];
   // Coût cumulé : null si un appel n'a pas de tarif (on ne présente jamais un coût partiel comme complet).
@@ -949,6 +953,10 @@ async function loadProfit(a: Account, chat: any, st: TurnState): Promise<Pick<Tu
     softOffer: softOfferDue(p, {
       contactMessages: contactCount.count ?? 0, offersPresented, softOfferDone: softOfferSpent((softEv.data ?? []) as { detail: unknown }[]), status: cs.status,
       optout: cs.optout, declined: st.declined, underage: st.underageHistory, purchased, offersAvailable,
+    }),
+    proactiveOffer: proactiveOfferDue(p, {
+      contactMessages: contactCount.count ?? 0, offersPresented, status: cs.status, optout: cs.optout, declined: st.declined,
+      underage: st.underageHistory, purchased, starsAvailable: !!st.starsEnabled && (st.starOffers ?? []).length > 0,
     }),
   };
 }

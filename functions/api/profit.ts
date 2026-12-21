@@ -2,7 +2,7 @@
 // Aucun chiffre inventé : seules les ventes confirmées (paiements « confirmed », commandes Stars payées) sont des ventes ;
 // les ventes saisies à la main sont montrées à part (« non vérifiées ») ; une conversion Stars → $ n'est jamais supposée.
 
-export const PROFIT_COLUMNS = "contact_budget_mode,contact_max_calls,contact_max_usd,contact_interest_factor,soft_offer_enabled,soft_offer_after_messages,updated_at";
+export const PROFIT_COLUMNS = "contact_budget_mode,contact_max_calls,contact_max_usd,contact_interest_factor,soft_offer_enabled,soft_offer_after_messages,proactive_offer,updated_at";
 
 export type ProfitSettingsRow = {
   contact_budget_mode: "off" | "simulate" | "on";
@@ -11,6 +11,7 @@ export type ProfitSettingsRow = {
   contact_interest_factor: number;
   soft_offer_enabled: boolean;
   soft_offer_after_messages: number;
+  proactive_offer: boolean;
 };
 
 function num(v: unknown, field: string, o: { int?: boolean; min: number; max: number; nullable?: boolean }): number | null {
@@ -32,6 +33,7 @@ export function validateProfitSettings(b: Record<string, unknown>, current: stri
   if (mode !== "off" && mode !== "simulate" && mode !== "on") throw new Error("Mode du budget par contact : off, simulate ou on");
   if (mode === "on" && current !== "on" && b.confirm_active !== true) throw new Error("Activation du mode actif non confirmée : rien n'a été modifié");
   if (typeof b.soft_offer_enabled !== "boolean") throw new Error("Évocation des offres : vrai/faux attendu");
+  if (b.proactive_offer !== undefined && typeof b.proactive_offer !== "boolean") throw new Error("Offre proposée d'elle-même : vrai/faux attendu");
   const maxCalls = num(b.contact_max_calls, "Appels IA max par contact", { int: true, min: 1, max: 10000, nullable: true });
   const maxUsd = num(b.contact_max_usd, "Budget IA max par contact ($)", { min: 0.0001, max: 100, nullable: true });
   if (mode === "on" && maxCalls === null && maxUsd === null) throw new Error("Pour activer le budget par contact, indique au moins une limite (appels ou $)");
@@ -42,6 +44,7 @@ export function validateProfitSettings(b: Record<string, unknown>, current: stri
     contact_interest_factor: num(b.contact_interest_factor, "Multiplicateur si intérêt", { min: 1, max: 10 })!,
     soft_offer_enabled: b.soft_offer_enabled,
     soft_offer_after_messages: num(b.soft_offer_after_messages, "Messages avant la première évocation", { int: true, min: 2, max: 100 })!,
+    proactive_offer: b.proactive_offer === true,
   };
 }
 
