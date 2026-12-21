@@ -171,7 +171,7 @@ export function decideTurn(s: TurnState): Plan {
     lastOutRole: lastOutX?.role ?? null, lastOutText: lastOutX?.text ?? null, batch: s.batch.filter((m) => m.role === "contact").map((m) => m.text),
     optout: cs.optout, doNotContact: cs.doNotContact, declined: !!s.declined, offerPending: !!s.offerPending, underage: vctx.underage,
   }) && !COMMERCIAL_REFUSAL_INTENTS.includes(a.intent.intent);
-  if (exclusiveAccept && !["price_question", "purchase_intent", "exclusive_question"].includes(a.intent.intent)) a.intent = { ...a.intent, intent: "exclusive_question" };
+  if (exclusiveAccept && !["price_question", "purchase_intent", "exclusive_question"].includes(a.intent.intent)) a.intent = { ...a.intent, intent: "exclusive_question", confidence: Math.max(a.intent.confidence, 0.9) }; // le contexte la rend sûre (seuil de 0,75 des liens Dropp)
   const intent = a.intent.intent;
   const recentAiTexts0 = s.recent.filter((m) => m.role === "ai").map((m) => m.text.trim());
   plan.qualification = qualifyCommercial(a.raw, { intent, status: cs.status, offerPending: !!s.offerPending, confirmedPurchase: s.confirmedPayments.length > 0, doNotContact: cs.doNotContact });

@@ -76,3 +76,16 @@ Deno.test("détection : textes d'évocation et réponses", () => {
   assert(!asksForExclusive(["Je n'ai pas de carte bancaire"]));
   assert(!asksForExclusive(["non"]));
 });
+
+Deno.test("ventes Stars coupées : « oui » après l'évocation → lien Dropp (confiance suffisante pour planOffer), pas de preview", async () => {
+  const { decideOffer } = await import("./v4.ts");
+  for (const r of ["oui", "vas-y", "je veux les voir", "comment je paye ?"]) {
+    const p = decideTurn(state(r, SOFT, { starsEnabled: false }));
+    assert(p.wantsOffer && p.actions.some((a) => a.type === "PRESENT_OFFER"), r);
+    assert(!p.actions.some((a) => a.type === "SEND_FREE_PHOTO"), r);
+    // Même décision que planOffer avec un vrai lien Dropp : l'offre part (jamais « confiance insuffisante »).
+    const d = decideOffer({ intent: p.analysis.intent, mode: "auto", enabled: true, declined: false, underageSignal: false, lastOfferAt: null,
+      links: [{ id: 2, title: "Selfie", url: "https://dropp.fans/x", price_label: "5€", active: true }] as any });
+    assertEquals([d.present, d.reason], [true, d.reason], `${r} : ${d.reason}`);
+  }
+});
