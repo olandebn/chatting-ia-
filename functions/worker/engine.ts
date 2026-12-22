@@ -1,6 +1,7 @@
 // Relais IA V4 — moteur de tour de conversation : décision (pure) + exécution (dépendances injectées).
 // Aucune dépendance réseau ici : core.ts fournit Telegram, la base et les fournisseurs IA ; les tests fournissent des mocks.
 import { exclusiveAcceptance } from "./exclusive_context.ts";
+import { isLinkOffer, LINK_FOLLOWUP, linkFollowUp } from "./link_followup.ts";
 import { type Action, type Delivery, freeMediaStatus, identityTopic, type MediaItem, mentionsCall, operationId, pickFallback, pickFreeMedia, stripPaidTease, validateAction, validateClaims, voiceClaim, voiceTalk, FALLBACKS } from "./actions.ts";
 import { analyzeBatch, type Analysis, isIdentityQuestion, type Msg } from "./understand.ts";
 import { COMMERCIAL_INTENTS, type IntentResult, qualityFix } from "./v4.ts";
@@ -220,9 +221,24 @@ export function decideTurn(s: TurnState): Plan {
   // ne répond pas à chaque emoji. Aucune réponse, aucun appel IA (13 % des appels NoTrack en production, dont les boucles
   // d'au revoir). Si l'évocation unique des contenus payants est due, elle part seule, en texte fixe, sans appel IA.
   const lastOut0 = [...s.recent].reverse().find((m) => m.role !== "contact");
+  // Juste après les liens Dropp : « oui », « ok envoie », « combien ? », « comment ? » parlent de l'offre. Phrase fixe qui y ramène,
+  // jamais une photo gratuite à la place. Demande explicite d'une photo ou d'achat, achat déclaré, refus : parcours habituels.
+  const afterLinks = lastOut0?.role === "ai" && isLinkOffer(lastOut0.text);
+  // « ok merci » après les liens n'est pas une demande de photo : seule une demande explicite en est une.
+  if (afterLinks && intent !== "photo_request") a.media = null;
+  if (afterLinks && !vctx.underage && !cs.optout && !cs.doNotContact && !s.declined && !s.confirmedPayments.length
+    && !COMMERCIAL_REFUSAL_INTENTS.includes(intent) && intent !== "photo_request" && intent !== "purchase_intent" && !isIdentityQuestion(a.raw)) {
+    const f = linkFollowUp(s.batch.filter((m) => m.role === "contact").map((m) => m.text));
+    if (f) {
+      plan.context = "commercial_interest";
+      plan.fixedText = LINK_FOLLOWUP[f];
+      plan.avoidedReason = "link_followup";
+      return plan;
+    }
+  }
   // « Oui / vas-y envoie » juste après une proposition de photo d'Elyna : c'est une demande de photo (traitée sans appel IA :
   // preview autorisée, sinon réponse honnête ou offre), jamais une simple réaction ni du bavardage.
-  const photoAccept = !exclusiveAccept && !!lastOut0 && lastOut0.role === "ai" && proposesPhoto(lastOut0.text)
+  const photoAccept = !exclusiveAccept && !afterLinks && !!lastOut0 && lastOut0.role === "ai" && proposesPhoto(lastOut0.text)
     && acceptsProposal(s.batch.filter((m) => m.role === "contact").map((m) => m.text));
   const noReply = photoAccept || exclusiveAccept ? null : reactionNeedsNoReply(s.batch.filter((m) => m.role === "contact").map((m) => m.text), lastOut0, { offerPending: !!s.offerPending });
   if (noReply) {
